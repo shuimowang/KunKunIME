@@ -169,8 +169,13 @@ impl Session {
             {
                 return Err(invalid_params(id, "Missing or invalid MCP client metadata"));
             }
-            Ok(CURRENT)
-        } else if method == "initialize" {
+            // initialize negotiates a stateful revision, even when the client
+            // also attaches self-contained metadata for its preferred revision.
+            if method != "initialize" {
+                return Ok(CURRENT);
+            }
+        }
+        if method == "initialize" {
             if self.legacy.is_some() {
                 return Err(error(id, -32600, "Already initialized"));
             }
@@ -182,7 +187,7 @@ impl Session {
             {
                 return Err(invalid_params(
                     id,
-                    "Expected protocolVersion, capabilities and clientInfo",
+                    "initialize requires protocolVersion, capabilities and clientInfo; use server/discover with request metadata for 2026-07-28",
                 ));
             }
             let negotiated = LEGACY
@@ -212,7 +217,7 @@ impl Session {
     ) -> Result<Value, Value> {
         let version = self.version(id, method, params)?;
         let mut result = match method {
-            "initialize" if version != CURRENT => json!({
+            "initialize" => json!({
                 "protocolVersion":version, "serverInfo":server_info(), "capabilities":{"tools":{}}
             }),
             "server/discover" if only(params, &[]) => json!({
@@ -233,6 +238,10 @@ impl Session {
             _ => return Err(error(id, -32601, "Method not found")),
         };
         if version == CURRENT {
+            if matches!(method, "server/discover" | "tools/list") {
+                result["ttlMs"] = json!(0);
+                result["cacheScope"] = json!("private");
+            }
             result["resultType"] = json!("complete");
             result["_meta"] = json!({(META_SERVER):server_info()});
         }
@@ -340,6 +349,10 @@ mod tests {
                 })
         );
         assert_eq!(out[0]["result"]["resultType"], "complete");
+        for reply in &out[..2] {
+            assert_eq!(reply["result"]["ttlMs"], 0);
+            assert_eq!(reply["result"]["cacheScope"], "private");
+        }
         assert_eq!(
             out[1]["result"]["supportedVersions"],
             json!(supported_versions())
@@ -349,6 +362,8 @@ mod tests {
             env!("WIND_APP_VERSION")
         );
         let call = &out[2]["result"];
+        assert!(call.get("ttlMs").is_none());
+        assert!(call.get("cacheScope").is_none());
         let text: Value =
             serde_json::from_str(call["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(text, call["structuredContent"]);
@@ -378,6 +393,38 @@ mod tests {
         assert_eq!(out[1]["error"]["code"], -32602);
         assert_eq!(out[2]["error"]["code"], -32601);
         assert_eq!(out[3]["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn initialize_with_request_metadata_negotiates_a_stateful_session() {
+        let metadata_only = modern(1, "initialize", json!({}));
+        let full = modern(2, "initialize", init(CURRENT)["params"].clone());
+        let mut malformed = full.clone();
+        malformed["params"]["_meta"][META_CAPABILITIES] = json!("invalid");
+        let list = json!({"jsonrpc":"2.0","id":3,"method":"tools/list"});
+        let out = exchanges(&[
+            metadata_only,
+            malformed,
+            list.clone(),
+            full.clone(),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            list,
+            full,
+        ]);
+        assert_eq!(out.len(), 6);
+        for failure in &out[..3] {
+            assert_eq!(failure["error"]["code"], -32602);
+        }
+        assert_eq!(
+            out[3]["result"],
+            json!({"protocolVersion":LEGACY[0],"serverInfo":server_info(),"capabilities":{"tools":{}}})
+        );
+        let listing = &out[4]["result"];
+        assert!(listing["tools"].is_array());
+        assert!(listing.get("ttlMs").is_none());
+        assert!(listing.get("cacheScope").is_none());
+        assert!(listing.get("resultType").is_none());
+        assert_eq!(out[5]["error"]["code"], -32600);
     }
 
     #[test]

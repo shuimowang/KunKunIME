@@ -36,9 +36,24 @@ def main(exe):
                 "io.modelcontextprotocol/clientCapabilities": {}}
     discover, listed = exchange(exe, [request(4, "server/discover", {"_meta": metadata}),
                                       request(5, "tools/list", {"_meta": metadata})])
-    assert discover["result"]["resultType"] == "complete"
+    for response in (discover, listed):
+        result = response["result"]
+        assert result["resultType"] == "complete"
+        assert result["ttlMs"] == 0 and result["cacheScope"] == "private"
     assert "2026-07-28" in discover["result"]["supportedVersions"]
     assert {t["name"] for t in listed["result"]["tools"]} == names
+
+    hybrid = {**init, "protocolVersion": "2026-07-28", "_meta": metadata}
+    initialized, listed = exchange(exe, [
+        request(6, "initialize", hybrid),
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        request(7, "tools/list", {}),
+    ])
+    assert initialized["result"]["protocolVersion"] == "2025-11-25"
+    assert initialized["result"]["serverInfo"]["name"] == "kunkun-ime"
+    assert initialized["result"]["capabilities"]["tools"] == {}
+    assert {t["name"] for t in listed["result"]["tools"]} == names
+    assert "resultType" not in listed["result"] and "ttlMs" not in listed["result"]
     print(f"MCP stdio verified with {len(names)} tools on both protocol paths")
 
 
