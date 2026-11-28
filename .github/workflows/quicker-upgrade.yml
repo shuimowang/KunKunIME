@@ -1,0 +1,53 @@
+name: Quicker Windows upgrade
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'quicker/*.cs'
+      - 'quicker/build-update-action.py'
+      - 'tests/windows/quicker_*.ps1'
+      - '.github/workflows/quicker-upgrade.yml'
+  pull_request:
+    paths:
+      - 'quicker/*.cs'
+      - 'quicker/build-update-action.py'
+      - 'tests/windows/quicker_*.ps1'
+      - '.github/workflows/quicker-upgrade.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Download two published Windows releases and verify their SHA-256
+        run: |
+          $releases = @{
+            '0.1.13' = 'b790744869adacde9466a398c077bfdb32cfd8ce4353b86153ddabf89dbb6f08'
+            '0.1.14' = '6c71319fdfee88c9b6a325401b1c4858d27aa05ef355eda1f52f47340abac3d4'
+          }
+          foreach ($version in $releases.Keys) {
+            $name = "KunKunIME-$version-Windows-x64.zip"
+            $file = Join-Path $env:RUNNER_TEMP $name
+            $url = "https://github.com/shuimowang/KunKunIME/releases/download/v$version/$name"
+            curl.exe --fail --silent --show-error --location --retry 3 --max-time 90 --output $file $url
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $file).Hash -ne $releases[$version]) {
+              throw "Could not verify $name"
+            }
+          }
+      - name: Verify file preservation, rejection of damaged packages and locked files
+        run: |
+          ./tests/windows/quicker_upgrade.ps1 -OldArchive "$env:RUNNER_TEMP/KunKunIME-0.1.13-Windows-x64.zip" -NewArchive "$env:RUNNER_TEMP/KunKunIME-0.1.14-Windows-x64.zip"
+      - name: Upgrade a running IME and read back its saved setting and two homophones
+        run: |
+          ./tests/windows/quicker_running_service.ps1 -OldArchive "$env:RUNNER_TEMP/KunKunIME-0.1.13-Windows-x64.zip" -NewArchive "$env:RUNNER_TEMP/KunKunIME-0.1.14-Windows-x64.zip"
