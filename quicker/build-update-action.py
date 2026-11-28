@@ -129,6 +129,7 @@ def build(action):
         call("创建本次升级暂存目录", "prepare", {}, {"result": "stageDir"}), download, apply, outcome])
     ready["IfSteps"] = [check, branch("仅在有新版时提示", "!string.IsNullOrEmpty({newVersion})", [prompt, do_upgrade]), launch]
     action["Options"]["LimitSingleInstance"] = True
+    payload["LimitSingleInstance"] = True
     action["Presentation"]["Description"] = "打开困困输入法词库，发现新版可一键升级并保留个人设置和词库"
     return action
 
