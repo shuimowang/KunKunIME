@@ -15,6 +15,7 @@ $packageHash = (Get-FileHash -LiteralPath $newZip.FullName).Hash
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 Add-Type -Path (Join-Path $repo 'quicker/KunkunPackageUpgrade.cs')
 Add-Type -Path (Join-Path $repo 'quicker/KunkunTsfStatus.cs')
+& (Join-Path $PSScriptRoot 'quicker_process_access.ps1')
 
 function Assert-Condition([bool]$Value, [string]$Description) {
     if (!$Value) { throw $Description }

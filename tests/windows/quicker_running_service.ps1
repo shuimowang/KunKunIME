@@ -11,6 +11,12 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -
 }
 $oldZip = Get-Item -LiteralPath $OldArchive
 $newZip = Get-Item -LiteralPath $NewArchive
+$archiveName = '^KunKunIME-(\d+\.\d+\.\d+)-Windows-x64\.zip$'
+if ($oldZip.Name -notmatch $archiveName) { throw "Expected a versioned release archive: $($oldZip.Name)" }
+$oldVersion = $Matches[1]
+if ($newZip.Name -notmatch $archiveName) { throw "Expected a versioned release archive: $($newZip.Name)" }
+$newVersion = $Matches[1]
+if ([version]$newVersion -le [version]$oldVersion) { throw 'The running-service test needs an upgrade to a newer release.' }
 $root = Join-Path $env:RUNNER_TEMP ('quicker-service-' + [guid]::NewGuid().ToString('N'))
 [IO.Compression.ZipFile]::ExtractToDirectory($oldZip.FullName, $root)
 $app = Join-Path $root '困困输入法'
@@ -94,14 +100,14 @@ print(stage, "verified a non-default setting and two same-code personal entries 
 try {
     $prior = Start-Process -FilePath $exe -ArgumentList '--service' -WorkingDirectory $app -WindowStyle Hidden -PassThru
     $before = Wait-TestService
-    if ($before.Id -ne $prior.Id -or $before.MainModule.FileVersionInfo.ProductVersion -ne '0.1.13') {
-        throw 'The control pipe is not owned by the original 0.1.13 process.'
+    if ($before.Id -ne $prior.Id -or $before.MainModule.FileVersionInfo.ProductVersion -ne $oldVersion) {
+        throw "The control pipe is not owned by the original $oldVersion process."
     }
     Test-PersistedData 'seed'
-    [KunkunPackageUpgrade]::Apply($exe, $newZip.FullName, '0.1.14', (Get-FileHash -LiteralPath $newZip.FullName).Hash, $newZip.Length)
+    [KunkunPackageUpgrade]::Apply($exe, $newZip.FullName, $newVersion, (Get-FileHash -LiteralPath $newZip.FullName).Hash, $newZip.Length)
     # Check the replacement before making any MCP call, since MCP could otherwise auto-start a missing service.
     $after = Wait-TestService
-    if (!$prior.HasExited -or $after.Id -eq $before.Id -or $after.MainModule.FileVersionInfo.ProductVersion -ne '0.1.14') {
+    if (!$prior.HasExited -or $after.Id -eq $before.Id -or $after.MainModule.FileVersionInfo.ProductVersion -ne $newVersion) {
         throw 'The updater did not replace and restart the running service.'
     }
     Test-PersistedData 'readback'

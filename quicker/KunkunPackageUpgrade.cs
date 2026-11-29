@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -11,6 +12,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 public static class KunkunPackageUpgrade
 {
@@ -334,27 +336,80 @@ public static class KunkunPackageUpgrade
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint pid);
+    static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
 
-    static Process MatchingService(string program)
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern SafeProcessHandle OpenProcess(uint access, bool inheritHandle, int processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags, StringBuilder image, ref uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(SafeProcessHandle handle, uint milliseconds);
+
+    // A service started by Windows may allow image queries and synchronization
+    // without granting the module/VM access requested by Process.MainModule.
+    sealed class MatchedProcess : IDisposable
     {
-        Process service;
+        const uint QueryLimitedInformation = 0x1000;
+        const uint Synchronize = 0x100000;
+        readonly SafeProcessHandle handle;
+        public readonly int Id;
+
+        MatchedProcess(SafeProcessHandle handle, int pid) { this.handle = handle; Id = pid; }
+
+        public static MatchedProcess Open(int pid, string program)
+        {
+            var handle = OpenProcess(QueryLimitedInformation | Synchronize, false, pid);
+            if (handle.IsInvalid)
+            {
+                int error = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                if (error == 87) return null; // the process already exited
+                throw new Win32Exception(error);
+            }
+            try
+            {
+                var image = new StringBuilder(32768);
+                uint size = (uint)image.Capacity;
+                if (!QueryFullProcessImageNameW(handle, 0, image, ref size))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (WaitForSingleObject(handle, 0) != 0) throw new Win32Exception(error);
+                }
+                else if (Same(image.ToString(), Path.GetFullPath(program)))
+                {
+                    var match = new MatchedProcess(handle, pid);
+                    handle = null; // retain this exact process across the stop request and wait
+                    return match;
+                }
+                return null;
+            }
+            finally { if (handle != null) handle.Dispose(); }
+        }
+
+        public bool WaitForExit(uint milliseconds)
+        {
+            uint result = WaitForSingleObject(handle, milliseconds);
+            if (result == 258) return false; // WAIT_TIMEOUT
+            if (result != 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return true;
+        }
+
+        public bool HasExited { get { return WaitForExit(0); } }
+        public void Dispose() { handle.Dispose(); }
+    }
+
+    static MatchedProcess MatchingService(string program)
+    {
         using (var pipe = new NamedPipeClientStream(".", "kunkun_ime_ctrl", PipeDirection.InOut))
         {
             try { pipe.Connect(500); }
             catch (TimeoutException) { return null; }
             if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid))
                 throw new IOException("无法确认正在运行的输入服务。");
-            try { service = Process.GetProcessById(checked((int)pid)); }
-            catch (ArgumentException) { return null; }
+            return MatchedProcess.Open(checked((int)pid), program);
         }
-        try
-        {
-            if (Same(service.MainModule.FileName, program)) return service;
-        }
-        catch { service.Dispose(); throw; }
-        service.Dispose();
-        return null;
     }
 
     static Process Launch(string exe, string args)
@@ -365,7 +420,7 @@ public static class KunkunPackageUpgrade
         return Process.Start(info);
     }
 
-    static void StopService(string exe, Process service, Version installed)
+    static void StopService(string exe, MatchedProcess service, Version installed)
     {
         bool legacy = installed < new Version(0, 1, 12);
         using (var pipe = new NamedPipeClientStream(".", "kunkun_ime_ctrl", PipeDirection.InOut, PipeOptions.Asynchronous))
@@ -413,13 +468,16 @@ public static class KunkunPackageUpgrade
         {
             if (process.Id == servicePid || process.SessionId != sessionId ||
                 process.MainWindowHandle == IntPtr.Zero) continue;
-            try
+            using (var target = MatchedProcess.Open(process.Id, program))
             {
-                if (!Same(process.MainModule.FileName, program)) continue;
-                if (!process.CloseMainWindow() || !process.WaitForExit(7000))
-                    throw new IOException("请关闭此安装的困困输入法设置窗口后再升级。");
+                if (target == null || target.HasExited) continue;
+                try
+                {
+                    if ((!process.CloseMainWindow() && !target.HasExited) || !target.WaitForExit(7000))
+                        throw new IOException("请关闭此安装的困困输入法设置窗口后再升级。");
+                }
+                catch (InvalidOperationException) when (target.HasExited) { }
             }
-            catch (InvalidOperationException) when (process.HasExited) { }
         }
     }
 
@@ -451,7 +509,7 @@ public static class KunkunPackageUpgrade
             }
         }
         string stage = Path.Combine(txn, "new");
-        Process service = null;
+        MatchedProcess service = null;
         Mutex guard = null;
         bool restart = false;
         bool consistent = false;
