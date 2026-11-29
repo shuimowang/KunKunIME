@@ -33,8 +33,8 @@ jobs:
       - name: Download two published Windows releases and verify their SHA-256
         run: |
           $releases = @{
-            '0.1.13' = 'b790744869adacde9466a398c077bfdb32cfd8ce4353b86153ddabf89dbb6f08'
             '0.1.14' = '6c71319fdfee88c9b6a325401b1c4858d27aa05ef355eda1f52f47340abac3d4'
+            '0.1.15' = 'bd0d56b53adcb9474ca061cb669e864e2e7530daba1ab125a0a8ea134af60890'
           }
           foreach ($version in $releases.Keys) {
             $name = "KunKunIME-$version-Windows-x64.zip"
@@ -47,7 +47,7 @@ jobs:
           }
       - name: Verify file preservation, rejection of damaged packages and locked files
         run: |
-          ./tests/windows/quicker_upgrade.ps1 -OldArchive "$env:RUNNER_TEMP/KunKunIME-0.1.13-Windows-x64.zip" -NewArchive "$env:RUNNER_TEMP/KunKunIME-0.1.14-Windows-x64.zip"
+          ./tests/windows/quicker_upgrade.ps1 -OldArchive "$env:RUNNER_TEMP/KunKunIME-0.1.14-Windows-x64.zip" -NewArchive "$env:RUNNER_TEMP/KunKunIME-0.1.15-Windows-x64.zip"
       - name: Upgrade a running IME and read back its saved setting and two homophones
         run: |
-          ./tests/windows/quicker_running_service.ps1 -OldArchive "$env:RUNNER_TEMP/KunKunIME-0.1.13-Windows-x64.zip" -NewArchive "$env:RUNNER_TEMP/KunKunIME-0.1.14-Windows-x64.zip"
+          ./tests/windows/quicker_running_service.ps1 -OldArchive "$env:RUNNER_TEMP/KunKunIME-0.1.14-Windows-x64.zip" -NewArchive "$env:RUNNER_TEMP/KunKunIME-0.1.15-Windows-x64.zip"
