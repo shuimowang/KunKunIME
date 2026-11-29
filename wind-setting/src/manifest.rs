@@ -6838,8 +6838,8 @@ mod tests {
             (
                 "邮箱后缀",
                 vec![
-                    email,
                     "input.email.suffixes",
+                    email,
                     "input.email.candidate_layout",
                 ],
             ),

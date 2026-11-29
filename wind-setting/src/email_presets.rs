@@ -127,7 +127,7 @@ pub(crate) fn control(state: &AppState, cfg: &Config) -> Element {
     .visible_when(move || !other.get().is_empty());
     let content = Element::col()
         .width_match()
-        .padding_xy(4, 4)
+        .padding_xy(16, 6)
         .spacing(12)
         .child(Element::grid(3, 6, builtins))
         .child(old_config);

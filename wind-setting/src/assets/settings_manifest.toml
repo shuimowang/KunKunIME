@@ -2303,20 +2303,20 @@ options = [
 ]
 
 [[items]]
-key = "input.email.enabled"
-group = "dict"
-section = "邮箱后缀"
-type = "toggle"
-label = "邮箱输入模式"
-hint = "拼音中文状态下，连续输入用户名再按 @，可选邮箱后缀。"
-
-[[items]]
 key = "input.email.suffixes"
 group = "dict"
 section = "邮箱后缀"
 type = "dialog_button"
 label = "内置邮箱后缀"
 hint = "只勾选你常用的邮箱。公司或学校的域名可点「添加后缀」。"
+
+[[items]]
+key = "input.email.enabled"
+group = "dict"
+section = "邮箱后缀"
+type = "toggle"
+label = "邮箱输入模式"
+hint = "拼音中文状态下，连续输入用户名再按 @，可选邮箱后缀。"
 
 [[items]]
 key = "input.email.candidate_layout"
