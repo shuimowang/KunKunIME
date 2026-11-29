@@ -75,11 +75,16 @@ fn check_phrase_presets(config: &Config, data: &Path, fixture: &Path) {
         .collect();
     assert_eq!(enabled, ["date", "time", "week"]);
     assert!(!config.input.phrase.prefix_match);
-    assert!(
-        !rows
-            .iter()
-            .any(|r| matches!(r["code"].as_str(), Some("cobd" | "coca" | "zzhb")))
-    );
+    let retired = [
+        "cobd", "coca", "cono", "cohm", "coen", "coss", "cots", "zzxe",
+        "xiaoxieewen", "zzhb", "quanzimu", "heiquanshuzi",
+    ];
+    for removed in retired {
+        assert!(rows.iter().all(|r| r["code"] != removed), "{removed} is retired");
+    }
+    let numbering = rows.iter().find(|r| r["code"] == "bianhao").unwrap();
+    assert_eq!(numbering["enabled"], false);
+    assert_eq!(numbering["preview"], "① · ② · ③ · …");
 
     let type_candidates = |code: &str| {
         tap(&c, wind_keys::keymap::VK_ESCAPE);
