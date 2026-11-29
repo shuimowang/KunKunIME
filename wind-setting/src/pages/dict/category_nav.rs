@@ -1098,6 +1098,17 @@ mod tests {
             assert!(!st.cats.open.get());
             assert!(st.open_sys_list_of("wubi86"));
             assert!(st.is_nav_selected(&NavNode::SysList));
+
+            // Search from another table in the same domain. Its nav watcher is
+            // keyed by signal versions, not values: even a redundant set would
+            // close the newly selected system list on the following frame.
+            let freq = st.tabs_for_domain().iter().position(|&tab| tab == super::super::spec::LogicalTab::Freq).unwrap();
+            st.select_nav(&NavNode::Tab(freq));
+            st.on_nav_changed();
+            let versions = (st.domain.version(), st.sub_tab.version());
+            assert!(st.open_sys_list_of("wubi86"));
+            assert_eq!((st.domain.version(), st.sub_tab.version()), versions);
+            assert_eq!(st.current_category(), WordCategory::SysDicts);
         });
     }
 
