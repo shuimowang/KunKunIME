@@ -1220,7 +1220,11 @@ const SPEC_MAIL_SUFFIX: CategorySpec = CategorySpec {
     paged: true,
     searchable: true,
     client_search: false,
-    columns: COLS_COMPLETION,
+    columns: &[ColumnSpec {
+        header: "域名",
+        weight: 3.0,
+        field: WordField::Text,
+    }],
     ops: OpFlags {
         add: true,
         edit: true,
@@ -1233,13 +1237,12 @@ const SPEC_MAIL_SUFFIX: CategorySpec = CategorySpec {
         add: "mailSuffix.add",
         update: "mailSuffix.update",
         remove: "mailSuffix.delete",
-        clear: "mailSuffix.clear",
+        clear: "mailSuffix.clearPersonal",
         ..RpcNames::EMPTY
     },
 };
 
-/// 网址输入历史。形态与 [`SPEC_MAIL_SUFFIX`] 完全一致，只换命名空间——两类共用
-/// core 的同一张表，分开只为让「清空网址历史」不波及邮箱学习。
+/// 网址输入历史。显示次数和最近使用时间，清空只影响网址记录。
 const SPEC_URL_HISTORY: CategorySpec = CategorySpec {
     category: WordCategory::UrlHistory,
     title: "常用网址",
@@ -2491,7 +2494,7 @@ mod tests {
             &json!({"text": "https://example.com"}),
         );
         assert!(!learned.manual_completion);
-        assert_eq!(mail.rpc.clear, "mailSuffix.clear");
+        assert_eq!(mail.rpc.clear, "mailSuffix.clearPersonal");
         assert_eq!(url.rpc.clear, "urlHistory.clear");
         assert_eq!(quick.rpc.clear, "quickHistory.clear");
         let clears = [mail.rpc.clear, url.rpc.clear, quick.rpc.clear];

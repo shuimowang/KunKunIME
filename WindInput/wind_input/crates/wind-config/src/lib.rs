@@ -35,6 +35,7 @@ mod value_domain_guard;
 pub mod variant;
 
 pub use code_charset::{CodeCharSet, CodeCharSetError};
+pub use config::{BUILTIN_EMAIL_SUFFIXES, is_builtin_email_suffix};
 pub use config::{
     AssociationConfig, AuxCodeShare, BoundAction, CUSTOM_DATA_DIR_NAME, CUSTOM_MANIFEST_NAME,
     CaretEnd, CodetableEnglishMerge, CodetableGlobal, CommentDictSpec, CommentStateAction, Config,

@@ -95,6 +95,12 @@ fn manual_completions_are_selectable_with_history_recording_disabled() {
     let mut cfg = Config::load(Some(&data)).unwrap();
     cfg.schema.active = "pinyin".into();
     cfg.input.email.enabled = true;
+    assert!(
+        cfg.input.email.suffixes.iter().map(String::as_str)
+            .eq(wind_config::BUILTIN_EMAIL_SUFFIXES.iter().copied()),
+        "the settings catalog must match the shipped domains and their display order"
+    );
+    cfg.input.email.suffixes.retain(|suffix| suffix != "gmx.com");
     cfg.input.url.enabled = true;
     cfg.input.url.history_enabled = false;
     cfg.keys
@@ -117,6 +123,13 @@ fn manual_completions_are_selectable_with_history_recording_disabled() {
     let list = c.web_data_rpc("mailSuffix.listPaged", &json!({})).unwrap();
     assert_eq!(list["total"], 0);
     let presets = list["presets"].as_array().unwrap();
+    assert_eq!(
+        c.web_data_rpc("mailSuffix.add", &json!({"text": "person@QQ.COM"})).unwrap(),
+        json!({"ok":true, "added":false, "text":"qq.com"})
+    );
+    assert!(store.get_completion(CompletionKind::EmailSuffix, "qq.com").unwrap().is_none());
+    let off = c.web_data_rpc("mailSuffix.add", &json!({"text": "@GMX.COM"})).unwrap_err();
+    assert!(off.to_string().contains("勾选"));
     let leading = [
         "qq.com",
         "gmail.com",
@@ -170,6 +183,11 @@ fn manual_completions_are_selectable_with_history_recording_disabled() {
     let stored = c.web_data_rpc("mailSuffix.listPaged", &json!({})).unwrap();
     assert_eq!(stored["total"], 1);
     assert_eq!(stored["items"][0]["text"], "example.org");
+    let builtin = c.web_data_rpc(
+        "mailSuffix.update",
+        &json!({"oldText":"example.org","text":"@GMX.COM"}),
+    ).unwrap_err();
+    assert!(builtin.to_string().contains("内置"));
     type_ascii(&c, "demo@exa");
     select(&c, "demo@example.org");
     type_ascii(&c, "https://docs.");

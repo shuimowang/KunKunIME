@@ -585,6 +585,11 @@ fn web_data_dispatch<H: WebDataRpc + ?Sized>(
         "mailSuffix.update" => h.web_completion_update(CompletionKind::EmailSuffix, params),
         "mailSuffix.delete" => h.web_completion_delete(CompletionKind::EmailSuffix, params),
         "mailSuffix.clear" => h.web_completion_clear(CompletionKind::EmailSuffix),
+        "mailSuffix.clearPersonal" => Ok(json!(
+            h.writable_completion_store()?.clear_completions_where(
+                CompletionKind::EmailSuffix, |domain| !wind_config::is_builtin_email_suffix(domain),
+            )?
+        )),
         "urlHistory.listPaged" => h.web_completion_list_paged(CompletionKind::UrlHistory, params),
         "urlHistory.add" => h.web_completion_add(CompletionKind::UrlHistory, params),
         "urlHistory.update" => h.web_completion_update(CompletionKind::UrlHistory, params),
@@ -2541,13 +2546,15 @@ pub trait WebDataRpc: WebDataHost {
         // 搜索是**包含**而非前缀：用户记得的多半是网址中段（搜 `example` 要能找出
         // `www.example.com`），而 store 侧只提供前缀扫描。故有搜索词或要自定义排序时
         // 全量拉取后在内存里过滤/排序——这两类数据有 `history_max` 封顶，规模可控。
-        let (page, total) = if query.is_empty() && sort.is_none() {
+        let personal_mail = kind == CompletionKind::EmailSuffix && params["personalOnly"] == true;
+        let (page, total) = if query.is_empty() && sort.is_none() && !personal_mail {
             store.list_completions(kind, "", offset, limit)?
         } else {
             let (all, _) = store.list_completions(kind, "", 0, 0)?;
             let q = query.to_lowercase();
             let mut all: Vec<_> = all
                 .into_iter()
+                .filter(|(text, _)| !personal_mail || !wind_config::is_builtin_email_suffix(text))
                 .filter(|(text, _)| q.is_empty() || text.to_lowercase().contains(&q))
                 .collect();
             if let Some((by, desc)) = sort {
@@ -2579,6 +2586,15 @@ pub trait WebDataRpc: WebDataHost {
 
     fn web_completion_add(&self, kind: CompletionKind, params: &Value) -> anyhow::Result<Value> {
         let text = completion_input::normalize(kind, str_param(params, "text")?)?;
+        if kind == CompletionKind::EmailSuffix && wind_config::is_builtin_email_suffix(&text) {
+            anyhow::ensure!(
+                self.email_suffix_presets()
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&text)),
+                "{text} 是内置后缀，请点「选择后缀…」勾选"
+            );
+            return Ok(json!({ "ok": true, "added": false, "text": text }));
+        }
         if kind == CompletionKind::QuickHistory {
             let first = text
                 .chars()
@@ -2603,6 +2619,9 @@ pub trait WebDataRpc: WebDataHost {
     fn web_completion_update(&self, kind: CompletionKind, params: &Value) -> anyhow::Result<Value> {
         let text = completion_input::normalize(kind, str_param(params, "text")?)?;
         let old = store_text(str_param(params, "oldText")?);
+        if kind == CompletionKind::EmailSuffix && wind_config::is_builtin_email_suffix(&text) {
+            anyhow::bail!("{text} 是内置后缀，请点「选择后缀…」启用或关闭");
+        }
         self.writable_completion_store()?
             .update_manual_completion(kind, &old, &text)?;
         Ok(json!({ "ok": true, "text": text }))
@@ -5236,6 +5255,29 @@ outside: rare
         let store = Arc::new(Store::open(&path).unwrap());
         let data = charsets_data_dir(tag);
         Coordinator::new_headless_with_store(Config::default(), Some(&data), store)
+    }
+
+    #[test]
+    fn personal_mail_list_and_clear_leave_builtin_usage_intact() {
+        let c = coord("personal_mail_scope");
+        let store = c.user_store().unwrap();
+        for domain in ["gmail.com", "GMAIL.COM", "work.example.org", "team.example.org"] {
+            store.record_completion(CompletionKind::EmailSuffix, domain).unwrap();
+        }
+        store.record_completion(CompletionKind::UrlHistory, "https://example.org").unwrap();
+        let page = c.web_data_rpc("mailSuffix.listPaged", &json!({
+            "personalOnly":true, "sortBy":"text", "offset":1, "limit":1
+        })).unwrap();
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["items"][0]["text"], "work.example.org");
+        let search = c.web_data_rpc("mailSuffix.listPaged", &json!({
+            "personalOnly":true, "query":"gmail"
+        })).unwrap();
+        assert_eq!(search["total"], 0);
+        assert_eq!(c.web_data_rpc("mailSuffix.clearPersonal", &json!({})).unwrap(), 2);
+        assert!(store.get_completion(CompletionKind::EmailSuffix, "gmail.com").unwrap().is_some());
+        assert!(store.get_completion(CompletionKind::UrlHistory, "https://example.org").unwrap().is_some());
+        assert_eq!(c.web_data_rpc("mailSuffix.listPaged", &json!({"personalOnly":true})).unwrap()["total"], 0);
     }
 
     #[test]

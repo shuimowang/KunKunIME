@@ -819,6 +819,8 @@ fn category_help(mgr: &DictManagerState) -> Option<&'static str> {
         }
         WordCategory::PhraseUser => Some("触发码由你自己定。例如把常用地址设为 dz，在拼音中文状态输入 dz 就能从候选里选地址。"),
         WordCategory::QuickFormat => Some("拼音中文状态下按触发键，输入 1+2*3，再按空格上屏 7。"),
+        // The email mode row already explains how @ starts a completion.
+        WordCategory::MailSuffix => None,
         WordCategory::Freq => Some("词频随选词变化。固定位置请用「候选调整」。"),
         WordCategory::Shadow if mgr.domain_kind() == DomainKind::Mixed => {
             Some("按编码调整位置或隐藏候选。添加词条请切换到码表或拼音。")
@@ -1783,6 +1785,7 @@ mod tests {
         let domains = ["custom.example", "other.example"];
         set_page(101, &domains);
         mgr.on_nav_changed();
+        assert_eq!(mgr.build_list_params()["personalOnly"], true);
         assert_eq!(mgr.total.get(), 101);
         assert_eq!(mgr.visible_rows().len(), 1);
         assert_eq!(mgr.visible_rows()[0].text, "personal.example");
@@ -1794,7 +1797,7 @@ mod tests {
         set_page(0, &domains);
         mgr.confirm_pending();
         let calls = crate::rpc::take_mock_calls();
-        assert!(calls.iter().any(|(method, _)| method == "mailSuffix.clear"));
+        assert!(calls.iter().any(|(method, _)| method == "mailSuffix.clearPersonal"));
         assert!(calls.iter().all(|(method, _)| method != "config.setItems"));
         assert!(mgr.visible_rows().is_empty());
         assert_eq!(mgr.page_status.get(), "个人后缀共 0 条");

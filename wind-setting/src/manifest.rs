@@ -1363,27 +1363,6 @@ fn field_item(state: &AppState, key: &str, item: &MItem, mode: SchemaHintMode) -
         return build_theme_follow_row(state, key, item, cfg).0;
     }
     let control = build_control(state, key, item, cfg);
-    if key == "input.email.suffixes" {
-        // A single full-width editor lets the built-in domain list wrap in place.
-        return Element::col()
-            .width_match()
-            .spacing(5)
-            .child(
-                Element::row()
-                    .width_match()
-                    .cross(Align::Center)
-                    .spacing(8)
-                    .child(Element::label(&item.label).font_size(14.0))
-                    .child(
-                        Element::label(item.hint.as_deref().unwrap_or_default())
-                            .weight(1.0)
-                            .max_lines(1)
-                            .font_size(12.0)
-                            .fg_role(Role::TextMuted),
-                    ),
-            )
-            .child(control.width_match().multiline().wrap(true).height(58));
-    }
     field_row(state, key, item, control, mode)
 }
 
@@ -2682,7 +2661,7 @@ fn build_string(state: &AppState, key: &str, item: &MItem, cfg: &Config) -> Elem
     Element::text_input(sig, item.hint.clone().unwrap_or_default()).width(200)
 }
 
-/// 空格或换行分隔的词表编辑框。邮箱后缀在宿主行中使用多行显示。
+/// 空格或换行分隔的词表编辑框。
 fn build_strlist_text(state: &AppState, key: &str, cfg: &Config) -> Element {
     use crate::dialogs::field_dialogs::{spaced_to_strlist, strlist_to_spaced};
     let read = |c: &Config, key: &str, def: &[String]| -> String {
@@ -3921,6 +3900,9 @@ fn open_dialog_button(visible: Signal<bool>) -> Element {
 /// dialog_button 控件（无 gate_key）：单个「设置…」按钮；对话框已挂根。
 /// 有 gate_key 者不走此路，由 [`build_gated_dialog_row`] 合并成「开关 + 设置」整行。
 fn build_dialog_button(state: &AppState, key: &str, item: &MItem, cfg: &Config) -> Element {
+    if key == crate::email_presets::KEY {
+        return crate::email_presets::control(state, cfg);
+    }
     let visible = build_dialog_body(state, key, item, cfg);
     if item.verb.as_deref() == Some("mix:quick_mix") {
         let mgr = state.schema_mgr.clone();

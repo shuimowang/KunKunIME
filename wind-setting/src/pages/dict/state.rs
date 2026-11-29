@@ -1223,6 +1223,9 @@ impl DictManagerState {
             _ => {}
         }
         let mut p = self.scoped_params();
+        if spec.category == WordCategory::MailSuffix {
+            p.insert("personalOnly".into(), json!(true));
+        }
         if spec.searchable {
             let q = self.search.get();
             if !q.is_empty() {
@@ -3023,6 +3026,9 @@ impl DictManagerState {
                 match (cat, value["added"] == true) {
                     (WordCategory::MailSuffix, true) => {
                         self.notify_ok(&format!("已添加邮箱后缀 {text}"))
+                    }
+                    (WordCategory::MailSuffix, false) if wind_config::is_builtin_email_suffix(&text) => {
+                        self.notify_info(&format!("{text} 已在内置邮箱后缀中启用"))
                     }
                     (WordCategory::MailSuffix, false) => {
                         self.notify_info(&format!("邮箱后缀 {text} 已在个人列表中"))

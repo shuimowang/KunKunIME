@@ -1235,7 +1235,7 @@ candidate_layout = "follow"
 # 「本键是 @ 且前面已经打了字」。空缓冲按 @ 不会进入，@ 照常作标点。
 #
 # suffixes 存 @ 之后的部分（qq.com 而不是 @qq.com）。模式内可自由输入表外的后缀，
-# 上屏后会被学下来，下次自动出现在候选里并按使用次数排到预置项前面。
+# 上屏后可学习并按使用次数排序。取消勾选的内置后缀保留使用记录，重新勾选后才参与候选。
 [input.email]
 enabled = false
 suffixes = ["qq.com", "gmail.com", "163.com", "outlook.com", "126.com", "icloud.com", "foxmail.com", "sina.com", "sina.cn", "sohu.com", "139.com", "189.cn", "aliyun.com", "yeah.net", "21cn.com", "tom.com", "hotmail.com", "yahoo.com", "live.com", "me.com", "proton.me", "protonmail.com", "aol.com", "gmx.com"]
