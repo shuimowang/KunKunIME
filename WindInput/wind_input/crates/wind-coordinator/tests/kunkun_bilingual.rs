@@ -60,6 +60,75 @@ fn select(c: &Coordinator, spelling: &str, word: &str, committed: &str) {
     println!("{spelling} -> {committed:?} (candidate {})", index + 1);
 }
 
+fn check_phrase_presets(config: &Config, data: &Path, fixture: &Path) {
+    let store =
+        std::sync::Arc::new(wind_store::Store::open(&fixture.join("phrase-test.redb")).unwrap());
+    let c = Coordinator::new_headless_with_store(config.clone(), Some(data), store);
+    let list = c
+        .web_data_rpc("phrase.listSystem", &serde_json::json!({}))
+        .unwrap();
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), 16);
+    assert!(rows.iter().all(|r| r["enabled"] == true));
+    assert!(!config.input.phrase.prefix_match);
+    let retired = [
+        "cobd", "coca", "cono", "cohm", "coen", "coss", "cots", "zzxe",
+        "xiaoxieewen", "zzhb", "quanzimu", "heiquanshuzi",
+    ];
+    for removed in retired {
+        assert!(rows.iter().all(|r| r["code"] != removed), "{removed} is retired");
+    }
+    let numbering = rows.iter().find(|r| r["code"] == "bianhao").unwrap();
+    assert_eq!(numbering["preview"], "① · ② · ③ · …");
+
+    let type_candidates = |code: &str| {
+        tap(&c, wind_keys::keymap::VK_ESCAPE);
+        for letter in code.bytes() {
+            tap(&c, letter.to_ascii_uppercase().into());
+        }
+        c.debug_all_candidate_texts()
+    };
+    let today = chrono::Local::now().format("%Y年%-m月%-d日").to_string();
+    assert!(!type_candidates("da").contains(&today));
+    assert!(type_candidates("date").iter().any(|s| s == &today || s == &chrono::Local::now().format("%Y年%-m月%-d日").to_string()));
+    let minute = chrono::Local::now().format("%H:%M").to_string();
+    assert!(
+        type_candidates("time")
+            .iter()
+            .any(|s| s == &minute || s == &chrono::Local::now().format("%H:%M").to_string())
+    );
+    assert!(type_candidates("week").iter().any(|s| matches!(
+        s.as_str(),
+        "星期一" | "星期二" | "星期三" | "星期四" | "星期五" | "星期六" | "星期日"
+    )));
+
+    let currency = rows.iter().find(|r| r["code"] == "huobi").unwrap();
+    assert_eq!(currency["preview"], "￥ · $ · € · …");
+    assert!(!type_candidates("zzhb").iter().any(|s| s == "￥"));
+    let ordinary = type_candidates("huobi");
+    assert!(ordinary.iter().any(|s| s == "货币"));
+    assert!(ordinary.iter().any(|s| s == "货币符号"));
+    assert!(!ordinary.iter().any(|s| s == "￥"));
+    for enabled in [false, true] {
+        c.web_data_rpc(
+            "phrase.setEnabled",
+            &serde_json::json!({
+                "code":"huobi", "text":currency["text"], "enabled":enabled
+            }),
+        )
+        .unwrap();
+        let candidates = type_candidates("huobi");
+        let group = candidates.iter().position(|s| s == "货币符号");
+        assert_eq!(group.is_some(), enabled, "{candidates:?}");
+        assert!(candidates.iter().any(|s| s == "货币"));
+        if let Some(index) = group {
+            assert!(index < 7, "expected the symbol group on the first page");
+            tap(&c, u32::from(b'1') + index as u32);
+            assert!(c.debug_all_candidate_texts().iter().any(|s| s == "￥"));
+        }
+    }
+}
+
 #[test]
 fn pinyin_english_and_literal_typing() {
     let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -69,7 +138,7 @@ fn pinyin_english_and_literal_typing() {
         std::fs::create_dir(&tmp).unwrap();
         std::fs::write(tmp.join("portable_mode"), "").unwrap();
         std::fs::create_dir(tmp.join("data_custom")).unwrap();
-        for file in ["config.toml", "custom.toml"] {
+        for file in ["config.toml", "custom.toml", "system.phrases.toml"] {
             std::fs::copy(
                 engine.join("data_custom").join(file),
                 tmp.join("data_custom").join(file),
@@ -97,6 +166,7 @@ fn pinyin_english_and_literal_typing() {
     let config = Config::load(Some(&data)).unwrap();
     assert_eq!(config.schema.active, "pinyin");
     assert_eq!(config.schema.available, ["pinyin", "shuangpin", "english"]);
+    check_phrase_presets(&config, &data, &fixture);
     assert!(!config.input.association.backspace_cancels_only);
     let user_config = fixture.join("userdata/config.toml");
     std::fs::create_dir_all(user_config.parent().unwrap()).unwrap();

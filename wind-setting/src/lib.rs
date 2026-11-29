@@ -18,6 +18,7 @@ mod custom_hide;
 mod dialogs;
 mod dict_window;
 mod dota2_compat;
+mod email_presets;
 mod file_assoc;
 #[cfg(windows)]
 pub mod windows_import_associations {

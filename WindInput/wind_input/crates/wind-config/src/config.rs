@@ -5631,7 +5631,7 @@ pub struct EmailConfig {
     /// 常用的那个后缀在候选里出现两次。
     ///
     /// 用户自己打出的后缀不必在表内：模式内可自由输入，上屏后会被学进补全数据，
-    /// 下次自动出现在候选里（且因为带频次，很快就会排到预置项前面）。
+    /// 下次自动出现在候选里。已关闭的内置域名保留历史，但不会参与候选。
     #[serde(default = "default_email_suffixes")]
     pub suffixes: Vec<String>,
     /// 进入邮箱模式期间的候选布局（默认跟随全局）。
@@ -5645,37 +5645,45 @@ pub struct EmailConfig {
 ///
 /// ⚠️ 这是**数组字段**（不是 map），所以用户在设置里删干净就是真的空表，不会被逐键
 /// 深合并把出厂值合回来——见 AGENTS.md「出厂预置的绑定/开关，落点必须是用户能清空的
-/// 载体」。空表时邮箱模式仍可用，只是没有预置候选，全靠学习数据。
+/// 载体」。空表时邮箱模式仍可用，自定义域名仍可手动添加和学习。
+pub const BUILTIN_EMAIL_SUFFIXES: &[&str] = &[
+    "qq.com",
+    "gmail.com",
+    "163.com",
+    "outlook.com",
+    "126.com",
+    "icloud.com",
+    "foxmail.com",
+    "sina.com",
+    "sina.cn",
+    "sohu.com",
+    "139.com",
+    "189.cn",
+    "aliyun.com",
+    "yeah.net",
+    "21cn.com",
+    "tom.com",
+    "hotmail.com",
+    "yahoo.com",
+    "live.com",
+    "me.com",
+    "proton.me",
+    "protonmail.com",
+    "aol.com",
+    "gmx.com",
+];
+
+pub fn is_builtin_email_suffix(domain: &str) -> bool {
+    BUILTIN_EMAIL_SUFFIXES
+        .iter()
+        .any(|suffix| suffix.eq_ignore_ascii_case(domain))
+}
+
 fn default_email_suffixes() -> Vec<String> {
-    [
-        "qq.com",
-        "gmail.com",
-        "163.com",
-        "outlook.com",
-        "126.com",
-        "icloud.com",
-        "foxmail.com",
-        "sina.com",
-        "sina.cn",
-        "sohu.com",
-        "139.com",
-        "189.cn",
-        "aliyun.com",
-        "yeah.net",
-        "21cn.com",
-        "tom.com",
-        "hotmail.com",
-        "yahoo.com",
-        "live.com",
-        "me.com",
-        "proton.me",
-        "protonmail.com",
-        "aol.com",
-        "gmx.com",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+    BUILTIN_EMAIL_SUFFIXES
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 impl Default for EmailConfig {

@@ -169,8 +169,6 @@ pub struct DictManagerState {
     /// 空态提示文本（无数据/未连接/无方案）；有数据时为空串（视图据此显隐覆盖层）。
     pub empty_msg: Signal<String>,
     pub(super) list_load_failed: Rc<Cell<bool>>,
-    /// 邮箱页当前生效的预置后缀。同个人条目分开，空列表也是有效配置。
-    pub(super) email_presets: Signal<Option<Vec<String>>>,
     /// 搜索框文本（可搜类别，由搜索框输入变化经响应式 effect 触发，见 [`Self::apply_search`]）。
     pub search: Signal<String>,
     /// 分页偏移（分页类别）。
@@ -373,6 +371,8 @@ pub struct DictManagerState {
     /// 列表是全表（8104 条），自己动过的那几个靠翻页根本找不到；搜索也不行——用户记不住
     /// 自己改过哪些字，正是要靠这个开关**列出来**。
     pub only_modified: Signal<bool>,
+    /// 系统短语的状态筛选：0 已启用，1 已停用。
+    pub system_phrase_filter: Signal<usize>,
     /// 临时词库筛选（t63）：次数上限（`count ≤ N`）。空串/非数字 = 不筛。
     pub temp_max_count: Signal<String>,
     /// 临时词库筛选（t63）：闲置天数（最近使用早于 N 天前）。空串/非数字 = 不筛。
@@ -668,7 +668,6 @@ impl DictManagerState {
             sort: signal(None),
             empty_msg: signal(String::new()),
             list_load_failed: Rc::new(Cell::new(false)),
-            email_presets: signal(None),
             search: signal(String::new()),
             offset: Rc::new(RefCell::new(0)),
             total: signal(0),
@@ -746,6 +745,7 @@ impl DictManagerState {
             common_edit_visible: signal(false),
             common_choice: signal(0),
             only_modified: signal(false),
+            system_phrase_filter: signal(0),
             temp_max_count: signal(String::new()),
             temp_idle_days: signal(String::new()),
             selected: Rc::new(RefCell::new(Default::default())),
@@ -1223,6 +1223,9 @@ impl DictManagerState {
             _ => {}
         }
         let mut p = self.scoped_params();
+        if spec.category == WordCategory::MailSuffix {
+            p.insert("personalOnly".into(), json!(true));
+        }
         if spec.searchable {
             let q = self.search.get();
             if !q.is_empty() {
@@ -1263,25 +1266,10 @@ impl DictManagerState {
         Value::Object(p)
     }
 
-    pub(crate) fn update_email_presets(&self, presets: Option<&Value>) {
-        let parsed = presets.and_then(|v| {
-            v.as_array()?
-                .iter()
-                .map(|entry| entry.as_str().map(str::to_owned))
-                .collect()
-        });
-        if self.email_presets.get() != parsed {
-            self.email_presets.set(parsed);
-        }
-    }
-
     /// 把 list RPC 返回应用到 rows/total 并重建列表。
     pub fn apply_rows(&self, v: &Value) {
         self.list_load_failed.set(false);
         let spec = self.current_spec();
-        if spec.category == WordCategory::MailSuffix {
-            self.update_email_presets(v.get("presets"));
-        }
         let (rows, total) = WordRow::parse_list(spec.category, spec.paged, v);
         *self.rows.borrow_mut() = rows;
         self.total.set(total);
@@ -1293,24 +1281,24 @@ impl DictManagerState {
     pub fn visible_rows(&self) -> Vec<WordRow> {
         let rows = self.rows.borrow();
         let phrase_sys = self.current_tab().phrase_system();
+        let enabled_system_phrases = self.system_phrase_filter.get() == 0;
         let client_search = self.current_spec().client_search;
         let q = self.search.get();
         let q = q.trim().to_lowercase();
         rows.iter()
             .filter(|r| match phrase_sys {
-                Some(sys) => r.is_system == sys,
+                Some(true) => r.is_system && r.enabled == enabled_system_phrases,
+                Some(false) => !r.is_system,
                 None => true,
             })
             .filter(|r| {
                 if !client_search || q.is_empty() {
                     return true;
                 }
-                // 同时匹配原始文本与显示文本：候选调整里短语规则**显示的是模板原文**，
-                // 而 `text` 是最后一次调整时的候选文本（见 `WordRow::display_text`）。
-                // 只匹配其中一边，用户按屏幕上看到的内容搜就会搜不到。
+                // 系统短语的示例、候选调整的模板和原始文本都可搜索。
                 r.code.to_lowercase().contains(&q)
                     || r.text.to_lowercase().contains(&q)
-                    || r.display_text().to_lowercase().contains(&q)
+                    || r.cell_text(WordField::Text).to_lowercase().contains(&q)
             })
             .cloned()
             .collect()
@@ -1433,6 +1421,13 @@ impl DictManagerState {
             return "无法读取列表，请检查困困输入法服务后刷新。".into();
         }
         if let Some(q) = self.active_search() {
+            if self.current_category() == WordCategory::PhraseSystem {
+                return if self.system_phrase_filter.get() == 0 {
+                    format!("已启用的短语中未找到「{q}」，也可切换到「已停用」查找。")
+                } else {
+                    format!("已停用的短语中未找到「{q}」，可清除搜索。")
+                };
+            }
             if self.current_category() == WordCategory::MailSuffix {
                 return format!("没有匹配「{q}」的个人后缀，可清除搜索。");
             }
@@ -1442,6 +1437,10 @@ impl DictManagerState {
             return "没有符合次数和闲置天数条件的词条。".into();
         }
         match self.current_category() {
+            WordCategory::PhraseSystem if self.system_phrase_filter.get() == 0 => {
+                "没有已启用的系统短语，可在「已停用」中重新启用。"
+            }
+            WordCategory::PhraseSystem => "没有已停用的系统短语。",
             WordCategory::UserDict | WordCategory::UserLib => "还没有个人词条，可点「添加词条」或「批量导入」。",
             WordCategory::PhraseUser => "还没有用户短语，可添加常用短码和对应文本。",
             WordCategory::Temp => "还没有待转正的临时词。",
@@ -1516,9 +1515,6 @@ impl DictManagerState {
             Err(e) => {
                 // 保留上一份页数及页码，刷新时仍可重试当前页；错误态隐藏计数与分页。
                 self.list_load_failed.set(true);
-                if spec.category == WordCategory::MailSuffix {
-                    self.email_presets.set(None);
-                }
                 self.clear_selection();
                 self.rows.borrow_mut().clear();
                 self.notify_err(&format!("加载失败: {e}"));
@@ -1660,11 +1656,12 @@ impl DictManagerState {
         let Some(domain) = self.resolve_domain(schema_id) else {
             return false;
         };
-        let before = (self.domain.get(), self.sub_tab.get());
-        self.navigate_to(domain, None);
-        if (self.domain.get(), self.sub_tab.get()) == before {
+        if self.domain.get() == domain {
+            // Setting a signal to its current value still bumps its version. Calling
+            // navigate_to here would schedule on_nav_changed and close this list next frame.
             self.open_sys_cats();
         } else {
+            self.navigate_to(domain, None);
             self.pending_sys_list.set(true);
         }
         true
@@ -3029,6 +3026,9 @@ impl DictManagerState {
                 match (cat, value["added"] == true) {
                     (WordCategory::MailSuffix, true) => {
                         self.notify_ok(&format!("已添加邮箱后缀 {text}"))
+                    }
+                    (WordCategory::MailSuffix, false) if wind_config::is_builtin_email_suffix(&text) => {
+                        self.notify_info(&format!("{text} 已在内置邮箱后缀中启用"))
                     }
                     (WordCategory::MailSuffix, false) => {
                         self.notify_info(&format!("邮箱后缀 {text} 已在个人列表中"))
@@ -6120,9 +6120,9 @@ mod tests {
         // 快捷输入两类，拿分页类别当样例会因 parse_list 取不到 items 而空表。
         let st = DictManagerState::new(); // domain 0 = 短语，sub_tab 0 = 系统短语
         st.apply_rows(&json!([
-            { "code": "b", "text": "乙", "weight": 2, "isSystem": true },
-            { "code": "a", "text": "甲", "weight": 30, "isSystem": true },
-            { "code": "c", "text": "丙", "weight": 4, "isSystem": true },
+            { "code": "b", "text": "乙", "weight": 2, "isSystem": true, "enabled": true },
+            { "code": "a", "text": "甲", "weight": 30, "isSystem": true, "enabled": true },
+            { "code": "c", "text": "丙", "weight": 4, "isSystem": true, "enabled": true },
         ]));
         // 无排序：保持原序。
         assert_eq!(st.table_rows.get()[0][0], "b");
@@ -6139,13 +6139,12 @@ mod tests {
             "甲",
             "display_rows 与表格同序"
         );
-        // 按权重列（2）降序：数值序 30 > 4 > 2（字符串序会是 4 > 30 > 2）。
-        st.sort.set(Some(SortKey::desc(2)));
-        st.on_sort_changed();
-        let cells = st.table_rows.get();
+        // 可排序数值字段保持数值序（系统短语的权重只在详情中展示）。
+        let mut rows = st.visible_rows();
+        sort_rows(&mut rows, WordField::Weight, SortOrder::Desc);
         assert_eq!(
-            vec![&cells[0][2], &cells[1][2], &cells[2][2]],
-            ["30", "4", "2"]
+            rows.iter().map(|r| r.weight).collect::<Vec<_>>(),
+            [30, 4, 2]
         );
     }
 
@@ -7972,6 +7971,7 @@ mod tests {
                 code: "bj".into(),
                 text: "北京".into(),
                 is_system: true,
+                enabled: true,
                 ..Default::default()
             },
             WordRow {
@@ -7998,12 +7998,14 @@ mod tests {
                 code: "nihao".into(),
                 text: "你好".into(),
                 is_system: true,
+                enabled: true,
                 ..Default::default()
             },
             WordRow {
                 code: "women".into(),
                 text: "我们".into(),
                 is_system: true,
+                enabled: true,
                 ..Default::default()
             },
         ];
@@ -8014,6 +8016,75 @@ mod tests {
         // 匹配词条也命中
         st.search.set("你".into());
         assert_eq!(st.visible_rows()[0].code, "nihao");
+    }
+
+    #[test]
+    fn system_phrase_examples_are_searchable_but_leave_operation_values_intact() {
+        let st = DictManagerState::new();
+        let phrases = json!([
+            {"code":"date","text":"$Y年$M月$D日","isSystem":true,"enabled":true},
+            {"code":"time","text":"$HH:$mm","isSystem":true,"enabled":true},
+            {"code":"week","text":"星期$WC","isSystem":true,"enabled":true},
+            {"code":"date","text":"写周报","isSystem":true,"enabled":true},
+            {"code":"clock","text":"$HH:$mm","isSystem":true,"enabled":true}
+        ]);
+        st.apply_rows(&phrases);
+        for (search, code, template, example) in [
+            ("当前日期", "date", "$Y年$M月$D日", "2026年4月8日"),
+            ("09:05", "time", "$HH:$mm", "当前时间"),
+            ("星期几", "week", "星期$WC", "星期三"),
+            ("写周报", "date", "写周报", "写周报"),
+            ("clock", "clock", "$HH:$mm", "$HH:$mm"),
+        ] {
+            st.search.set(search.into());
+            st.rebuild_list();
+            assert_eq!(st.table_rows.get().len(), 1);
+            assert!(st.table_rows.get()[0][1].contains(example));
+            let row = st.display_row(0).unwrap();
+            assert_eq!(row.code, code);
+            assert_eq!(row.text, template);
+            assert_eq!(row.display_text(), template);
+        }
+        st.search.set("$Y年$M月$D日".into());
+        assert_eq!(st.visible_rows()[0].code, "date");
+        let personal = WordRow::from_json(
+            WordCategory::PhraseUser,
+            &json!({"code":"date", "text":"$Y年$M月$D日", "isSystem":false}),
+        );
+        assert_eq!(personal.cell_text(WordField::Text), "$Y年$M月$D日");
+    }
+
+    #[test]
+    fn optional_system_phrase_moves_between_views_with_original_template() {
+        let st = DictManagerState::new();
+        let template = r#"$AA("示例", "￥€")"#;
+        let mut row = json!({
+            "code":"demo", "text":template, "category":"货币符号", "isSystem":true, "enabled":false
+        });
+        st.apply_rows(&json!([row]));
+        assert!(st.table_rows.get().is_empty());
+        st.system_phrase_filter.set(1);
+        st.search.set("货币".into());
+        st.rebuild_list();
+        assert_eq!(st.table_rows.get()[0][1], "货币符号");
+        assert_eq!(st.display_row(0).unwrap().text, template);
+        row["preview"] = json!("￥ · €");
+        st.apply_rows(&json!([row]));
+        assert_eq!(st.table_rows.get()[0][1], "货币符号 · ￥ · €");
+        assert_eq!(st.display_row(0).unwrap().display_text(), template);
+        row["enabled"] = json!(true);
+        st.apply_rows(&json!([row]));
+        assert!(st.table_rows.get().is_empty());
+        st.system_phrase_filter.set(0);
+        st.rebuild_list();
+        assert_eq!(st.display_row(0).unwrap().code, "demo");
+        row["enabled"] = json!(false);
+        st.apply_rows(&json!([row]));
+        assert!(st.table_rows.get().is_empty());
+        st.sub_tab.set(1);
+        st.search.set(String::new());
+        st.apply_rows(&json!({"items":[{"code":"mine","text":"个人短语","enabled":false}],"total":1}));
+        assert_eq!(st.display_row(0).unwrap().code, "mine");
     }
 
     /// 页码 ⇄ 偏移的换算与钳制。越界**不报错也不跳空页**：打「999」是想去最后一页。

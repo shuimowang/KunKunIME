@@ -91,7 +91,7 @@ impl WordCategory {
                 title: "添加快捷输入内容",
                 edit_title: None,
                 example: "例如 请查收附件",
-                usage: "先在「输入规则 → 快捷输入」设置触发键。进入后按内容开头或全拼补全，如 qingcha 可选「请查收附件」。",
+                usage: "手动添加的文本可按开头或全拼补全，例如 qingcha 可选「请查收附件」。自动记录可记住 reset_time 这类上屏原文。",
             },
             _ => return None,
         })
@@ -232,7 +232,7 @@ pub struct WordRow {
     /// 从系统短语列表隐去。此位供列表标注来源，并提示「删掉它即恢复系统默认」——
     /// 否则用户看到系统短语少了一条却不知道去哪儿找。
     pub overrides_system: bool,
-    /// 快捷输入专用：该条格式的示例效果（core 用示例输入跑真实候选生成，读 `sample`）。
+    /// 快捷输入格式的示例效果（`sample`），或系统短语的静态候选预览（`preview`）。
     /// 其余类别恒空。列表里全是 `$YC年$MC月$DC日` 这样的模板，光看认不出哪条是哪条。
     pub sample: String,
     /// 快捷输入专用：该条在**候选**里的 0-based 下标（读 `moveIndex`）。
@@ -299,7 +299,7 @@ pub struct WordRow {
     /// 字符集分类专用：**出厂类**（读 `builtin`）。出厂类不能删、范围只读，只能
     /// 「恢复默认」；反之是用户自建类，右键有「删除」。
     pub class_builtin: bool,
-    /// 系统词库：分组（已按来源归好；主库为「主词库」）。
+    /// 系统词库的来源分组，或系统短语在出厂文件中声明的用途。
     pub group: String,
     /// 系统词库：能不能关（主库与方案设为必选的不能）。
     pub togglable: bool,
@@ -322,6 +322,8 @@ impl WordRow {
                 enabled: b("enabled"),
                 is_system: b("isSystem"),
                 overrides_system: b("overridesSystem"),
+                group: s("category"),
+                sample: s("preview"),
                 ..Default::default()
             },
             WordCategory::UserDict | WordCategory::UserLib => WordRow {
@@ -487,10 +489,46 @@ impl WordRow {
         f
     }
 
+    /// Explain a known preset's spelling only when its actual purpose matches.
+    /// A personal phrase can reuse the same letters for entirely different text.
+    pub(super) fn trigger_hint(&self) -> Option<&'static str> {
+        if !self.is_system {
+            return None;
+        }
+        Some(match (self.code.as_str(), self.group.as_str()) {
+            ("date", "日期" | "日期（年-月-日）") => "日期的英文单词",
+            ("time", "时间" | "时间（含秒）") => "时间的英文单词",
+            ("week", "星期") => "星期的英文单词",
+            ("datetime", "日期和时间") => "date + time",
+            ("nongli", "农历日期") => "「农历」的拼音",
+            ("pianpang", "汉字偏旁") => "「偏旁」的拼音",
+            ("danwei", "计量单位") => "「单位」的拼音",
+            ("shengdiao", "拼音声调") => "「声调」的拼音",
+            ("bianhao", "带圈编号") => "「编号」的拼音",
+            ("huobi", "货币符号") => "「货币」的拼音",
+            ("jiantou", "箭头") => "「箭头」的拼音",
+            ("shuxue", "数学符号") => "「数学」的拼音",
+            ("shangbiao", "上标") => "「上标」的拼音",
+            ("xiabiao", "下标") => "「下标」的拼音",
+            _ => return None,
+        })
+    }
+
     /// 某列的展示文本（非交互列用；`Enabled`/`Kind` 由视图特殊渲染，这里给回退文本）。
     pub fn cell_text(&self, field: WordField) -> String {
         match field {
             WordField::Code => self.code.clone(),
+            WordField::Text if self.is_system && !self.group.is_empty() && !self.sample.is_empty() => {
+                format!("{} · {}", self.group, self.sample)
+            }
+            WordField::Text if self.is_system => match (self.code.as_str(), self.text.as_str()) {
+                ("date", "$Y年$M月$D日") => "当前日期，如 2026年4月8日",
+                ("time", "$HH:$mm") => "当前时间，如 09:05",
+                ("week", "星期$WC") => "星期几，如星期三",
+                _ if !self.group.is_empty() => &self.group,
+                _ => &self.text,
+            }
+            .to_owned(),
             WordField::Text => self.display_text(),
             WordField::Weight => self.weight.to_string(),
             WordField::Count if self.count < 0 => "—".to_string(),
@@ -862,12 +900,12 @@ pub struct CategorySpec {
 // 短语无「启用」数据列：启用开关是交互控件，移入表格尾部操作列（见 view::build_row_actions）。
 const COLS_PHRASE: &[ColumnSpec] = &[
     ColumnSpec {
-        header: "编码",
+        header: "触发码",
         weight: 1.0,
         field: WordField::Code,
     },
     ColumnSpec {
-        header: "短语",
+        header: "短语内容",
         weight: 2.2,
         field: WordField::Text,
     },
@@ -875,6 +913,15 @@ const COLS_PHRASE: &[ColumnSpec] = &[
         header: "权重",
         weight: 0.7,
         field: WordField::Weight,
+    },
+];
+
+const COLS_SYSTEM_PHRASE: &[ColumnSpec] = &[
+    COLS_PHRASE[0],
+    ColumnSpec {
+        header: "用途与示例",
+        weight: 3.0,
+        field: WordField::Text,
     },
 ];
 
@@ -975,7 +1022,7 @@ const SPEC_PHRASE_SYSTEM: CategorySpec = CategorySpec {
     paged: false,
     searchable: false,
     client_search: true,
-    columns: COLS_PHRASE,
+    columns: COLS_SYSTEM_PHRASE,
     ops: OpFlags {
         set_enabled: true,
         reset_default: true,
@@ -1173,7 +1220,11 @@ const SPEC_MAIL_SUFFIX: CategorySpec = CategorySpec {
     paged: true,
     searchable: true,
     client_search: false,
-    columns: COLS_COMPLETION,
+    columns: &[ColumnSpec {
+        header: "域名",
+        weight: 3.0,
+        field: WordField::Text,
+    }],
     ops: OpFlags {
         add: true,
         edit: true,
@@ -1186,13 +1237,12 @@ const SPEC_MAIL_SUFFIX: CategorySpec = CategorySpec {
         add: "mailSuffix.add",
         update: "mailSuffix.update",
         remove: "mailSuffix.delete",
-        clear: "mailSuffix.clear",
+        clear: "mailSuffix.clearPersonal",
         ..RpcNames::EMPTY
     },
 };
 
-/// 网址输入历史。形态与 [`SPEC_MAIL_SUFFIX`] 完全一致，只换命名空间——两类共用
-/// core 的同一张表，分开只为让「清空网址历史」不波及邮箱学习。
+/// 网址输入历史。显示次数和最近使用时间，清空只影响网址记录。
 const SPEC_URL_HISTORY: CategorySpec = CategorySpec {
     category: WordCategory::UrlHistory,
     title: "常用网址",
@@ -1223,7 +1273,7 @@ const SPEC_URL_HISTORY: CategorySpec = CategorySpec {
 ///
 /// 「内容」列是用户上屏过的**字面文本**（`${reset_time}`、`RESET_TIME` 这类），不是
 /// 编码——快捷输入历史按前缀匹配的就是这串文本本身。条数上限
-/// `schema.quick_input.history_max` 在「输入 → 快捷输入 → 历史条数上限」。
+/// `schema.quick_input.history_max` 在此页与快捷输入页共用一个编辑值。
 const SPEC_QUICK_HISTORY: CategorySpec = CategorySpec {
     category: WordCategory::QuickHistory,
     title: "快捷输入历史",
@@ -1818,6 +1868,34 @@ pub fn spec_for(cat: WordCategory) -> &'static CategorySpec {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn factory_trigger_hints_match_the_actual_codes_and_exclude_personal_phrases() {
+        let catalog: toml::Value =
+            include_str!("../../../../WindInput/data_custom/system.phrases.toml")
+                .parse()
+                .unwrap();
+        for item in catalog["phrases"].as_array().unwrap() {
+            let mut row = WordRow {
+                is_system: true,
+                code: item["code"].as_str().unwrap().into(),
+                group: item["category"].as_str().unwrap().into(),
+                ..Default::default()
+            };
+            let hint = row.trigger_hint().unwrap();
+            match row.code.as_str() {
+                "date" | "time" | "week" => assert!(hint.contains("英文")),
+                "datetime" => assert_eq!(hint, "date + time"),
+                _ => assert!(hint.contains("拼音"), "{}", row.code),
+            }
+            assert_eq!(row.cell_text(WordField::Code), row.code);
+            row.is_system = false;
+            assert_eq!(row.trigger_hint(), None);
+            row.is_system = true;
+            row.group = "我的项目".into();
+            assert_eq!(row.trigger_hint(), None);
+        }
+    }
 
     /// ★ [`LogicalTab::ALL`] 必须列全每个变体。
     ///
@@ -2416,7 +2494,7 @@ mod tests {
             &json!({"text": "https://example.com"}),
         );
         assert!(!learned.manual_completion);
-        assert_eq!(mail.rpc.clear, "mailSuffix.clear");
+        assert_eq!(mail.rpc.clear, "mailSuffix.clearPersonal");
         assert_eq!(url.rpc.clear, "urlHistory.clear");
         assert_eq!(quick.rpc.clear, "quickHistory.clear");
         let clears = [mail.rpc.clear, url.rpc.clear, quick.rpc.clear];

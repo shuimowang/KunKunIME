@@ -111,6 +111,27 @@ pub struct PhraseImportReport {
 /// 又留足余量给用户手动上调（约定值域 0~10000）。与系统短语常用档 800~2000 同轴。
 pub const DEFAULT_USER_PHRASE_WEIGHT: i32 = 1800;
 
+/// Create-by-literal inputs are shared by the local RPC and MCP schema.
+pub const MAX_LITERAL_CODE: usize = 32;
+pub const MAX_LITERAL_TEXT: usize = 10_000;
+
+pub fn validate_literal_phrase(code: &str, text: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=MAX_LITERAL_CODE).contains(&code.len())
+            && code.bytes().all(|c| c.is_ascii_lowercase()),
+        "触发码须为 1 至 {MAX_LITERAL_CODE} 个小写英文字母，例如 fj"
+    );
+    anyhow::ensure!(
+        !text.trim().is_empty()
+            && text.chars().count() <= MAX_LITERAL_TEXT
+            && !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')),
+        "短语内容须有可见文字，最多 {MAX_LITERAL_TEXT} 个字符，可含换行和制表符"
+    );
+    Ok(())
+}
+
 fn default_true() -> bool {
     true
 }
@@ -193,7 +214,7 @@ fn file_rows(doc: &wind_userdata::text::table::TableDoc) -> Vec<FileRow> {
 
 /// 叠加视图（设计 §2.2）：系统条目（来自 TOML，内存）∪ 文件行。修改行改写同键系统条目的字段、
 /// 归属仍是系统；用户行与系统条目同键 ⇒ 遮蔽它（`overrides_system = true`）；系统里已没有的
-/// 修改行不呈现（TOML 同步时删掉）。按 `code\0text` 升序。
+/// 修改行在有效目录载入并转成用户短语后呈现。按 `code\0text` 升序。
 fn overlay(sys: &[SystemPhrase], rows: &[FileRow]) -> Vec<PhraseRecord> {
     use std::collections::BTreeMap;
     let mut m: BTreeMap<(String, String), PhraseRecord> = sys
@@ -215,12 +236,20 @@ fn overlay(sys: &[SystemPhrase], rows: &[FileRow]) -> Vec<PhraseRecord> {
         })
         .collect();
     for r in rows {
-        let in_sys = m.get(&r.key()).is_some_and(|p| p.is_system);
+        let key = r.key();
+        let preset = m.get(&key).filter(|p| p.is_system);
+        let in_sys = preset.is_some();
         if r.overrides_system && !in_sys {
             continue;
         }
+        // Older catalogs did not have categories. An override without a category
+        // inherits the current preset's label; personal entries keep their own.
+        let category = match preset {
+            Some(p) if r.overrides_system && r.category.is_empty() => p.category.clone(),
+            _ => r.category.clone(),
+        };
         m.insert(
-            r.key(),
+            key,
             PhraseRecord {
                 code: r.code.clone(),
                 text: r.text.clone(),
@@ -229,7 +258,7 @@ fn overlay(sys: &[SystemPhrase], rows: &[FileRow]) -> Vec<PhraseRecord> {
                 enabled: r.enabled,
                 is_system: r.overrides_system,
                 overrides_system: !r.overrides_system && in_sys,
-                category: r.category.clone(),
+                category,
             },
         );
     }
@@ -323,6 +352,50 @@ impl Store {
                 overrides_system: false,
             }),
         )])
+    }
+
+    /// Add literal text without replacing a preset, an existing user row, or its metadata.
+    pub fn create_literal_phrase(&self, code: &str, text: &str) -> anyhow::Result<bool> {
+        validate_literal_phrase(code, text)?;
+        self.check_not_editing(&self.phrases_path())?;
+
+        // Keep ordinary text human-readable on disk. When template syntax could
+        // be interpreted, serialize one constant string expression with the
+        // command parser's own quoting. In particular, braces and $CC stay text.
+        let source = if text.contains(['$', '{', '\r']) {
+            use wind_cmdbar::ast::{Expr, StringPart};
+            let literal = Expr::StringLit(vec![StringPart::Text(text.to_owned())]);
+            // Template rows keep their on-disk \n and \t escapes in memory.
+            // Compare against that same representation on retries.
+            wind_wdict::escape_text_field(&format!("{{{literal}}}").replace('\r', r"\r"))
+        } else {
+            text.to_owned()
+        };
+        let same_key = |c: &str, t: &str| c == code && (t == source || t == text);
+        let catalog = self.phrase_sys.read().unwrap_or_else(|e| e.into_inner());
+        self.phrase_table().edit_current(&["code", "text"], |doc| {
+            if catalog.iter().any(|p| same_key(&p.code, &p.text))
+                || doc
+                    .rows
+                    .iter()
+                    .any(|r| same_key(doc.get(r, "code"), doc.get(r, "text")))
+            {
+                return (Vec::new(), false);
+            }
+            let row = FileRow {
+                code: code.into(),
+                text: source.clone(),
+                weight: DEFAULT_USER_PHRASE_WEIGHT,
+                position: 0,
+                enabled: true,
+                category: String::new(),
+                overrides_system: false,
+            };
+            (
+                vec![(vec![row.code.clone(), row.text.clone()], vec![row.fields()])],
+                true,
+            )
+        })
     }
 
     /// 删除一条短语的文件行（不存在静默成功）。删的是用户行或修改行；系统条目随之恢复默认。
@@ -459,7 +532,31 @@ impl Store {
         self.meta_get("phrase_sys_hash")
     }
 
-    /// 系统短语 TOML 变了：设定新的系统条目；修改行的 weight / position / category 回到 TOML 值、
+    /// 启动载入新的系统目录后，将已撤下且有个人修改的预设转为用户短语。
+    /// 未修改的预设没有文件行，会自然消失；保留的条目继续叠加原有开关、排序和权重。
+    pub fn keep_retired_phrase_overrides(&self) -> anyhow::Result<()> {
+        let system = self.system_phrases();
+        let keys: std::collections::HashSet<_> = system
+            .iter()
+            .map(|p| (p.code.as_str(), p.text.as_str()))
+            .collect();
+        self.check_not_editing(&self.phrases_path())?;
+        self.phrase_table().edit_current(&["code", "text"], |doc| {
+            let edits: Vec<_> = file_rows(doc)
+                .into_iter()
+                .filter(|r| {
+                    r.overrides_system && !keys.contains(&(r.code.as_str(), r.text.as_str()))
+                })
+                .map(|mut r| {
+                    r.overrides_system = false;
+                    (vec![r.code.clone(), r.text.clone()], vec![r.fields()])
+                })
+                .collect();
+            (edits, ())
+        })
+    }
+
+    /// 显式恢复系统默认：设定新的系统条目；修改行的 weight / position / category 回到 TOML 值、
     /// 保留 enabled；TOML 里已没有的键，其修改行删掉。用户行不动（遮蔽照旧）。
     pub fn sync_system_phrases(&self, entries: &[SystemPhrase]) -> anyhow::Result<SyncStats> {
         use std::collections::{HashMap, HashSet};
@@ -1371,7 +1468,7 @@ mod tests {
         assert_eq!(
             (a.weight, a.position),
             (1000, 1),
-            "sync 以 TOML 为准（供恢复默认/文件变更用），故补齐场景不能用它"
+            "显式恢复以 TOML 为准，故补齐场景不能用它"
         );
         let _ = std::fs::remove_file(&path);
     }
@@ -1563,9 +1660,9 @@ mod tests {
         assert!(sj.is_system && !sj.enabled);
     }
 
-    /// TOML 升级 ⇒ 修改行回到新 TOML 的权重、保留禁用；TOML 删掉的条目连同修改行消失。
+    /// 显式同步出厂设置时，修改行回到新 TOML 的权重、保留禁用。
     #[test]
-    fn toml_upgrade_resets_edits_but_keeps_disabled() {
+    fn explicit_system_sync_resets_edits_but_keeps_disabled() {
         let s = Store::open(tmp("wind_ph_upgrade.redb")).unwrap();
         s.set_system_phrases(&[sys("a", "甲", 10), sys("b", "乙", 10), sys("c", "丙", 10)])
             .unwrap();

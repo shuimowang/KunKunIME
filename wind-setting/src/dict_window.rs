@@ -5,11 +5,187 @@ use std::rc::Rc;
 
 use windui::prelude::*;
 
+use crate::pages::dict::spec::{LogicalTab, WordCategory};
+use crate::pages::dict::state::DomainKind;
 use crate::pages::dict::{category_nav::build_category_nav, view::build_page_for_with_controls};
+use crate::search::index::DictionaryTarget;
 use crate::state::AppState;
 
+// Unscoped rows also appear for other schemes in the same dictionary category.
+// The default destination is where a search from elsewhere opens the setting.
+fn placement(section: &str) -> Option<(DictionaryTarget, Option<DomainKind>)> {
+    use DictionaryTarget::Category;
+    use LogicalTab::*;
+    Some(match section {
+        "命令短语" => (Category("phrase", PhraseSystem), None),
+        "快捷输入" => (Category("quick", QuickFormat), None),
+        "邮箱后缀" => (Category("completion", MailSuffix), None),
+        "常用网址" => (Category("completion", UrlHistory), None),
+        "字符范围" => (Category("charsets", CommonChars), None),
+        "候选调整" => (Category("", Shadow), None),
+        "个人词库" => (Category("", UserDict), None),
+        "词频" => (Category("", Freq), None),
+        "拼音用户词库" => (Category("pinyin", UserDict), Some(DomainKind::Pinyin)),
+        "拼音词频" => (Category("pinyin", Freq), Some(DomainKind::Pinyin)),
+        "英文词频" => (Category("english", Freq), Some(DomainKind::English)),
+        "码表词频" => (Category("codetable", Freq), Some(DomainKind::Codetable)),
+        "拼音学习" => (Category("pinyin", Temp), Some(DomainKind::Pinyin)),
+        "英文学习" => (Category("english", Temp), Some(DomainKind::English)),
+        "码表学习" => (Category("codetable", Temp), Some(DomainKind::Codetable)),
+        "系统词库" => (DictionaryTarget::System, None),
+        _ => return None,
+    })
+}
+
+pub(crate) fn settings_location(section: &str) -> Option<DictionaryTarget> {
+    placement(section).map(|(target, _)| target)
+}
+
+fn shows_settings(
+    current: (WordCategory, DomainKind),
+    target: &DictionaryTarget,
+    engine: Option<DomainKind>,
+) -> bool {
+    let (category, domain) = current;
+    if engine.is_some_and(|kind| kind != domain) {
+        return false;
+    }
+    match target {
+        DictionaryTarget::System => category == WordCategory::SysDicts,
+        DictionaryTarget::Category(_, tab) => {
+            tab.category() == category
+                || matches!(
+                    (tab, category),
+                    (LogicalTab::PhraseSystem, WordCategory::PhraseUser)
+                        | (LogicalTab::UserDict, WordCategory::UserLib)
+                        | (LogicalTab::CommonChars, WordCategory::Charsets)
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Only reset fields belonging to this data view. A dictionary table's own
+/// "恢复默认" operates on its entries and is a separate command.
+fn resettable_fields(state: &AppState) -> impl Iterator<Item = &String> {
+    let current = (
+        state.dict_mgr.current_category(),
+        state.dict_mgr.domain_kind(),
+    );
+    let visible = move |item: &crate::manifest::MItem| {
+        !item.hidden
+            && !crate::manifest::row_is_user_hidden(
+                &state.user_hide_store,
+                &item.key,
+                &item.group,
+                &item.section,
+            )
+    };
+    state
+        .manifest
+        .order
+        .iter()
+        .filter(move |key| {
+            let Some(item) = state.manifest.get(key) else {
+                return false;
+            };
+            if item.group != "dict" {
+                return false;
+            }
+            let belongs = if current.0 == WordCategory::QuickHistory {
+                matches!(
+                    key.as_str(),
+                    crate::completion_rules::HISTORY_LIMIT | "schema.mix_modes#members"
+                )
+            } else {
+                placement(&item.section).is_some_and(|(target, engine)| shows_settings(current, &target, engine))
+            };
+            belongs && visible(item) && state.manifest.dialog_host_of(item).is_none_or(visible)
+        })
+}
+
+pub(crate) fn has_settings_to_reset(state: &AppState) -> bool {
+    resettable_fields(state).next().is_some()
+}
+
+pub(crate) fn settings_reset_keys(state: &AppState) -> Vec<String> {
+    resettable_fields(state).cloned().collect()
+}
+
+/// Register each manifest field once, before config loaders and autosave are seeded.
+/// Only the settings relevant to the current table occupy any space.
+pub(crate) fn settings_controls(state: &AppState) -> Vec<Element> {
+    use crate::widgets::{CardItem, Vis};
+    // Each category owns its scroll offset, so a visit to the URL settings
+    // does not inherit the position of the email editor.
+    let mut groups: Vec<(WordCategory, Vec<(Element, Vis)>)> = Vec::new();
+    let mgr = state.dict_mgr.clone();
+    let current = mgr
+        .table_epoch
+        .map(move |_| (mgr.current_category(), mgr.domain_kind()));
+    for (section, keys) in state.manifest.sections_of("dict") {
+        let Some((target, engine)) = placement(&section) else {
+            continue;
+        };
+        let category = match &target {
+            DictionaryTarget::System => WordCategory::SysDicts,
+            DictionaryTarget::Category(_, tab) => tab.category(),
+            _ => continue,
+        };
+        let (rows, head) = crate::manifest::section_rows_split(state, &keys);
+        let row_visibility: Vec<_> = rows.iter().map(|r| r.vis.clone()).collect();
+        let items = rows
+            .into_iter()
+            .map(|row| match row.vis {
+                Some(vis) => CardItem::RowWhen(row.el, vis),
+                None => CardItem::Row(row.el),
+            })
+            .collect();
+        let visible = crate::manifest::section_vis(state, "dict", &section);
+        let show: crate::widgets::Vis = Rc::new(move || {
+            shows_settings(current.get(), &target, engine)
+                && visible()
+                && row_visibility
+                    .iter()
+                    .any(|row| row.as_ref().is_none_or(|visible| visible()))
+        });
+        let card = crate::widgets::card_items(None, head, items, None);
+        if let Some((_, cards)) = groups.iter_mut().find(|(kind, _)| *kind == category) {
+            cards.push((card, show));
+        } else {
+            groups.push((category, vec![(card, show)]));
+        }
+    }
+    let mut panels = Vec::new();
+    for (category, cards) in groups {
+        let mut stack = Element::col().width_match().spacing(5);
+        let mut sections = Vec::new();
+        for (card, show) in cards {
+            let visible = show.clone();
+            stack = stack.child(card.visible_when(move || visible()));
+            sections.push(show);
+        }
+        let scroll = Element::scroll().width_match();
+        let scroll = match category {
+            // Short sections use natural height instead of reserving space for a long list.
+            WordCategory::UserDict | WordCategory::Shadow | WordCategory::Temp => {
+                scroll.max_height(105)
+            }
+            _ => scroll.weight(0.78).max_height(232),
+        };
+        panels.push(
+            scroll
+                .child(stack)
+                .visible_when(move || sections.iter().any(|show| show())),
+        );
+    }
+    let (history, show_history) = crate::completion_rules::quick_history_controls(state);
+    panels.push(history.visible_when(move || show_history()));
+    panels
+}
+
 /// 在固定主导航右侧显示当前范围的分类与词表。
-pub fn build_content(app: Rc<RefCell<AppState>>) -> Element {
+pub fn build_content(app: Rc<RefCell<AppState>>, controls: Vec<Element>) -> Element {
     let mgr = app.borrow().dict_mgr.clone();
     let app_menu = app.clone();
     let sidebar = build_category_nav(&mgr).on_context_menu(move || {
@@ -34,13 +210,7 @@ pub fn build_content(app: Rc<RefCell<AppState>>) -> Element {
                 .height_match()
                 .bg_role(Role::Divider),
         )
-        .child(
-            build_page_for_with_controls(
-                mgr.clone(),
-                crate::completion_rules::controls(&app.borrow()),
-            )
-            .weight(1.0),
-        );
+        .child(build_page_for_with_controls(mgr.clone(), controls).weight(1.0));
 
     let current = app.clone();
     let body = body.visible_when(move || !current.borrow().awaiting_dict_target());
@@ -65,13 +235,59 @@ mod tests {
 
     fn build_tree(app: &Rc<RefCell<AppState>>) -> Tree {
         let mut tree = Tree::new();
-        let root = build_content(app.clone())
+        let controls = settings_controls(&app.borrow());
+        let root = build_content(app.clone(), controls)
             .width(W)
             .height(H)
             .build(&mut tree);
         tree.root = Some(root);
         tree.layout_root(Size::new(W, H), &mut windui::text::NullTextEngine);
         tree
+    }
+
+    #[test]
+    fn quick_settings_leave_room_for_formats_in_a_short_window() {
+        let _g = crate::rpc::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("WIND_RPC_MOCK", "1") };
+        let state = AppState::empty();
+        state
+            .dict_mgr
+            .domain
+            .set(crate::pages::dict::state::DOMAIN_QUICK);
+        state.dict_mgr.on_nav_changed();
+        let mut column = Element::col().fill();
+        for panel in settings_controls(&state) {
+            column = column.child(panel);
+        }
+        // Space left by the page header, toolbar and footer at the minimum window size.
+        let mut tree = Tree::new();
+        let root = column
+            .child(Element::leaf().width_match().weight(1.0))
+            .build(&mut tree);
+        tree.root = Some(root);
+        tree.layout_root(Size::new(400, 150), &mut windui::text::NullTextEngine);
+        let nodes = &tree.get(root).unwrap().children;
+        let visible: Vec<_> = nodes
+            .iter()
+            .copied()
+            .filter(|id| tree.get(*id).unwrap().effective_visible())
+            .collect();
+        assert_eq!(
+            visible.len(),
+            2,
+            "only the quick settings and the format table occupy space"
+        );
+        assert!(
+            tree.abs_bounds(visible[0]).h >= 40,
+            "trigger button remains reachable"
+        );
+        assert!(
+            tree.abs_bounds(visible[1]).h >= 78,
+            "room for a header and an editable format row"
+        );
+        unsafe { std::env::remove_var("WIND_RPC_MOCK") };
     }
 
     /// 接线守护：在**真实词库窗**的左栏空白处右击，快速导入菜单要真的弹出来。

@@ -897,16 +897,15 @@ pub(crate) fn visible_keys(manifest: &Manifest) -> Vec<String> {
         .collect()
 }
 
-/// section 内的全部 key（含 hidden），按 manifest 原序。
+/// Use the engine key rather than the global page location: learning and
+/// frequency settings live beside their dictionaries, while these per-scheme
+/// overrides still describe the same core fields.
 fn section_keys(manifest: &Manifest) -> Vec<String> {
     manifest
-        .sections_of("schema")
-        .into_iter()
-        .find(|(s, _)| s == CT_SECTION)
-        .map(|(_, k)| k)
-        .unwrap_or_default()
-        .into_iter()
+        .order
+        .iter()
         .filter(|k| k.starts_with(MANIFEST_PREFIX))
+        .cloned()
         .collect()
 }
 

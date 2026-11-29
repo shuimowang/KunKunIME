@@ -506,6 +506,60 @@ fn a_suffix_present_in_both_sources_appears_once() {
 }
 
 #[test]
+fn disabled_builtins_do_not_return_from_history_or_take_candidate_slots() {
+    let mut cfg = email_cfg();
+    cfg.input.email.suffixes = vec!["legacy.example".into()];
+    let (c, store) = coord_with("disabled_presets", cfg);
+    let kind = CompletionKind::EmailSuffix;
+
+    for domain in wind_config::BUILTIN_EMAIL_SUFFIXES {
+        store.add_manual_completion(kind, domain).unwrap();
+    }
+    store.record_completion(kind, "GMAIL.COM").unwrap();
+    for i in 0..30 {
+        store
+            .record_completion(kind, &format!("z{i:02}.example"))
+            .unwrap();
+    }
+    let show = |prefix: &str| {
+        press_letter(&c, 'a');
+        press_at(&c);
+        for ch in prefix.chars() {
+            press_letter(&c, ch);
+        }
+        let candidates = c.debug_all_candidate_texts();
+        press(&c, wind_keys::keymap::VK_ESCAPE);
+        candidates
+    };
+
+    let all = show("");
+    assert_eq!(all.len(), 30);
+    assert!(all.iter().all(|v| v.starts_with("a@z")));
+    assert!(show("gm").is_empty());
+    assert_eq!(show("leg"), ["a@legacy.example"]);
+
+    c.refresh_config_in_memory(|cfg| cfg.input.email.suffixes.push("GmAiL.cOm".into()));
+    let gmail = show("gm");
+    assert_eq!(gmail.len(), 1);
+    assert!(gmail[0].eq_ignore_ascii_case("a@gmail.com"));
+    assert!(
+        store
+            .get_completion(kind, "gmail.com")
+            .unwrap()
+            .unwrap()
+            .manual
+    );
+    assert_eq!(
+        store
+            .get_completion(kind, "GMAIL.COM")
+            .unwrap()
+            .unwrap()
+            .count,
+        1
+    );
+}
+
+#[test]
 fn learning_stops_when_the_mode_is_switched_off_mid_session() {
     // 闸门在写入侧也要有：开关是运行时可改的，不能只在进入模式时判一次。
     let (c, store) = coord_with("offlearn", email_cfg());

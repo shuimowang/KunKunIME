@@ -453,9 +453,18 @@ impl Store {
     ///
     /// **只清这一类**：用户在设置里点「清空网址历史」不该顺带把邮箱后缀学习也抹掉。
     pub fn clear_completions(&self, kind: CompletionKind) -> anyhow::Result<usize> {
+        self.clear_completions_where(kind, |_| true)
+    }
+
+    /// Remove the same subset the caller shows in its list, in one edit.
+    pub fn clear_completions_where(
+        &self,
+        kind: CompletionKind,
+        remove: impl Fn(&str) -> bool,
+    ) -> anyhow::Result<usize> {
         let mut g = self.completions();
         let before = g.map.len();
-        g.map.retain(|(k, _), _| *k != kind.as_str());
+        g.map.retain(|(k, text), _| *k != kind.as_str() || !remove(text));
         let removed = before - g.map.len();
         g.dirty |= removed > 0;
         g.generation += 1;

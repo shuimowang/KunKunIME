@@ -313,7 +313,13 @@ impl PhraseLayer {
     /// 解析 system.phrases.toml 为原始条目（platform 过滤，默认 weight=1000/position=0）。
     /// 供 coordinator 同步进 store；文件缺失/解析失败 → 空。
     pub fn parse_system_entries(path: &std::path::Path) -> Vec<SystemPhraseEntry> {
-        Self::parse_system_entries_for(path, CURRENT_PLATFORM)
+        Self::read_system_entries(path).unwrap_or_default()
+    }
+
+    /// A valid but empty catalog retires all presets. An unreadable catalog must
+    /// never trigger changes to the user's saved phrase overrides.
+    pub fn read_system_entries(path: &Path) -> Option<Vec<SystemPhraseEntry>> {
+        Self::read_entries_for(path, CURRENT_PLATFORM)
     }
 
     /// 同 [`Self::parse_system_entries`]，但按指定平台（`windows` / `macos` / `linux` / `android`）过滤。
@@ -324,15 +330,16 @@ impl PhraseLayer {
         path: &std::path::Path,
         platform: &str,
     ) -> Vec<SystemPhraseEntry> {
-        let content = match std::fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(_) => return Vec::new(),
-        };
+        Self::read_entries_for(path, platform).unwrap_or_default()
+    }
+
+    fn read_entries_for(path: &Path, platform: &str) -> Option<Vec<SystemPhraseEntry>> {
+        let content = std::fs::read_to_string(path).ok()?;
         let parsed: PhrasesFile = match toml::from_str(&content) {
             Ok(p) => p,
             Err(e) => {
                 warn!("Parse phrases failed {}: {}", path.display(), e);
-                return Vec::new();
+                return None;
             }
         };
         let mut out = Vec::new();
@@ -349,7 +356,7 @@ impl PhraseLayer {
                 enabled: r.enabled.unwrap_or(true),
             });
         }
-        out
+        Some(out)
     }
 
     /// 从 [`PhraseSeed`] 记录构建短语层（调用方只传 enabled 项）。

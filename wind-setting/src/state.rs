@@ -163,8 +163,9 @@ pub struct FieldRegistry {
     /// 就成了挂根节点里的死句柄（ModalScrim 的 `on_update` 一读即崩），必须由根层的
     /// keyed 容器随代重挂（见 `shell::build`）。
     pub dialogs: RefCell<Vec<Element>>,
-    /// 邮箱与网址的扩展设置同时供输入规则的搜索结果和词库页使用。
-    pub completion_rule_dialogs: RefCell<Vec<Element>>,
+    /// 快捷输入设置和快捷输入历史两处共用实际控件的信号。
+    pub quick_history_enabled: Cell<Option<Signal<bool>>>,
+    pub quick_history_limit: Cell<Option<Signal<f64>>>,
     /// 外观页**当前代**批内的对话框（[`Self::end_page_batch`] 移交，整批替换）。
     ///
     /// 消费方是 shell 层按 [`AppState::appearance_pinned`] 分叉的 keyed 容器：代次一变
@@ -263,7 +264,8 @@ impl FieldRegistry {
         self.select_indices.borrow_mut().clear();
         self.loaders.borrow_mut().clear();
         self.dialogs.borrow_mut().clear();
-        self.completion_rule_dialogs.borrow_mut().clear();
+        self.quick_history_enabled.set(None);
+        self.quick_history_limit.set(None);
         self.appearance_dialogs.borrow_mut().clear();
         *self.page_carry.borrow_mut() = None;
         self.appearance_dialogs_gen.set(0);
@@ -2036,7 +2038,6 @@ impl AppState {
     pub fn apply_external_config_change(&mut self, key: &str, value: Value) -> usize {
         self.base_config.set_path(key, value.clone());
         self.current_config.set_path(key, value);
-        self.sync_email_presets(key);
 
         // 同一配置路径可能有多个控件（视图 key 形如 `<路径>#<视图名>`），逐个灌回。
         let cfg = self.base_config.clone();
@@ -3186,33 +3187,26 @@ impl AppState {
         }
     }
 
-    /// 恢复本页为系统默认值：用空 Config 跑当前页各 key 的加载器（回落 manifest 默认）。
-    /// 仅改 Signal（控件即时显示默认值），不落盘——用户再「应用设置」持久化。
+    /// 只恢复当前设置页或词库分类的配置；自动保存沿用控件的既有 writer。
     pub fn reset_current_page(&self) {
-        // ⛔ 曾经是 `Config::from_value({})`（纯 L1、未折算），两处都错：顶码上屏这类
-        // 出厂经 L2 置开的项会被误关，而引导键类字段读的 `keys.key_actions` 恒为空
-        // ⇒ 快捷输入的 `;` 一恢复就没了（清空即禁用）。见 [`core_defaults_config`]。
+        let keys = if self.dictionary_visible.get() {
+            crate::dict_window::settings_reset_keys(self)
+        } else {
+            self.current_tab_groups()
+                .iter()
+                .flat_map(|group| self.manifest.sections_of(group))
+                .flat_map(|(_, keys)| keys)
+                .collect()
+        };
         let seed = crate::manifest::key_action_default_bindings(self);
-        let def = crate::manifest::core_defaults_config(&seed);
-        let loaders = self.fields.loaders.borrow();
-        let mut n = 0usize;
-        for g in self.current_tab_groups() {
-            for (_sec, keys) in self.manifest.sections_of(g) {
-                for k in keys {
-                    if let Some(l) = loaders.get(&k) {
-                        l(&def);
-                        n += 1;
-                    }
-                }
+        let def = match crate::manifest::read_core_defaults_config(&seed) {
+            Ok(def) => def,
+            Err(err) => {
+                self.notify_err(format!("无法读取本页的出厂设置：{err}"));
+                return;
             }
-        }
-        // keys.global_hotkeys 非清单项（由功能键「全局」勾选经收集器登记），手动纳入「按键」页恢复。
-        if self.current_tab_groups().contains(&"keys")
-            && let Some(l) = loaders.get("keys.global_hotkeys")
-        {
-            l(&def);
-            n += 1;
-        }
+        };
+        let n = self.reset_fields_from(&keys, &def);
         self.feedback.set(Some((
             ToastKind::Info,
             if n == 0 {
@@ -3221,6 +3215,82 @@ impl AppState {
                 format!("已恢复本页 {n} 项为默认值")
             },
         )));
+    }
+
+    fn reset_fields_from(&self, keys: &[String], defaults: &Config) -> usize {
+        let loaders = self.fields.loaders.borrow();
+        let mut restored = 0;
+        let history_only = self.dictionary_visible.get()
+            && self.dict_mgr.current_category()
+                == crate::pages::dict::spec::WordCategory::QuickHistory;
+        for key in keys {
+            let Some(load) = loaders.get(key) else {
+                continue;
+            };
+            if history_only && key == "schema.mix_modes#members" {
+                // This table exposes only the history switch, not other sources or their order.
+                if let Some(enabled) = self.fields.quick_history_enabled.get()
+                    && let Some(members) = defaults
+                        .get_array("schema.mix_modes")
+                        .and_then(|modes| crate::mix_members::mix_mode_members(modes, "quick_mix"))
+                {
+                    enabled.set(
+                        members
+                            .iter()
+                            .any(|m| m == crate::completion_rules::HISTORY_MEMBER),
+                    );
+                    restored += 1;
+                }
+                continue;
+            }
+            let item = self.manifest.get(key);
+            if let Some((item, verb)) = item.and_then(|i| {
+                i.verb
+                    .as_deref()
+                    .filter(|_| i.typ == "dialog_button_key_action")
+                    .map(|v| (i, v))
+            }) {
+                if !self.schema_mgr.key_actions_loaded.get() {
+                    continue;
+                }
+                let mut bindings = self.schema_mgr.key_actions.borrow_mut();
+                let available =
+                    crate::manifest::available_trigger_defaults(defaults, verb, &bindings);
+                for option in &item.options {
+                    if bindings.get(&option.value).is_some_and(|v| v == verb) {
+                        bindings.remove(&option.value);
+                    }
+                    if available.contains(&option.value) {
+                        bindings.insert(option.value.clone(), verb.to_string());
+                    }
+                }
+                let scoped =
+                    Config::from_value(serde_json::json!({"keys":{"key_actions":&*bindings}}));
+                drop(bindings);
+                load(&scoped);
+            } else {
+                load(defaults);
+            }
+            // One global flag belongs to its own hotkey. A dictionary reset must
+            // not replace the rest of keys.global_hotkeys, nor vice versa.
+            if item.is_some_and(|i| i.global)
+                && let Some(field) = key.strip_prefix("keys.")
+                && let Some((_, flag)) = self
+                    .fields
+                    .global_flags
+                    .borrow()
+                    .iter()
+                    .find(|(name, _)| name == field)
+            {
+                flag.set(
+                    defaults
+                        .get_array("keys.global_hotkeys")
+                        .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(field))),
+                );
+            }
+            restored += 1;
+        }
+        restored
     }
 
     /// 从服务端重新加载配置：丢弃未保存改动，重新读取并灌回所有 Signal。
@@ -3367,7 +3437,6 @@ impl AppState {
             }
             self.base_config.set_path(&item.key, item.value.clone());
             self.current_config.set_path(&item.key, item.value.clone());
-            self.sync_email_presets(&item.key);
             if let Some(baseline) = self.autosave.displayed.get_mut().as_mut() {
                 baseline.set_path(&item.key, item.value.clone());
             }
@@ -3376,12 +3445,6 @@ impl AppState {
         applied
     }
 
-    fn sync_email_presets(&self, changed: &str) {
-        if matches!(changed, "input" | "input.email" | "input.email.suffixes") {
-            self.dict_mgr
-                .update_email_presets(self.current_config.get_path("input.email.suffixes"));
-        }
-    }
 }
 
 /// 这次保存有没有动到主题选择（`ui.theme.*`：主题名、明暗模式）。动了就得重拉跟随值。
@@ -4543,6 +4606,123 @@ mod trigger_conflict_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictionary_reset_history_keeps_other_sources_their_order_and_other_categories() {
+        use crate::completion_rules::{HISTORY_LIMIT, HISTORY_MEMBER};
+        use crate::pages::dict::state::DOMAIN_COMPLETION;
+        let mut st = AppState::empty();
+        st.dictionary_visible.set(true);
+        st.dict_mgr.domain.set(DOMAIN_COMPLETION);
+        st.dict_mgr.sub_tab.set(2);
+        st.current_config = Config::from_value(serde_json::json!({
+            "schema": {"quick_input":{"history_max":21}, "mix_modes":[{
+                "id":"quick_mix","members":["english","quick_input.history","vendor.custom","quick_input.calc"]
+            }]},
+            "input":{"email":{"enabled":false},"url":{"enabled":true}}
+        }));
+        let original = st.current_config.clone();
+        for key in [
+            "schema.mix_modes#members",
+            HISTORY_LIMIT,
+            "input.email.enabled",
+            "input.url.enabled",
+        ] {
+            let _row = crate::manifest::field(&st, key);
+        }
+        let defaults = Config::from_value(serde_json::json!({
+            "schema":{"quick_input":{"history_max":1000},"mix_modes":[{"id":"quick_mix","members":["quick_input.calc","english"]}]},
+            "input":{"email":{"enabled":true},"url":{"enabled":false}}
+        }));
+        let keys = crate::dict_window::settings_reset_keys(&st);
+        assert_eq!(st.reset_fields_from(&keys, &defaults), 2);
+        let draft = st.draft_config();
+        assert_eq!(
+            draft.get_path(HISTORY_LIMIT),
+            Some(&serde_json::json!(1000))
+        );
+        let actual = crate::mix_members::mix_mode_members(
+            draft.get_array("schema.mix_modes").unwrap(),
+            "quick_mix",
+        )
+        .unwrap();
+        assert!(!actual.iter().any(|m| m == HISTORY_MEMBER));
+        assert_eq!(actual, ["english", "vendor.custom", "quick_input.calc"]);
+        assert_eq!(draft.get_path("input"), original.get_path("input"));
+    }
+
+    #[test]
+    fn dictionary_reset_uses_product_bindings_and_does_not_claim_other_keys() {
+        use crate::pages::dict::state::DOMAIN_QUICK;
+        let _guard = crate::rpc::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            std::env::set_var("WIND_RPC_MOCK", "1");
+        }
+        let st = AppState::empty();
+        st.dictionary_visible.set(true);
+        st.dict_mgr.domain.set(DOMAIN_QUICK);
+        st.schema_mgr.key_actions_loaded.set(true);
+        *st.schema_mgr.key_actions.borrow_mut() = [
+            ("semicolon".into(), "mix:quick_mix".into()),
+            ("backtick".into(), "temp_english".into()),
+            ("f9".into(), "mix:quick_mix".into()),
+        ]
+        .into_iter()
+        .collect();
+        let _row = crate::manifest::field(&st, "schema.mix_modes");
+        crate::rpc::force_mock_reply(
+            "config.getDefaults",
+            Some(serde_json::json!({
+                "keys":{"key_actions":{"semicolon":"none","backtick":"mix:quick_mix"}}
+            })),
+        );
+        st.reset_current_page();
+        crate::rpc::force_mock_reply("config.getDefaults", None);
+        unsafe {
+            std::env::remove_var("WIND_RPC_MOCK");
+        }
+        let map = st.schema_mgr.key_actions.borrow();
+        assert!(!map.get("semicolon").is_some_and(|v| v == "mix:quick_mix"));
+        assert_eq!(
+            map.get("backtick").map(String::as_str),
+            Some("temp_english")
+        );
+        assert_eq!(map.get("f9").map(String::as_str), Some("mix:quick_mix"));
+    }
+
+    #[test]
+    fn dictionary_reset_global_flag_changes_only_on_its_own_hotkey() {
+        let mut st = AppState::empty();
+        st.current_config = Config::from_value(serde_json::json!({"keys":{
+            "open_dictionary":"ctrl+f2","open_settings":"ctrl+f3",
+            "global_hotkeys":["open_dictionary", "open_settings", "custom_hidden_key"]
+        }}));
+        for key in ["keys.open_dictionary", "keys.open_settings"] {
+            let _row = crate::manifest::field(&st, key);
+        }
+        crate::manifest::register_global_hotkeys_collector(&st);
+        let def = Config::from_value(serde_json::json!({"keys":{
+            "open_dictionary":"none","open_settings":"none","global_hotkeys":[]
+        }}));
+        assert_eq!(
+            st.reset_fields_from(&["keys.open_dictionary".into()], &def),
+            1
+        );
+        let draft = st.draft_config();
+        assert_eq!(
+            draft.get_path("keys.open_settings"),
+            Some(&serde_json::json!("ctrl+f3"))
+        );
+        assert_eq!(
+            draft.get_array("keys.global_hotkeys").unwrap(),
+            &serde_json::json!(["custom_hidden_key", "open_settings"])
+                .as_array()
+                .unwrap()
+                .clone()
+        );
+    }
 
     /// 冲突报告里生僻字动词要显示人话，而不是原样回显 `rare_char`（GH#146 同批）。
     #[test]

@@ -964,11 +964,11 @@ fn build_view_dialog(mgr: &DictManagerState) -> Element {
 
     let body = dialog_body()
         .child(labeled_field(
-            "编码",
+            "触发码",
             Element::text_input(mgr.view_code, "").weight(1.0),
         ))
         .child(labeled_field(
-            "内容",
+            "模板",
             Element::text_input(mgr.view_text, "")
                 .multiline()
                 .wrap(true)

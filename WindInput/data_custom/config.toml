@@ -19,6 +19,9 @@ select_keys_commit = false
 select_keys_as_punctuation = true
 backspace_cancels_only = false
 
+[input.phrase]
+prefix_match = false
+
 [keys]
 select_key_groups = []
 

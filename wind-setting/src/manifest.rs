@@ -1636,23 +1636,12 @@ fn build_dialog_group_row_with(
     use crate::dialogs::field_dialogs::build_group_dialog;
     // 成员项（按 manifest 顺序；group id 约定全局唯一以免跨 section 误吸）→ field() 行 → 分组对话框。
     let member_keys = state.manifest.dialog_members(key);
-    let completion_rule = crate::completion_rules::for_key(key);
     // 成员全被定制版藏掉：没有可点开的东西，退回普通的一行。
     if member_keys.is_empty() {
-        if let Some(rule) = completion_rule {
-            register_toggle(state, key, cfg);
-            return field_row(state, key, item, rule.link(state), mode);
-        }
         return field_with(state, key, mode);
     }
     // 宿主控件本体（与 field() 共用 build_control，避免分派漂移）。
-    let control = match completion_rule {
-        Some(rule) => {
-            register_toggle(state, key, cfg);
-            rule.link(state)
-        }
-        None => build_control(state, key, item, cfg),
-    };
+    let control = build_control(state, key, item, cfg);
     // 成员里「宿主开着才可用」那半句条件去掉：宿主关着时用户点开对话框却一项也调不了，
     // 只能关框、开宿主、再进来。改为照常可调，顶部提示「宿主未开启，暂不生效」。
     let mut host_clause: Option<String> = None;
@@ -1706,10 +1695,6 @@ fn build_dialog_group_row_with(
         .borrow_mut()
         .insert(key.to_string(), visible);
     let dlg = build_group_dialog(visible, &format!("{} · 扩展设置", item.label), rows, None);
-    if completion_rule.is_some() {
-        state.fields.completion_rule_dialogs.borrow_mut().push(dlg);
-        return field_row(state, key, item, control, mode);
-    }
     register_dialog(state, dlg);
 
     let btn = Element::button("扩展设置")
@@ -2588,11 +2573,9 @@ fn build_number(state: &AppState, key: &str, item: &MItem, cfg: &Config) -> Elem
     let def = state.capabilities.default_for(key).as_f64().unwrap_or(0.0);
     let cur = cfg.get_f64(key).unwrap_or(def);
     let sig = signal(cur);
-    let (min, max, step) = (
-        item.min.unwrap_or(0.0),
-        item.max.unwrap_or(100.0),
-        item.step.unwrap_or(1.0),
-    );
+    if key == crate::completion_rules::HISTORY_LIMIT {
+        state.fields.quick_history_limit.set(Some(sig));
+    }
     // 写回该编码成 serde_json 的 Int 变体还是 Float 变体，得看 capability 登记的字段类型，
     // 不能猜——core 的 int 型字段严格校验，必须收整数；但 float 型字段（如 half_life、
     // font_size）取整数值时若也按整数写回，会跟 config.get 返回的 Float 变体在 Value
@@ -2626,7 +2609,17 @@ fn build_number(state: &AppState, key: &str, item: &MItem, cfg: &Config) -> Elem
         key.to_string(),
         Box::new(move |c: &Config| sig.set(c.get_f64(&kl).unwrap_or(def))),
     );
-    Element::stepper(sig, min, max, step).width(CTRL_W)
+    number_editor(item, sig)
+}
+
+pub(crate) fn number_editor(item: &MItem, sig: Signal<f64>) -> Element {
+    Element::stepper(
+        sig,
+        item.min.unwrap_or(0.0),
+        item.max.unwrap_or(100.0),
+        item.step.unwrap_or(1.0),
+    )
+    .width(CTRL_W)
 }
 
 fn build_string(state: &AppState, key: &str, item: &MItem, cfg: &Config) -> Element {
@@ -2668,10 +2661,7 @@ fn build_string(state: &AppState, key: &str, item: &MItem, cfg: &Config) -> Elem
     Element::text_input(sig, item.hint.clone().unwrap_or_default()).width(200)
 }
 
-/// strlist 的行内编辑：一个文本框，空格分隔（网址前缀、邮箱后缀这类短列表）。
-///
-/// 与 `dialog_button` 的空格分隔编辑读写同构（见 [`build_dialog_button_spaced`]），只是不再
-/// 另开一层对话框——这几项本身就放在「扩展设置」对话框里，再套一层框就是框中框。
+/// 空格或换行分隔的词表编辑框。
 fn build_strlist_text(state: &AppState, key: &str, cfg: &Config) -> Element {
     use crate::dialogs::field_dialogs::{spaced_to_strlist, strlist_to_spaced};
     let read = |c: &Config, key: &str, def: &[String]| -> String {
@@ -2985,12 +2975,14 @@ pub fn register_global_hotkeys_collector(state: &AppState) {
         .borrow_mut()
         .push(Box::new(move |c: &mut Config| {
             // 排序使输出确定（数组按值相等比对，避免顺序差异误判 dirty / 每次保存重排）。
-            let mut names: Vec<String> = pairs_w
-                .iter()
-                .filter(|(_, s)| s.get())
-                .map(|(f, _)| f.clone())
+            let mut names: Vec<String> = c.get_array("keys.global_hotkeys")
+                .into_iter().flatten().filter_map(Value::as_str)
+                .filter(|name| !pairs_w.iter().any(|(field, _)| field == name))
+                .map(str::to_owned)
                 .collect();
+            names.extend(pairs_w.iter().filter(|(_, s)| s.get()).map(|(f, _)| f.clone()));
             names.sort();
+            names.dedup();
             let arr: Vec<Value> = names.into_iter().map(Value::String).collect();
             c.set_path("keys.global_hotkeys", Value::Array(arr));
         }));
@@ -3908,7 +3900,53 @@ fn open_dialog_button(visible: Signal<bool>) -> Element {
 /// dialog_button 控件（无 gate_key）：单个「设置…」按钮；对话框已挂根。
 /// 有 gate_key 者不走此路，由 [`build_gated_dialog_row`] 合并成「开关 + 设置」整行。
 fn build_dialog_button(state: &AppState, key: &str, item: &MItem, cfg: &Config) -> Element {
+    if key == crate::email_presets::KEY {
+        return crate::email_presets::control(state, cfg);
+    }
     let visible = build_dialog_body(state, key, item, cfg);
+    if item.verb.as_deref() == Some("mix:quick_mix") {
+        let mgr = state.schema_mgr.clone();
+        let options = item.options.clone();
+        let text = move || {
+            if !mgr.key_actions_loaded.get() {
+                return "正在读取…".to_string();
+            }
+            let keys = mgr.keys_bound_to("mix:quick_mix");
+            let labels: Vec<_> = keys
+                .iter()
+                .map(|k| {
+                    options
+                        .iter()
+                        .find(|o| &o.value == k)
+                        .map(|o| o.label.clone())
+                        .unwrap_or_else(|| format_hotkey(k))
+                })
+                .collect();
+            match labels.as_slice() {
+                [] => "未设置".into(),
+                [label] => label.clone(),
+                [first, ..] => format!("{first} 等 {} 个", labels.len()),
+            }
+        };
+        let summary = signal(text());
+        let source = state.schema_mgr.clone();
+        let watch = crate::pages::dict::reactive::reactive_effect(
+            move || {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                source.key_actions_loaded.get().hash(&mut h);
+                source.key_actions.borrow().hash(&mut h);
+                h.finish()
+            },
+            move || summary.set(text()),
+        );
+        return Element::row()
+            .cross(Align::Center)
+            .spacing(6)
+            .child(Element::label_signal(summary).font_size(13.0).max_lines(1))
+            .child(open_dialog_button(visible))
+            .child(watch);
+    }
     open_dialog_button(visible)
 }
 
@@ -4233,8 +4271,20 @@ fn dialog_extra_rows(state: &AppState, host_key: &str) -> Option<Element> {
 /// `'static` 闭包，握不住 `&AppState`；而这份绑定只依赖清单与 capability，二者在进程内
 /// 不变，提前算与延后算等价。
 pub(crate) fn core_defaults_config(seed: &[(String, String)]) -> Config {
-    let v = crate::rpc::call_core("config.getDefaults", &serde_json::json!({}))
-        .unwrap_or(Value::Object(serde_json::Map::new()));
+    read_core_defaults_config(seed).unwrap_or_else(|_| {
+        config_with_trigger_defaults(Value::Object(serde_json::Map::new()), seed)
+    })
+}
+
+pub(crate) fn read_core_defaults_config(seed: &[(String, String)]) -> Result<Config, String> {
+    let v = crate::rpc::call_core("config.getDefaults", &serde_json::json!({}))?;
+    if !v.is_object() || v.get("keys").is_some_and(|keys| !keys.is_object()) {
+        return Err("输入服务返回的默认配置格式无效".into());
+    }
+    Ok(config_with_trigger_defaults(v, seed))
+}
+
+fn config_with_trigger_defaults(v: Value, seed: &[(String, String)]) -> Config {
     let mut cfg = Config::from_value(v);
     let mut map: serde_json::Map<String, Value> = cfg
         .get_path(KEY_ACTIONS_PATH)
@@ -4242,7 +4292,10 @@ pub(crate) fn core_defaults_config(seed: &[(String, String)]) -> Config {
         .cloned()
         .unwrap_or_default();
     for (k, verb) in seed {
-        map.insert(k.clone(), Value::String(verb.clone()));
+        // Product key actions, including an explicit "none", take precedence
+        // over a trigger inherited from an unnormalized mode definition.
+        map.entry(k.clone())
+            .or_insert_with(|| Value::String(verb.clone()));
     }
     cfg.set_path(KEY_ACTIONS_PATH, Value::Object(map));
     cfg
@@ -5178,6 +5231,17 @@ fn key_action_keys_of(cfg: &Config, verb: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub(crate) fn available_trigger_defaults(
+    cfg: &Config,
+    verb: &str,
+    current: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    key_action_keys_of(cfg, verb)
+        .into_iter()
+        .filter(|k| current.get(k).is_none_or(|v| v == "none" || v == verb))
+        .collect()
+}
+
 /// 本控件「恢复默认」该勾上哪些键 = **core 的出厂值**，从 capability 默认里取。
 ///
 /// ⚠️ **不能问 `keys.key_actions` 的 capability 默认**，那里恒是 `{}`。五处 `trigger_keys`
@@ -5237,7 +5301,7 @@ fn checked_mask(sigs: &[(String, Signal<bool>)]) -> u64 {
 }
 
 fn build_dialog_button_key_action(state: &AppState, item: &MItem, cfg: &Config) -> Signal<bool> {
-    use crate::dialogs::field_dialogs::build_pairs_dialog;
+    use crate::dialogs::field_dialogs::build_pairs_dialog_with_defaults;
 
     // verb 缺失是清单写错（新控件必须声明动词）。回落成空串会把所有键绑到 ""，
     // 那是一条 core 侧解析成 None 的死绑定——宁可什么都不绑。
@@ -5368,7 +5432,18 @@ fn build_dialog_button_key_action(state: &AppState, item: &MItem, cfg: &Config) 
     // 实际后果：快捷输入点一次「恢复默认」，出厂的 `;` 被清空 ⇒ 功能整个关掉，而
     // 「清空 trigger_keys」正是 core 认定的「禁用快捷输入」。临拼的 `` ` `` 同理。
     let defaults = key_action_defaults(state, &item.key, &verb);
-    let dlg = build_pairs_dialog(visible, &item.label, &hint, sigs, labels, defaults);
+    let seed: Vec<_> = defaults.into_iter().map(|k| (k, verb.clone())).collect();
+    let mgr = state.schema_mgr.clone();
+    let feedback = state.feedback;
+    let dlg = build_pairs_dialog_with_defaults(visible, &item.label, &hint, sigs, labels, move || {
+        match read_core_defaults_config(&seed) {
+            Ok(factory) => available_trigger_defaults(&factory, &verb, &mgr.key_actions.borrow()),
+            Err(err) => {
+                feedback.set(Some((ToastKind::Error, format!("无法读取出厂触发键：{err}"))));
+                mgr.keys_bound_to(&verb)
+            }
+        }
+    });
     register_dialog(state, dlg);
     visible
 }
@@ -5406,6 +5481,9 @@ fn build_dialog_button_mix_members(
             sig: signal(cur.contains(&o.value)),
         })
         .collect();
+    if let Some(history) = rows.iter().find(|r| r.value == crate::completion_rules::HISTORY_MEMBER) {
+        state.fields.quick_history_enabled.set(Some(history.sig));
+    }
     let sigs: Vec<(String, Signal<bool>)> = rows.iter().map(|r| (r.value.clone(), r.sig)).collect();
     // 行序按**当前配置**排（未启用的成员补在声明序位），而不是恒按声明序——
     // 否则用户手写的优先级在他还没动任何东西时就"看起来"被改过了。
@@ -6745,24 +6823,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn completion_rules_modes_use_independent_registered_fields_and_shared_dialogs() {
+    fn completion_rules_live_with_the_corresponding_dictionary_and_keep_independent_values() {
         let state = AppState::empty();
         let email = "input.email.enabled";
         let url = "input.url.enabled";
-        for key in [email, url] {
-            let item = state.manifest.get(key).unwrap();
-            assert!(item.hint.as_deref().unwrap().contains("拼音中文状态"));
-            let _row = build_dialog_group_row(&state, key, item, &state.current_config);
+        assert!(
+            state
+                .manifest
+                .sections_of("input")
+                .iter()
+                .all(|(sec, _)| sec != "网址/邮箱输入")
+        );
+        for (section, keys) in [
+            (
+                "邮箱后缀",
+                vec![
+                    "input.email.suffixes",
+                    email,
+                    "input.email.candidate_layout",
+                ],
+            ),
+            (
+                "常用网址",
+                vec![
+                    url,
+                    "input.url.prefixes",
+                    "input.url.history_enabled",
+                    "input.url.history_max",
+                    "input.url.candidate_layout",
+                ],
+            ),
+        ] {
+            let (_, listed) = state
+                .manifest
+                .sections_of("dict")
+                .into_iter()
+                .find(|(name, _)| name == section)
+                .unwrap();
+            assert_eq!(listed, keys);
+            let (rows, _) = section_rows_split(&state, &listed);
+            assert_eq!(rows.len(), listed.len());
         }
-        assert_eq!(state.fields.completion_rule_dialogs.borrow().len(), 2);
         let fields = state.fields.bool_signals.borrow();
         fields[email].set(true);
         fields[url].set(false);
         let draft = state.draft_config();
         assert_eq!(draft.get_bool(email), Some(true));
         assert_eq!(draft.get_bool(url), Some(false));
-        assert!(state.fields.dialog_opens.borrow().contains_key(email));
-        assert!(state.fields.dialog_opens.borrow().contains_key(url));
+        assert!(!state.fields.dialog_opens.borrow().contains_key(email));
+        assert!(!state.fields.dialog_opens.borrow().contains_key(url));
+    }
+
+    #[test]
+    fn completion_rules_quick_history_reuses_source_and_limit_without_another_writer() {
+        use crate::completion_rules::{HISTORY_LIMIT, HISTORY_MEMBER};
+        let mut state = AppState::empty();
+        state.current_config.set_path(
+            "schema.mix_modes",
+            serde_json::json!([{"id": QUICK_MIX_ID, "members": ["quick_input.calc"]}]),
+        );
+        let _members = field(&state, "schema.mix_modes#members");
+        let _limit = field(&state, HISTORY_LIMIT);
+        let count = state.fields.writers.borrow().len();
+        let loaders = state.fields.loaders.borrow().len();
+        let _history = crate::completion_rules::quick_history_controls(&state);
+        assert_eq!(state.fields.writers.borrow().len(), count);
+        assert_eq!(state.fields.loaders.borrow().len(), loaders);
+        let enabled = state.fields.quick_history_enabled.get().unwrap();
+        let maximum = state.fields.quick_history_limit.get().unwrap();
+        for value in [true, false] {
+            enabled.set(value);
+            maximum.set(150.);
+            let draft = state.draft_config();
+            let modes = draft.get_array("schema.mix_modes").unwrap();
+            assert_eq!(
+                crate::mix_members::mix_mode_members(modes, QUICK_MIX_ID)
+                    .unwrap()
+                    .iter()
+                    .any(|m| m == HISTORY_MEMBER),
+                value
+            );
+            assert_eq!(draft.get_path(HISTORY_LIMIT), Some(&Value::from(150)));
+        }
     }
 
     /// 定制版藏光 `input.correction.*` 后，同分区没有配置键的「误读表」按钮跟着藏；
@@ -6897,7 +7039,7 @@ mod tests {
             .expect("清单缺 schema.quick_input.history_max");
         assert_eq!(
             (it.group.as_str(), it.section.as_str()),
-            ("input", "快捷输入")
+            ("dict", "快捷输入")
         );
         assert_eq!(it.typ, "number");
         let def = wind_config::Config::default()
@@ -8543,8 +8685,8 @@ mod tests {
     #[test]
     fn from_embedded_parses_groups_and_items() {
         let m = Manifest::from_embedded();
-        // 7 个分组：schema/input/keys/ui/theme/general/advanced
-        assert_eq!(m.groups.len(), 7, "应解析出 7 个分组");
+        // 词库管理和其他页面同样登记为清单分组。
+        assert_eq!(m.groups.len(), 8, "应解析出含词库管理的 8 个分组");
         // 代表性 key 存在且类型/标签正确
         let it = m
             .get("input.auto_pair.chinese")

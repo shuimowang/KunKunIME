@@ -2869,10 +2869,11 @@ impl Coordinator {
                 {
                     // 没有 system.phrases.toml（定制版可能删掉）⇒ 系统短语为空，但照样交给 store：
                     // 短语迁移要在这里触发，否则旧表里的用户短语永远迁不过来、看不见。
-                    let entries = system_phrase_path
+                    let catalog = system_phrase_path
                         .as_ref()
-                        .map(|p| wind_phrase::PhraseLayer::parse_system_entries(p))
-                        .unwrap_or_default();
+                        .and_then(|p| wind_phrase::PhraseLayer::read_system_entries(p));
+                    let has_catalog = catalog.is_some();
+                    let entries = catalog.unwrap_or_default();
                     // 内容哈希：条目稳定序列化后哈希
                     let hash = phrase_entries_hash(&entries);
                     let sys: Vec<wind_store::phrases::SystemPhrase> = entries
@@ -2888,12 +2889,12 @@ impl Coordinator {
                         .collect();
                     // 系统短语只在内存（P3 叠加模型），每次启动都交给 store；首次还会触发旧表迁移。
                     // 没有 TOML 时不动 store 里的系统条目，只确保旧表迁移照样做。
-                    let r = if system_phrase_path.is_some() {
+                    let r = if has_catalog {
                         store.set_system_phrases(&sys)
                     } else {
                         store.migrate_phrases_now()
                     };
-                    if let Err(e) = r {
+                    if let Err(ref e) = r {
                         warn!("系统短语设定 / 短语迁移失败: {e}");
                     }
                     // 短语迁移刚完成就升版本：等到下次启动才升，中间回退的旧版本会继续往旧表写
@@ -2902,16 +2903,15 @@ impl Coordinator {
                     {
                         crate::construct::finish_format_upgrade(store, dir);
                     }
-                    // TOML 改了（哈希不一致）才同步：修改行回到新 TOML 值、已删条目的修改行清掉。
-                    if system_phrase_path.is_some()
+                    // 更新出厂词表不等于用户点击「恢复默认」。只转换新目录里已不存在的修改行。
+                    if has_catalog
+                        && r.is_ok()
                         && store.phrase_sys_hash().ok().flatten().as_deref() != Some(hash.as_str())
-                        && let Ok(st) = store.sync_system_phrases(&sys)
+                        && let Err(e) = store
+                            .keep_retired_phrase_overrides()
+                            .and_then(|()| store.set_phrase_sys_hash(&hash))
                     {
-                        info!(
-                            "Synced system phrases: +{} ~{} -{}",
-                            st.added, st.updated, st.removed
-                        );
-                        let _ = store.set_phrase_sys_hash(&hash);
+                        warn!("系统短语升级未完成，下次启动将重试: {e}");
                     }
                     system_phrase_entries = entries;
                 }
@@ -10717,13 +10717,8 @@ impl Coordinator {
 
     /// 把**缺失**的系统短语条目补回库里（不动任何已存在的行）。
     ///
-    /// 用户短语遮蔽同键系统条目时该行**归属用户**（`is_system=false`，见
-    /// `Store::add_phrase`），于是任何「清空用户短语」的动作都会把它连同遮蔽关系一起删掉——
-    /// 库里该 `(code,text)` 彻底消失，系统条目也随之不见。sync 平时只在 TOML 哈希变化或
-    /// 「系统恢复默认」时才跑，不补这一次，被遮蔽过的系统短语要等到下次哈希变动才回来。
-    ///
-    /// **两个调用点**（漏一个就等于那条路上的系统短语静默丢失）：设置页「清空用户短语」、
-    /// 备份还原的 replace 模式（`restore_backup` 内部会先 `reset_user_phrases`）。
+    /// 设置页「清空用户短语」及替换还原备份后，重新读取当前系统词表。
+    /// 删除个人行后，被同键个人短语遮蔽的预设会由存储叠加层重新呈现。
     ///
     /// ⚠️ **走 `ensure_system_phrases` 而非 `sync_system_phrases`**：后者会用 TOML 值覆盖已存在
     /// 系统行的 weight/position，那样一次「清空用户短语」会顺带把用户在系统短语列表里改过的

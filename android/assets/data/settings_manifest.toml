@@ -2523,7 +2523,7 @@ key = "input.phrase.prefix_match"
 source = "engine"
 type = "toggle"
 title = "短语前缀匹配"
-summary = "敲短语编码的前几位时，列出以它开头的短语（如敲 co 列出 cobd、coad…）。关闭后只有编码完全相同的短语才出。纯码表方案开启「精确匹配」时本来就不列前缀，不受此项影响"
+summary = "默认输完整个触发码才显示短语，例如输入 date 显示日期。打开后，输入开头几位也会提示匹配的短语。"
 
 [[item]]
 page = "input"

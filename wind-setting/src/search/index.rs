@@ -22,11 +22,12 @@
 use std::collections::BTreeSet;
 
 use crate::manifest::{MItem, Manifest};
+use crate::pages::dict::spec::LogicalTab;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DictionaryTarget {
     Current,
-    Category(&'static str, crate::pages::dict::spec::LogicalTab),
+    Category(&'static str, LogicalTab),
     AddWord,
     ImportMain,
     System,
@@ -54,6 +55,8 @@ pub enum JumpTarget {
     SchemaLevel { hint_path: Vec<String> },
     /// 切换到管理窗口的词库页，保留可返回的设置页。
     Dictionary(DictionaryTarget),
+    /// 先打开相应词库分类，再由该页上的设置行认领滚动与高亮。
+    DictionaryRow { category: DictionaryTarget, row: Box<JumpTarget> },
 }
 
 impl JumpTarget {
@@ -64,9 +67,36 @@ impl JumpTarget {
             Self::SchemaLevel { .. } => page_tab("schema"),
             // 归属上算词库页（`every_page_has_entries` 据此计数），但**不会**被切过去：
             // `jump::request` 对本变体不动 tab。
-            Self::Dictionary(_) => page_tab("dict"),
+            Self::Dictionary(_) | Self::DictionaryRow { .. } => page_tab("dict"),
         }
     }
+
+    pub fn is_dictionary(&self) -> bool {
+        matches!(self, Self::Dictionary(_) | Self::DictionaryRow { .. })
+    }
+}
+
+fn dictionary_path(category: DictionaryTarget, section: &str) -> Vec<String> {
+    let mut path = vec![page_label("dict").to_owned()];
+    if let DictionaryTarget::Category(scope, tab) = category {
+        let scope_title = match scope {
+            "quick" | "" => "",
+            "completion" => "输入补全",
+            "charsets" => "字符集",
+            "phrase" => "命令短语",
+            "pinyin" => "拼音",
+            "english" => "英文",
+            "codetable" => "码表",
+            other => other,
+        };
+        if !scope_title.is_empty() {
+            path.push(scope_title.to_owned());
+        }
+        path.push(tab.title().to_owned());
+    } else {
+        path.push(section.to_owned());
+    }
+    path
 }
 
 /// 一条可被搜到的设置项。
@@ -110,6 +140,8 @@ fn page_tab(page: &str) -> usize {
 enum Placement {
     /// 页面上直接成行。
     Page(&'static str),
+    /// 词库页有自己的分类导航，字段同时有一个可滚动到的行锚点。
+    Dictionary(DictionaryTarget),
     /// 方案页四张引擎卡片之一（`pages::SCHEME_ENGINE_CARDS`）。
     SchemeCard {
         /// 卡片标题（如「码表」）。
@@ -203,6 +235,7 @@ fn placement_of(group: &str, section: &str) -> Option<Placement> {
         ("theme", _) => Placement::Page("theme"),
         ("advanced", _) => Placement::Page("advanced"),
         ("stats", _) => Placement::Page("stats"),
+        ("dict", section) => Placement::Dictionary(crate::dict_window::settings_location(section)?),
         _ => return None,
     };
     Some(p)
@@ -236,6 +269,7 @@ fn keywords_of(key: &str, item: &MItem) -> Vec<String> {
     let aliases: &[&str] = match key {
         "input.s2t.enabled" => &["简转繁", "簡轉繁", "繁體輸出", "繁体输出"],
         "input.t2s.enabled" => &["繁转简", "繁轉簡", "简体输出", "簡體輸出"],
+        "schema.mix_modes" => &["快捷输入快捷键", "快捷输入引导键"],
         _ => &[],
     };
     out.extend(aliases.iter().map(|&alias| alias.to_owned()));
@@ -288,62 +322,31 @@ fn manifest_entries(manifest: &Manifest) -> Vec<SearchEntry> {
             .or_else(|| {
                 (in_fuzzy_grid(key) && key != FUZZY_MASTER).then(|| FUZZY_MASTER.to_string())
             });
-        let (target, mut path) = match placement {
-            Placement::Page(page) => {
-                let tab = page_tab(page);
-                match &host {
-                    Some(h) => (
-                        JumpTarget::RowInDialog {
-                            tab,
-                            // 入口行的锚点未必等于宿主项自己的 key：宿主若是个被开关
-                            // 合并掉的 `dialog_button`（`gate_key`），卡片上那一行属于
-                            // **开关**，锚点也就是开关的 key。指错了第一跳无人认领，
-                            // 框永远不会开。
-                            host_anchor: row_anchor_of(manifest, h),
-                            // 对话框注册表的键仍是宿主项自己的 key。
-                            dialog: h.clone(),
-                            anchor: in_dialog_anchor(key),
-                        },
-                        vec![
-                            page_name.to_string(),
-                            item.section.clone(),
-                            dialog_label(manifest, h),
-                        ],
-                    ),
-                    None => (
-                        JumpTarget::Row {
-                            tab,
-                            anchor: page_anchor(key),
-                        },
-                        vec![page_name.to_string(), item.section.clone()],
-                    ),
-                }
+        let scheme_card = matches!(placement, Placement::SchemeCard { .. });
+        let (tab, mut path, dictionary) = match placement {
+            Placement::Page(page) => (page_tab(page), vec![page_name.into(), item.section.clone()], None),
+            Placement::SchemeCard { label } => (
+                page_tab("schema"), vec![page_name.into(), label.into()], None,
+            ),
+            Placement::Dictionary(category) => (
+                page_tab("dict"), dictionary_path(category, &item.section), Some(category),
+            ),
+        };
+        let row = if let Some(host) = host {
+            path.push(dialog_label(manifest, &host));
+            let host_anchor = row_anchor_of(manifest, &host);
+            JumpTarget::RowInDialog {
+                tab,
+                host_anchor: if scheme_card { page_anchor(&host_anchor) } else { host_anchor },
+                dialog: host,
+                anchor: in_dialog_anchor(key),
             }
-            // 这四节 2026-09 起铺在方案页上（原先各在一个对话框里），主开关那一行是普通的
-            // 页面行，一跳到位；收进「扩展设置」的参数才需要先滚到入口行、再开框。
-            // 面包屑跟着界面走：「全局方案配置」那一层已经撤掉（见 `pages::scheme_page`）。
-            Placement::SchemeCard { label } => match &host {
-                Some(h) => (
-                    JumpTarget::RowInDialog {
-                        tab: page_tab("schema"),
-                        host_anchor: page_anchor(&row_anchor_of(manifest, h)),
-                        dialog: h.clone(),
-                        anchor: in_dialog_anchor(key),
-                    },
-                    vec![
-                        page_name.to_string(),
-                        label.to_string(),
-                        dialog_label(manifest, h),
-                    ],
-                ),
-                None => (
-                    JumpTarget::Row {
-                        tab: page_tab("schema"),
-                        anchor: page_anchor(key),
-                    },
-                    vec![page_name.to_string(), label.to_string()],
-                ),
-            },
+        } else {
+            JumpTarget::Row { tab, anchor: page_anchor(key) }
+        };
+        let target = match dictionary {
+            Some(category) => JumpTarget::DictionaryRow { category, row: Box::new(row) },
+            None => row,
         };
         // 卡内小标题（如「学习与扩展」）再补一层，路径才够指到那一行。
         if let Some(sub) = item.subsection.as_deref() {
@@ -848,18 +851,18 @@ mod tests {
         let idx = build_index(&m);
         let e = idx
             .iter()
-            .find(|e| e.id == "schema.codetable.frequency.strategy")
-            .expect("调频策略应可搜到");
+            .find(|e| e.id == "schema.codetable.english_merge.min_length")
+            .expect("英文最小触发长度应可搜到");
         assert_eq!(
             e.target,
             JumpTarget::RowInDialog {
                 tab: crate::cli::page_to_index("schema").unwrap(),
-                host_anchor: "schema.codetable.frequency.enabled".into(),
-                dialog: "schema.codetable.frequency.enabled".into(),
-                anchor: "schema.codetable.frequency.strategy#in-dialog".into(),
+                host_anchor: "schema.codetable.english_merge.enable".into(),
+                dialog: "schema.codetable.english_merge.enable".into(),
+                anchor: "schema.codetable.english_merge.min_length#in-dialog".into(),
             }
         );
-        assert_eq!(e.path, vec!["输入方案", "码表", "词频调整 · 扩展设置"]);
+        assert_eq!(e.path, vec!["输入方案", "码表", "英文候选 · 扩展设置"]);
     }
 
     /// 模糊音那 13 个开关挤在对话框的一个网格里，索引须落到**整块**的锚点上而不是各自
@@ -1014,6 +1017,65 @@ mod tests {
                 "{id}"
             );
             assert_eq!(e.path, path, "{id}");
+        }
+    }
+
+    #[test]
+    fn dictionary_settings_keep_one_search_entry_per_visible_row() {
+        let m = manifest();
+        let index = build_index(&m);
+        for (scope, tab, keys) in [
+            ("quick", LogicalTab::QuickFormat, &[
+                "schema.mix_modes", "schema.mix_modes#members", "schema.mix_modes#candidate_layout",
+                "schema.mix_modes#free_input", "schema.mix_modes#free_input_takes_select_keys",
+                "schema.mix_modes#numeric_letter_select", "schema.quick_input.decimal_places",
+                "schema.quick_input.history_max", "keys.quick_input_select",
+            ][..]),
+            ("completion", LogicalTab::MailSuffix, &[
+                "input.email.enabled", "input.email.suffixes", "input.email.candidate_layout",
+            ][..]),
+            ("completion", LogicalTab::UrlHistory, &[
+                "input.url.enabled", "input.url.prefixes", "input.url.history_enabled",
+                "input.url.history_max", "input.url.candidate_layout",
+            ][..]),
+        ] {
+            let mut path = vec!["词库管理"];
+            if scope == "completion" {
+                path.push("输入补全");
+            }
+            path.push(tab.title());
+            for &key in keys {
+                let entries: Vec<_> = index.iter().filter(|e| e.id == key).collect();
+                assert_eq!(entries.len(), 1, "{key}");
+                assert_eq!(entries[0].path, path, "{key}");
+                assert_eq!(
+                    entries[0].target,
+                    JumpTarget::DictionaryRow {
+                        category: DictionaryTarget::Category(scope, tab),
+                        row: Box::new(JumpTarget::Row { tab: page_tab("dict"), anchor: page_anchor(key) }),
+                    },
+                    "{key}"
+                );
+                assert!(m.renders_row(m.get(key).unwrap()), "{key} needs a visible anchor");
+            }
+        }
+    }
+
+    #[test]
+    fn dictionary_search_opens_the_host_before_scrolling_to_a_nested_setting() {
+        let index = build_index(&manifest());
+        for (key, host, kind, tab) in [
+            ("schema.pinyin.frequency.half_life", "schema.pinyin.frequency.enabled", "pinyin", LogicalTab::Freq),
+            ("schema.codetable.auto_phrase.promote_count", "schema.codetable.auto_phrase.enabled", "codetable", LogicalTab::Temp),
+            ("input.scope_relax.prefix", "input.filter_mode", "charsets", LogicalTab::CommonChars),
+        ] {
+            let e = index.iter().find(|e| e.id == key).expect(key);
+            let JumpTarget::DictionaryRow { category, row } = &e.target else { panic!("{key}: {:?}", e.target) };
+            assert_eq!(*category, DictionaryTarget::Category(kind, tab));
+            assert!(matches!(row.as_ref(), JumpTarget::RowInDialog {
+                host_anchor, dialog, anchor, ..
+            } if host_anchor == host && dialog == host && anchor == &in_dialog_anchor(key)));
+            assert_eq!(e.path[0], "词库管理");
         }
     }
 

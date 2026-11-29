@@ -187,6 +187,7 @@ fn is_bulk_method(method: &str) -> bool {
             // 可以调到上万（快捷输入历史出厂 1000、0 = 不限）。不进这张表就走 5 秒档，
             // 数据量大时会「报失败其实成功」。
             | "mailSuffix.clear"
+            | "mailSuffix.clearPersonal"
             | "urlHistory.clear"
             | "quickHistory.clear"
     )

@@ -585,6 +585,11 @@ fn web_data_dispatch<H: WebDataRpc + ?Sized>(
         "mailSuffix.update" => h.web_completion_update(CompletionKind::EmailSuffix, params),
         "mailSuffix.delete" => h.web_completion_delete(CompletionKind::EmailSuffix, params),
         "mailSuffix.clear" => h.web_completion_clear(CompletionKind::EmailSuffix),
+        "mailSuffix.clearPersonal" => Ok(json!(
+            h.writable_completion_store()?.clear_completions_where(
+                CompletionKind::EmailSuffix, |domain| !wind_config::is_builtin_email_suffix(domain),
+            )?
+        )),
         "urlHistory.listPaged" => h.web_completion_list_paged(CompletionKind::UrlHistory, params),
         "urlHistory.add" => h.web_completion_add(CompletionKind::UrlHistory, params),
         "urlHistory.update" => h.web_completion_update(CompletionKind::UrlHistory, params),
@@ -613,6 +618,7 @@ fn web_data_dispatch<H: WebDataRpc + ?Sized>(
         // ── phrase.*（用户短语，全局）──────────
         "phrase.list" => h.web_phrase_list(),
         "phrase.add" => h.web_phrase_add(params),
+        "phrase.createUser" => h.web_phrase_create_user(params),
         "phrase.update" => h.web_phrase_update(params),
         "phrase.remove" => h.web_phrase_remove(params),
         "phrase.setEnabled" => h.web_phrase_set_enabled(params),
@@ -2540,13 +2546,15 @@ pub trait WebDataRpc: WebDataHost {
         // 搜索是**包含**而非前缀：用户记得的多半是网址中段（搜 `example` 要能找出
         // `www.example.com`），而 store 侧只提供前缀扫描。故有搜索词或要自定义排序时
         // 全量拉取后在内存里过滤/排序——这两类数据有 `history_max` 封顶，规模可控。
-        let (page, total) = if query.is_empty() && sort.is_none() {
+        let personal_mail = kind == CompletionKind::EmailSuffix && params["personalOnly"] == true;
+        let (page, total) = if query.is_empty() && sort.is_none() && !personal_mail {
             store.list_completions(kind, "", offset, limit)?
         } else {
             let (all, _) = store.list_completions(kind, "", 0, 0)?;
             let q = query.to_lowercase();
             let mut all: Vec<_> = all
                 .into_iter()
+                .filter(|(text, _)| !personal_mail || !wind_config::is_builtin_email_suffix(text))
                 .filter(|(text, _)| q.is_empty() || text.to_lowercase().contains(&q))
                 .collect();
             if let Some((by, desc)) = sort {
@@ -2578,6 +2586,15 @@ pub trait WebDataRpc: WebDataHost {
 
     fn web_completion_add(&self, kind: CompletionKind, params: &Value) -> anyhow::Result<Value> {
         let text = completion_input::normalize(kind, str_param(params, "text")?)?;
+        if kind == CompletionKind::EmailSuffix && wind_config::is_builtin_email_suffix(&text) {
+            anyhow::ensure!(
+                self.email_suffix_presets()
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&text)),
+                "{text} 是内置后缀，请点「选择后缀…」勾选"
+            );
+            return Ok(json!({ "ok": true, "added": false, "text": text }));
+        }
         if kind == CompletionKind::QuickHistory {
             let first = text
                 .chars()
@@ -2602,6 +2619,9 @@ pub trait WebDataRpc: WebDataHost {
     fn web_completion_update(&self, kind: CompletionKind, params: &Value) -> anyhow::Result<Value> {
         let text = completion_input::normalize(kind, str_param(params, "text")?)?;
         let old = store_text(str_param(params, "oldText")?);
+        if kind == CompletionKind::EmailSuffix && wind_config::is_builtin_email_suffix(&text) {
+            anyhow::bail!("{text} 是内置后缀，请点「选择后缀…」启用或关闭");
+        }
         self.writable_completion_store()?
             .update_manual_completion(kind, &old, &text)?;
         Ok(json!({ "ok": true, "text": text }))
@@ -3028,6 +3048,21 @@ pub trait WebDataRpc: WebDataHost {
         Ok(json!({ "ok": true }))
     }
 
+    fn web_phrase_create_user(&self, params: &Value) -> anyhow::Result<Value> {
+        let code = str_param(params, "code")?;
+        // This RPC takes literal end-user text, including real newlines. The UI
+        // add/edit RPCs take escaped template source and cannot be substituted.
+        let text = str_param(params, "text")?;
+        let store = self
+            .user_store()
+            .ok_or_else(|| anyhow::anyhow!("无持久化存储"))?;
+        let created = store.create_literal_phrase(code, text)?;
+        if created {
+            self.rebuild_phrases();
+        }
+        Ok(json!({ "code": code, "created": created }))
+    }
+
     fn web_phrase_update(&self, params: &Value) -> anyhow::Result<Value> {
         let (code, text) = (str_param(params, "code")?, str_param(params, "text")?);
         let new_code = params.get("newCode").and_then(|v| v.as_str());
@@ -3113,6 +3148,7 @@ pub trait WebDataRpc: WebDataHost {
                 json!({
                     "code": p.code, "text": ui_text(&p.text), "weight": p.weight,
                     "position": p.position, "enabled": p.enabled, "isSystem": true,
+                    "category": p.category, "preview": symbol_group_preview(&p.text),
                 })
             })
             .collect();
@@ -4608,6 +4644,28 @@ fn ui_text(s: &str) -> String {
     wind_store::wdict::escape_text_field(s)
 }
 
+/// Show a few literal symbols from a character group. Parse without calling the
+/// evaluator: merely opening the list must never execute a user's commands.
+fn symbol_group_preview(text: &str) -> Option<String> {
+    use wind_cmdbar::{Expr, Phrase, ast::StringPart};
+    if !text.trim_start().starts_with("$AA(") {
+        return None;
+    }
+    let Phrase::Array(group) = wind_cmdbar::parse(text).ok()? else {
+        return None;
+    };
+    let mut symbols = Vec::new();
+    for element in group.elements.iter().take(3) {
+        let Expr::StringLit(parts) = element else { return None };
+        let [StringPart::Text(symbol)] = parts.as_slice() else { return None };
+        symbols.push(symbol.as_str());
+    }
+    if group.elements.len() > symbols.len() {
+        symbols.push("…");
+    }
+    Some(symbols.join(" · "))
+}
+
 /// 影子规则行的**显示文本**：`candId` 形如 `phrase:{code}:{模板}` 时取模板原文，否则回落 `word`。
 ///
 /// 与设置端 `pages::dict::spec::WordRow::display_text` 同一判据——那边决定列表显示什么，
@@ -5197,6 +5255,84 @@ outside: rare
         let store = Arc::new(Store::open(&path).unwrap());
         let data = charsets_data_dir(tag);
         Coordinator::new_headless_with_store(Config::default(), Some(&data), store)
+    }
+
+    #[test]
+    fn personal_mail_list_and_clear_leave_builtin_usage_intact() {
+        let c = coord("personal_mail_scope");
+        let store = c.user_store().unwrap();
+        for domain in ["gmail.com", "GMAIL.COM", "work.example.org", "team.example.org"] {
+            store.record_completion(CompletionKind::EmailSuffix, domain).unwrap();
+        }
+        store.record_completion(CompletionKind::UrlHistory, "https://example.org").unwrap();
+        let page = c.web_data_rpc("mailSuffix.listPaged", &json!({
+            "personalOnly":true, "sortBy":"text", "offset":1, "limit":1
+        })).unwrap();
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["items"][0]["text"], "work.example.org");
+        let search = c.web_data_rpc("mailSuffix.listPaged", &json!({
+            "personalOnly":true, "query":"gmail"
+        })).unwrap();
+        assert_eq!(search["total"], 0);
+        assert_eq!(c.web_data_rpc("mailSuffix.clearPersonal", &json!({})).unwrap(), 2);
+        assert!(store.get_completion(CompletionKind::EmailSuffix, "gmail.com").unwrap().is_some());
+        assert!(store.get_completion(CompletionKind::UrlHistory, "https://example.org").unwrap().is_some());
+        assert_eq!(c.web_data_rpc("mailSuffix.listPaged", &json!({"personalOnly":true})).unwrap()["total"], 0);
+    }
+
+    #[test]
+    fn create_user_phrase_preserves_literal_output_and_existing_rows() {
+        let c = coord("create_user_literal");
+        let create = |code: &str, text: &str| {
+            c.web_data_rpc("phrase.createUser", &json!({"code":code,"text":text}))
+                .unwrap()["created"]
+                .as_bool()
+                .unwrap()
+        };
+        let store = c.user_store().unwrap();
+        let template = "$Y年$M月$D日";
+        store
+            .set_system_phrases(&[wind_store::phrases::SystemPhrase {
+                code: "date".into(),
+                text: template.into(),
+                weight: 17,
+                position: 3,
+                category: "日期".into(),
+                enabled: false,
+            }])
+            .unwrap();
+        assert!(!create("date", template));
+        let original = store.list_system_phrases().unwrap();
+        assert_eq!(original.len(), 1);
+        assert!(!original[0].enabled);
+        assert_eq!((original[0].weight, original[0].position), (17, 3));
+
+        store.add_phrase("fj", "附件已收到。", 7, 327).unwrap();
+        store
+            .set_phrase_enabled("fj", "附件已收到。", false)
+            .unwrap();
+        assert!(create("fj", "请查收附件。"));
+        assert!(!create("fj", "附件已收到。"));
+        assert!(!create("fj", "请查收附件。"));
+        assert_eq!(c.debug_phrase_texts("fj"), ["请查收附件。"]);
+        let disabled = store
+            .list_user_phrases_paged(Some("fj"), 0, 5)
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|p| p.text == "附件已收到。")
+            .unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!((disabled.weight, disabled.position), (327, 7));
+
+        // Directory variables, interpolations, command markers and JSON quotes
+        // handed to this endpoint are candidate text, including after persistence.
+        let literal = "示例 {clip()} / ${APP_DIR} / $Y / $CC(\"例子\", notify(\"示例\"))\r\n路径 C:\\new\\test\t结束";
+        assert!(create("wb", literal));
+        assert_eq!(c.debug_phrase_texts("wb"), [literal]);
+        assert!(!create("wb", literal));
+        assert!(create("wb", "普通文字"));
+        assert_eq!(c.debug_phrase_texts("wb").len(), 2);
     }
 
     #[test]

@@ -70,7 +70,15 @@ impl Coordinator {
     /// 拆成独立函数是为了让排序与去重这条规则**可单测**，不必绕过 `State` 与候选窗。
     fn completion_suffixes(&self, typed: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let rt = self.rt();
+        let presets = &rt.config.input.email.suffixes;
+        // A disabled built-in can still have a usage record, or a manual row
+        // from an older version. Keep its data, but exclude it from suggestions.
+        let mut seen: std::collections::HashSet<String> = wind_config::BUILTIN_EMAIL_SUFFIXES
+            .iter()
+            .filter(|domain| !presets.iter().any(|p| p.eq_ignore_ascii_case(domain)))
+            .map(|domain| (*domain).to_owned())
+            .collect();
 
         // ① 学过的后缀（已按 count/last_used 排好序）。
         if let Some(store) = self.store.as_ref() {
@@ -78,10 +86,13 @@ impl Coordinator {
                 CompletionKind::EmailSuffix,
                 typed,
                 true,
-                MAX_COMPLETION_CANDIDATES,
+                usize::MAX,
             ) {
                 if seen.insert(suffix.to_ascii_lowercase()) {
                     out.push(suffix);
+                    if out.len() == MAX_COMPLETION_CANDIDATES {
+                        return out;
+                    }
                 }
             }
         }
@@ -89,7 +100,7 @@ impl Coordinator {
         // ② 预置表，按配置顺序。已在 ① 出现过的跳过——同一个后缀出两条，用户怎么用都
         // 消不掉其中一条，这正是预置表与学习数据必须同域（都不带 `@`）的理由。
         let typed = typed.to_ascii_lowercase();
-        for suffix in &self.rt().config.input.email.suffixes {
+        for suffix in presets {
             if out.len() >= MAX_COMPLETION_CANDIDATES {
                 break;
             }
@@ -100,7 +111,6 @@ impl Coordinator {
                 out.push(suffix.clone());
             }
         }
-        out.truncate(MAX_COMPLETION_CANDIDATES);
         out
     }
 

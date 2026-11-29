@@ -28,7 +28,10 @@ def main(exe):
     assert [r["id"] for r in responses] == [1, 2, 3]
     assert responses[0]["result"]["protocolVersion"] == init["protocolVersion"]
     names = {t["name"] for t in responses[1]["result"]["tools"]}
-    assert {"settings_get", "settings_set", "dictionary_import", "dictionary_remove"} <= names
+    assert {"settings_get", "settings_set", "dictionary_import", "dictionary_remove", "phrase_create"} <= names
+    create = next(t for t in responses[1]["result"]["tools"] if t["name"] == "phrase_create")
+    assert create["annotations"]["idempotentHint"] and not create["annotations"]["destructiveHint"]
+    assert create["inputSchema"]["properties"]["code"]["pattern"] == "^[a-z]+$"
     result = responses[2]["result"]
     assert not result.get("isError") and "input.email.enabled" in result["content"][0]["text"]
 
@@ -42,6 +45,12 @@ def main(exe):
         assert result["ttlMs"] == 0 and result["cacheScope"] == "private"
     assert "2026-07-28" in discover["result"]["supportedVersions"]
     assert {t["name"] for t in listed["result"]["tools"]} == names
+
+    # The packaged GUI executable receives an actual tools/call. Invalid
+    # arguments are rejected by the adapter before it touches any user profile.
+    bad, = exchange(exe, [request(6, "tools/call", {"_meta": metadata, "name": "phrase_create",
+                          "arguments": {"code": "not a trigger", "text": "示例"}})])
+    assert bad["result"]["isError"] and "触发码" in bad["result"]["content"][0]["text"]
 
     hybrid = {**init, "protocolVersion": "2026-07-28", "_meta": metadata}
     initialized, listed = exchange(exe, [

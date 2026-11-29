@@ -51,6 +51,11 @@ key = "advanced"
 label = "高级"
 order = 7
 
+[[groups]]
+key = "dict"
+label = "词库管理"
+order = 8
+
 # ═══════════════════════════ 方案 ═══════════════════════════
 # ── 主方案设置 ──
 [[items]]
@@ -167,9 +172,7 @@ hint = "输入z时首选为上一次上屏的内容，快速重复输入"
 # 融合/特殊模式的实例 id 随已安装方案增删，清单只列内置的 quick_mix；配了其他实例的
 # 用户，其取值由下拉的「保留当前配置」项兜住，不会在保存时被抹掉。
 # `rare_char` 必须列出：输入页「生僻字触发键」的提示语把字母键指路到这里（GH#146）。
-# 出厂 `zz*` 短语让首键 z 恒让位，进模式靠 core 的 z 夺取回路（`try_z_fallback`），
-# 生僻字那一臂与本项同批补上，input_flow 的 test_z_key_action_enters_rare_char 钉住。
-# `reverse` 同 `rare_char`：出厂 `zz*` 短语下靠 core 的 z 夺取进入。
+# 若用户配置了以 z 开头的短语，核心通过 try_z_fallback 仲裁其与引导模式的冲突。
 [[items]]
 key = "schema.codetable.z_key_action"
 group = "schema"
@@ -263,9 +266,8 @@ hint = "只出单字。同码没有词来争首选，满码唯一即可直接上
 # 词频调整
 [[items]]
 key = "schema.codetable.frequency.enabled"
-group = "schema"
-section = "上屏行为"
-subsection = "学习与扩展"
+group = "dict"
+section = "码表词频"
 opens_dialog = "ct_freq"
 type = "toggle"
 label = "词频调整"
@@ -273,8 +275,8 @@ hint = "根据使用频次动态调整候选排序"
 
 [[items]]
 key = "schema.codetable.frequency.record_always"
-group = "schema"
-section = "上屏行为"
+group = "dict"
+section = "码表词频"
 dialog_group = "ct_freq"
 type = "toggle"
 label = "仅记录次数"
@@ -283,8 +285,8 @@ enabled_when = "schema.codetable.frequency.enabled == false"
 
 [[items]]
 key = "schema.codetable.frequency.strategy"
-group = "schema"
-section = "上屏行为"
+group = "dict"
+section = "码表词频"
 dialog_group = "ct_freq"
 type = "select"
 label = "调频策略"
@@ -298,8 +300,8 @@ options = [
 
 [[items]]
 key = "schema.codetable.frequency.promote_prefix"
-group = "schema"
-section = "上屏行为"
+group = "dict"
+section = "码表词频"
 dialog_group = "ct_freq"
 type = "select"
 label = "补全词参与调频"
@@ -313,8 +315,8 @@ options = [
 
 [[items]]
 key = "schema.codetable.frequency.half_life"
-group = "schema"
-section = "上屏行为"
+group = "dict"
+section = "码表词频"
 dialog_group = "ct_freq"
 type = "number"
 label = "热度衰减半衰期"
@@ -327,8 +329,8 @@ enabled_when = "schema.codetable.frequency.enabled == true && schema.codetable.f
 
 [[items]]
 key = "schema.codetable.frequency.protect_top_n_len1"
-group = "schema"
-section = "上屏行为"
+group = "dict"
+section = "码表词频"
 dialog_group = "ct_freq"
 type = "number"
 label = "一简位保护前 N 项"
@@ -339,8 +341,8 @@ enabled_when = "schema.codetable.frequency.enabled == true"
 
 [[items]]
 key = "schema.codetable.frequency.protect_top_n_len2"
-group = "schema"
-section = "上屏行为"
+group = "dict"
+section = "码表词频"
 dialog_group = "ct_freq"
 type = "number"
 label = "二简位保护前 N 项"
@@ -351,8 +353,8 @@ enabled_when = "schema.codetable.frequency.enabled == true"
 
 [[items]]
 key = "schema.codetable.frequency.protect_top_n_len3"
-group = "schema"
-section = "上屏行为"
+group = "dict"
+section = "码表词频"
 dialog_group = "ct_freq"
 type = "number"
 label = "三简位保护前 N 项"
@@ -363,8 +365,8 @@ enabled_when = "schema.codetable.frequency.enabled == true"
 
 [[items]]
 key = "schema.codetable.frequency.protect_top_n"
-group = "schema"
-section = "上屏行为"
+group = "dict"
+section = "码表词频"
 dialog_group = "ct_freq"
 type = "number"
 label = "全码位保护前 N 项"
@@ -376,9 +378,8 @@ enabled_when = "schema.codetable.frequency.enabled == true"
 # 自动造词
 [[items]]
 key = "schema.codetable.auto_phrase.enabled"
-group = "schema"
-section = "上屏行为"
-subsection = "学习与扩展"
+group = "dict"
+section = "码表学习"
 opens_dialog = "ct_auto_phrase"
 type = "toggle"
 label = "自动造词"
@@ -386,8 +387,8 @@ hint = "打字时自动记下可能的词组，用过一次即存入临时词库
 
 [[items]]
 key = "schema.codetable.auto_phrase.promote_count"
-group = "schema"
-section = "上屏行为"
+group = "dict"
+section = "码表学习"
 dialog_group = "ct_auto_phrase"
 type = "number"
 label = "转入用户词库次数"
@@ -399,8 +400,8 @@ enabled_when = "schema.codetable.auto_phrase.enabled == true"
 # 造词字数上下限（core 有默认 2/10）：隐藏，不对用户开放。
 [[items]]
 key = "schema.codetable.auto_phrase.min_phrase_len"
-group = "schema"
-section = "上屏行为"
+group = "dict"
+section = "码表学习"
 dialog_group = "ct_auto_phrase"
 type = "number"
 label = "最短造词长度"
@@ -412,8 +413,8 @@ enabled_when = "schema.codetable.auto_phrase.enabled == true"
 
 [[items]]
 key = "schema.codetable.auto_phrase.max_phrase_len"
-group = "schema"
-section = "上屏行为"
+group = "dict"
+section = "码表学习"
 dialog_group = "ct_auto_phrase"
 type = "number"
 label = "最长造词长度"
@@ -538,9 +539,8 @@ hint = "根据上下文智能拼接候选"
 
 [[items]]
 key = "schema.pinyin.sentence_uses_user_words"
-group = "schema"
-section = "候选行为"
-dialog_group = "py_compose"
+group = "dict"
+section = "拼音用户词库"
 type = "toggle"
 label = "组词时使用自造词"
 hint = "智能组词时把你造过的词也算进去。关闭时整句只用系统词库，自造的词打整句时不认"
@@ -647,9 +647,8 @@ hint = "双拼方案下也能按全拼打字，如 zaijian → 再见。对全�
 
 [[items]]
 key = "schema.pinyin.frequency.enabled"
-group = "schema"
-section = "候选行为"
-subsection = "学习与扩展"
+group = "dict"
+section = "拼音词频"
 opens_dialog = "py_freq"
 type = "toggle"
 label = "词频调整"
@@ -657,8 +656,8 @@ hint = "根据使用频次动态调整候选排序"
 
 [[items]]
 key = "schema.pinyin.frequency.record_always"
-group = "schema"
-section = "候选行为"
+group = "dict"
+section = "拼音词频"
 dialog_group = "py_freq"
 type = "toggle"
 label = "仅记录次数"
@@ -667,8 +666,8 @@ enabled_when = "schema.pinyin.frequency.enabled == false"
 
 [[items]]
 key = "schema.pinyin.frequency.promote_prefix"
-group = "schema"
-section = "候选行为"
+group = "dict"
+section = "拼音词频"
 dialog_group = "py_freq"
 type = "select"
 label = "补全词参与调频"
@@ -682,8 +681,8 @@ options = [
 
 [[items]]
 key = "schema.pinyin.frequency.half_life"
-group = "schema"
-section = "候选行为"
+group = "dict"
+section = "拼音词频"
 dialog_group = "py_freq"
 type = "number"
 label = "热度衰减半衰期"
@@ -697,9 +696,8 @@ enabled_when = "schema.pinyin.frequency.enabled == true"
 # 自动学习
 [[items]]
 key = "schema.pinyin.auto_learn.enabled"
-group = "schema"
-section = "候选行为"
-subsection = "学习与扩展"
+group = "dict"
+section = "拼音学习"
 opens_dialog = "py_auto_learn"
 type = "toggle"
 label = "自动学习"
@@ -712,8 +710,8 @@ hint = "连续选词后自动组词，存入临时词库（立即可用）"
 # 「加入用户词库」——用户不手改 config.toml 就没有出路。
 [[items]]
 key = "schema.pinyin.auto_learn.promote_count"
-group = "schema"
-section = "候选行为"
+group = "dict"
+section = "拼音学习"
 dialog_group = "py_auto_learn"
 type = "number"
 label = "转入用户词库次数"
@@ -724,8 +722,8 @@ enabled_when = "schema.pinyin.auto_learn.enabled == true"
 
 [[items]]
 key = "schema.pinyin.auto_learn.min_word_length"
-group = "schema"
-section = "候选行为"
+group = "dict"
+section = "拼音学习"
 dialog_group = "py_auto_learn"
 type = "number"
 label = "最短学习词长"
@@ -736,8 +734,8 @@ enabled_when = "schema.pinyin.auto_learn.enabled == true"
 
 [[items]]
 key = "schema.pinyin.auto_learn.max_word_length"
-group = "schema"
-section = "候选行为"
+group = "dict"
+section = "拼音学习"
 dialog_group = "py_auto_learn"
 type = "number"
 label = "最长学习词长"
@@ -1252,9 +1250,8 @@ hint = "上屏英文词后补一个空格，连续打词不必手动按；回车
 # 那段逻辑。搬过来会让用户以为改的是英文方案，实际改的是另一个模式。
 [[items]]
 key = "schema.english.frequency.enabled"
-group = "schema"
-section = "英文行为"
-subsection = "调频与造词"
+group = "dict"
+section = "英文词频"
 opens_dialog = "en_freq"
 type = "toggle"
 label = "词频调整"
@@ -1262,8 +1259,8 @@ hint = "按使用频率调整英文候选顺序"
 
 [[items]]
 key = "schema.english.frequency.record_always"
-group = "schema"
-section = "英文行为"
+group = "dict"
+section = "英文词频"
 dialog_group = "en_freq"
 type = "toggle"
 label = "仅记录次数"
@@ -1272,8 +1269,8 @@ enabled_when = "schema.english.frequency.enabled == false"
 
 [[items]]
 key = "schema.english.frequency.strategy"
-group = "schema"
-section = "英文行为"
+group = "dict"
+section = "英文词频"
 dialog_group = "en_freq"
 type = "select"
 label = "调频策略"
@@ -1288,8 +1285,8 @@ options = [
 
 [[items]]
 key = "schema.english.frequency.promote_prefix"
-group = "schema"
-section = "英文行为"
+group = "dict"
+section = "英文词频"
 dialog_group = "en_freq"
 type = "select"
 label = "补全词参与调频"
@@ -1304,8 +1301,8 @@ options = [
 
 [[items]]
 key = "schema.english.frequency.half_life"
-group = "schema"
-section = "英文行为"
+group = "dict"
+section = "英文词频"
 dialog_group = "en_freq"
 type = "number"
 label = "热度衰减半衰期"
@@ -1318,8 +1315,8 @@ enabled_when = "schema.english.frequency.enabled == true && schema.english.frequ
 
 [[items]]
 key = "schema.english.frequency.code_scope"
-group = "schema"
-section = "英文行为"
+group = "dict"
+section = "英文词频"
 dialog_group = "en_freq"
 type = "select"
 label = "调频记账方式"
@@ -1337,9 +1334,8 @@ options = [
 # temp_max_entries（临时词库容量）是内部字段，不开放，见 capabilities.rs 的 UNCOVERED_BY_DESIGN。
 [[items]]
 key = "schema.english.auto_learn.enabled"
-group = "schema"
-section = "英文行为"
-subsection = "调频与造词"
+group = "dict"
+section = "英文学习"
 opens_dialog = "en_auto_learn"
 type = "toggle"
 label = "自动造词"
@@ -1347,8 +1343,8 @@ hint = "上屏了词库里没有的原文就记下来（选中原文候选、回
 
 [[items]]
 key = "schema.english.auto_learn.promote_count"
-group = "schema"
-section = "英文行为"
+group = "dict"
+section = "英文学习"
 dialog_group = "en_auto_learn"
 type = "number"
 label = "转入用户词库次数"
@@ -1584,8 +1580,8 @@ label = "Tab"
 # 「方案」页（临时换一套方案打字，触发键、候选形态都是方案级的概念）。
 [[items]]
 key = "input.filter_mode"
-group = "input"
-section = "字符与标点"
+group = "dict"
+section = "字符范围"
 type = "select"
 label = "候选检索范围"
 hint = "过滤候选词中的生僻字；「智能」档可在扩展设置里配置临时放宽"
@@ -1598,8 +1594,8 @@ options = [
 
 [[items]]
 key = "input.rare_phrase"
-group = "input"
-section = "字符与标点"
+group = "dict"
+section = "字符范围"
 type = "select"
 indent = false
 label = "含生僻字的词组"
@@ -1612,8 +1608,8 @@ enabled_when = "input.filter_mode != gb18030"
 
 [[items]]
 key = "input.scope_relax.page_end_key"
-group = "input"
-section = "字符与标点"
+group = "dict"
+section = "字符范围"
 type = "toggle"
 label = "翻到底临时放宽范围"
 hint = "候选翻到最后一页后再按一次向后翻页键，本次输入临时显示全部字符，上屏后自动恢复；用于打出被同码常用字挡住的生僻字。仅「智能」档生效"
@@ -1622,8 +1618,8 @@ dialog_group = "scope_relax"
 
 [[items]]
 key = "input.scope_relax.prefix"
-group = "input"
-section = "字符与标点"
+group = "dict"
+section = "字符范围"
 type = "string"
 label = "放宽候选标记"
 hint = "临时放宽后多出来的候选加的前缀，用于与正常候选区分；留空则不加标记"
@@ -1890,15 +1886,15 @@ label = "Enter 回车键"
 # ── 命令短语 ──
 [[items]]
 key = "input.phrase.prefix_match"
-group = "input"
+group = "dict"
 section = "命令短语"
 type = "toggle"
 label = "短语前缀匹配"
-hint = "敲短语编码的前几位时，列出以它开头的短语（如敲 co 列出 cobd、coad…）。关闭后只有编码完全相同的短语才出。纯码表方案开启「精确匹配」时本来就不列前缀，不受此项影响"
+hint = "关闭时，打完整触发码才出现短语候选。开启后也可输入前几位，例如用 da 查找 date。纯码表方案开启「精确匹配」时仍需输入完整触发码。"
 
 [[items]]
 key = "input.phrase.min_prefix"
-group = "input"
+group = "dict"
 section = "命令短语"
 type = "number"
 label = "前缀匹配最少键入"
@@ -1910,7 +1906,7 @@ enabled_when = "input.phrase.prefix_match == true"
 
 [[items]]
 key = "input.cmdbar.backspace_collapse_group"
-group = "input"
+group = "dict"
 section = "命令短语"
 type = "toggle"
 label = "退格退回折叠"
@@ -1919,12 +1915,12 @@ hint = "同码有别的候选时，命令短语组（$SS/$AA）折叠成一条�
 # ── 快捷输入 ──
 [[items]]
 key = "schema.mix_modes"
-group = "input"
+group = "dict"
 section = "快捷输入"
 type = "dialog_button_key_action"
 verb = "mix:quick_mix"
 label = "快捷输入触发键"
-hint = "按触发键进入快捷（日期/计算/拼音/英文融合）模式，打字中按下会先把已输入内容上屏；可多选。全部取消勾选即禁用快捷输入"
+hint = "可以绑定多个键。全部取消勾选即关闭快捷输入。"
 options = [
   { value = "backtick", label = "反引号 ( ` )" },
   { value = "semicolon", label = "分号 ( ; )" },
@@ -1945,15 +1941,15 @@ options = [
 # default_mix_modes() 里，界面按声明序补位、显示为未勾选，用户自己勾上才生效。
 [[items]]
 key = "schema.mix_modes#members"
-group = "input"
+group = "dict"
 section = "快捷输入"
 type = "dialog_button_mix_members"
 label = "快捷候选来源"
-hint = "快捷输入模式下出哪些候选。关掉的来源不再产出候选；列表顺序即候选优先级，按住行首手柄上下拖动即可调整"
+hint = "勾选要显示的来源，拖动行首手柄调整候选顺序。"
 options = [
   { value = "quick_input.calc", label = "计算", hint = "算式求值，如 1+2*3、5^2、(1+2)/4" },
   { value = "quick_input.number", label = "数字 / 金额", hint = "中文数字、财务大写、千分位；算式结果也会转换" },
-  { value = "quick_input.date", label = "日期 / 年月", hint = "如 2026.3.5 → 2026年3月5日；12.25 → 12月25日。只有一个点时数字候选在前，多打一个点（12.25.）使日期优先" },
+  { value = "quick_input.date", label = "日期 / 年月", hint = "输入 2026.3.5 可选 2026年3月5日。只写月日时输入 12.25.（末尾有点）可选 12月25日，12.25 会按数字或金额处理。" },
   { value = "quick_input.repeat", label = "重复上次上屏", hint = "仅在刚进入、尚未输入时出现，空格即再上屏一次" },
   { value = "$primary_pinyin", label = "拼音", hint = "跟随主拼音方案（全拼/双拼）" },
   { value = "english", label = "英文", hint = "英文词库候选" },
@@ -1967,7 +1963,7 @@ options = [
 # 且表达不了「全局竖排但本模式横排」。三个模式的选项须一致（见下方临拼/临英/网址）。
 [[items]]
 key = "schema.mix_modes#candidate_layout"
-group = "input"
+group = "dict"
 section = "快捷输入"
 type = "select_mix_layout"
 label = "候选窗布局"
@@ -1983,7 +1979,7 @@ options = [
 # free_input），故用视图 key `#free_input` 另立一项。
 [[items]]
 key = "schema.mix_modes#free_input"
-group = "input"
+group = "dict"
 section = "快捷输入"
 type = "select_mix_free_input"
 label = "自由输入"
@@ -1999,7 +1995,7 @@ options = [
 # enabled_when 用 `!=` —— 该算子是为本项加的（parse_conds 原先只有 == 与 contains）。
 [[items]]
 key = "schema.mix_modes#free_input_takes_select_keys"
-group = "input"
+group = "dict"
 section = "快捷输入"
 type = "checkbox_mix_free_select_keys"
 indent = false
@@ -2010,16 +2006,16 @@ enabled_when = "schema.mix_modes#free_input != off"
 # 数字透镜下字母选词：视图 key `#numeric_letter_select`，同 `#free_input_takes_select_keys`。
 [[items]]
 key = "schema.mix_modes#numeric_letter_select"
-group = "input"
+group = "dict"
 section = "快捷输入"
 type = "checkbox_mix_numeric_letter_select"
 indent = false
 label = "以数字开始时用字母选词"
-hint = "以数字或符号开头时 a、b、c 选第 1、2、3 个候选，序号显示为字母。关闭后字母直接输入（如 2fa、1.5x），序号显示为数字，改用按键页的「快捷输入选词」或空格选；「快捷输入选词」设为不使用时只能用空格、方向键选"
+hint = "以数字或符号开头时 a、b、c 选第 1、2、3 个候选，序号显示为字母。关闭后字母直接输入（如 2fa、1.5x），序号显示为数字，改用本页的「快捷输入选词」或空格选；「快捷输入选词」设为不使用时只能用空格、方向键选"
 
 [[items]]
 key = "schema.quick_input.decimal_places"
-group = "input"
+group = "dict"
 section = "快捷输入"
 type = "number"
 label = "小数保留位数"
@@ -2030,7 +2026,7 @@ max = 6
 # 候选来源「快捷输入历史」的条数上限，与网址历史 input.url.history_max 同一套裁剪。
 [[items]]
 key = "schema.quick_input.history_max"
-group = "input"
+group = "dict"
 section = "快捷输入"
 type = "number"
 label = "历史条数上限"
@@ -2045,8 +2041,8 @@ unit = "条"
 # （core 的 RareCharConfig 刻意没有 enabled 字段，理由同）。
 [[items]]
 key = "input.rare_char.trigger_keys"
-group = "input"
-section = "生僻字模式"
+group = "dict"
+section = "字符范围"
 type = "dialog_button_key_action"
 verb = "rare_char"
 label = "生僻字触发键"
@@ -2067,8 +2063,8 @@ options = [
 # （dialog_button_open_pairs 的写回只增删自己列出的项）。
 [[items]]
 key = "input.rare_char.include_blocks"
-group = "input"
-section = "生僻字模式"
+group = "dict"
+section = "字符范围"
 type = "dialog_button_open_pairs"
 label = "生僻字范围"
 hint = "默认只出生僻汉字。emoji、符号这些既不算常用也不算生僻，要它们出现就在这里勾上"
@@ -2098,8 +2094,8 @@ options = [
 # 普通候选、候选注释里的编码反查不受影响。
 [[items]]
 key = "input.reverse.lookup_disabled_dicts"
-group = "input"
-section = "反查模式"
+group = "dict"
+section = "系统词库"
 type = "toggle"
 label = "通配与反查含扩展词库"
 hint = "反查模式、行内通配（如 uui?）和命令栏剪贴板反查里也查没启用的扩展词库（如五笔的行政区域），排在已启用词库之后，码前带 * 标明；不影响普通候选与候选注释。反查模式需先绑定进入键才用得上"
@@ -2253,42 +2249,35 @@ label = "附加模块"
 hint = "按模块加挂 emoji 与符号表（偏旁、希腊字母、单位等）；同样只为前 N 个候选追加，见「追加范围」。也可在用户目录 emoji\\ 下放 OpenCC 格式的 .txt 自行扩充"
 enabled_when = "input.emoji.enabled == true"
 
-# ── 网址/邮箱输入 ──
-# 两个模式合成一个分区：它们共用同一个补全候选源（core 的 mode_completion.rs），
-# 输入规则提供触发说明与入口，模式开关和个人条目在对应的输入补全页统一管理。
+# ── 词库管理 → 输入补全 ──
 [[items]]
 key = "input.url.enabled"
-group = "input"
-section = "网址/邮箱输入"
-opens_dialog = "url"
+group = "dict"
+section = "常用网址"
 type = "toggle"
 label = "网址输入模式"
 hint = "拼音中文状态下，打出 www. 或 http 等前缀进入网址模式。"
 
 [[items]]
 key = "input.url.prefixes"
-group = "input"
-section = "网址/邮箱输入"
-dialog_group = "url"
+group = "dict"
+section = "常用网址"
 type = "strlist_text"
 label = "触发前缀"
 hint = "识别为网址的前缀（如 www. http https ftp.），按空格分隔"
 
 [[items]]
 key = "input.url.history_enabled"
-group = "input"
-section = "网址/邮箱输入"
-dialog_group = "url"
+group = "dict"
+section = "常用网址"
 type = "toggle"
 label = "记住输入过的网址"
 hint = "记住输入过的网址，下次打相同开头即可补全。在网址列表中可以查看和清理记录。"
-enabled_when = "input.url.enabled == true"
 
 [[items]]
 key = "input.url.history_max"
-group = "input"
-section = "网址/邮箱输入"
-dialog_group = "url"
+group = "dict"
+section = "常用网址"
 type = "number"
 label = "历史条数上限"
 hint = "超出后按「用得少、用得旧」自动清理。0 = 不限"
@@ -2296,19 +2285,17 @@ min = 0
 max = 10000
 step = 50
 unit = "条"
-enabled_when = "input.url.enabled == true && input.url.history_enabled == true"
+enabled_when = "input.url.history_enabled == true"
 
 # 网址模式开始产出候选（历史补全）后，这一项才有可观察的效果，故此前的 hidden 已删。
 [[items]]
 key = "input.url.candidate_layout"
-group = "input"
-section = "网址/邮箱输入"
-dialog_group = "url"
+group = "dict"
+section = "常用网址"
 type = "select"
 label = "网址候选窗布局"
 hint = "网址输入期间候选窗的排列方向；退出后自动恢复。跟随全局 = 用外观页的候选布局设置"
 width = 210
-enabled_when = "input.url.enabled == true"
 options = [
   { value = "follow", label = "跟随全局" },
   { value = "vertical", label = "强制竖排" },
@@ -2316,33 +2303,29 @@ options = [
 ]
 
 [[items]]
+key = "input.email.suffixes"
+group = "dict"
+section = "邮箱后缀"
+type = "dialog_button"
+label = "内置邮箱后缀"
+hint = "只勾选你常用的邮箱。公司或学校的域名可点「添加后缀」。"
+
+[[items]]
 key = "input.email.enabled"
-group = "input"
-section = "网址/邮箱输入"
-opens_dialog = "email"
+group = "dict"
+section = "邮箱后缀"
 type = "toggle"
 label = "邮箱输入模式"
 hint = "拼音中文状态下，连续输入用户名再按 @，可选邮箱后缀。"
 
 [[items]]
-key = "input.email.suffixes"
-group = "input"
-section = "网址/邮箱输入"
-dialog_group = "email"
-type = "strlist_text"
-label = "邮箱后缀"
-hint = "预置的后缀列表（写 @ 之后的部分，如 qq.com gmail.com），按空格分隔。表外的后缀也能直接打，用过一次就会被记住并排到前面"
-
-[[items]]
 key = "input.email.candidate_layout"
-group = "input"
-section = "网址/邮箱输入"
-dialog_group = "email"
+group = "dict"
+section = "邮箱后缀"
 type = "select"
 label = "邮箱候选窗布局"
 hint = "邮箱输入期间候选窗的排列方向；退出后自动恢复。跟随全局 = 用外观页的候选布局设置"
 width = 210
-enabled_when = "input.email.enabled == true"
 options = [
   { value = "follow", label = "跟随全局" },
   { value = "vertical", label = "强制竖排" },
@@ -2513,7 +2496,7 @@ enabled_when = "input.association.kind != off"
 # 同样在 input 页）。
 [[items]]
 key = "schema.frequency.exclude_blocks"
-group = "input"
+group = "dict"
 section = "词频"
 type = "dialog_button_open_pairs"
 label = "不参与词频的字符"
@@ -2805,8 +2788,8 @@ platform = "windows"
 # ── 候选词管理 ──
 [[items]]
 key = "keys.pin_candidate"
-group = "keys"
-section = "候选词管理"
+group = "dict"
+section = "候选调整"
 type = "select"
 label = "置顶词条"
 hint = "将候选词固定到首位。快捷输入里另有专用的选词键（见下方「快捷输入选词」），同一组合键在那里归选词"
@@ -2820,8 +2803,8 @@ options = [
 
 [[items]]
 key = "keys.delete_candidate"
-group = "keys"
-section = "候选词管理"
+group = "dict"
+section = "候选调整"
 type = "select"
 label = "删除词条"
 hint = "隐藏候选词（单字不可删除）"
@@ -2836,8 +2819,8 @@ options = [
 # 快捷输入专用选词键：模板值域同置顶/删除，只在快捷输入里生效、优先于那两项。
 [[items]]
 key = "keys.quick_input_select"
-group = "keys"
-section = "候选词管理"
+group = "dict"
+section = "快捷输入"
 type = "select"
 label = "快捷输入选词"
 hint = "快捷输入里按所选组合键加 1 至 9 上屏当前页第 1 至 9 个候选、加 0 上屏第 10 个，数字被算式占用时也能选。选「Ctrl + 数字」时，开着 NumLock 的小键盘数字同样可用。只在快捷输入里生效，优先于置顶、删除词条"
@@ -3158,8 +3141,8 @@ global = true
 
 [[items]]
 key = "keys.open_dictionary"
-group = "keys"
-section = "功能快捷键"
+group = "dict"
+section = "个人词库"
 type = "hotkey"
 label = "打开词库管理"
 hint = "直接跳到设置窗口的词库管理页（当前方案域）。出厂不绑，点开设置一个组合键即可用"
@@ -3770,7 +3753,7 @@ section = "候选标注"
 subsection = "切换"
 type = "segmented"
 label = "当前状态"
-hint = "两态所有方案共用；切换方式为「切换当前状态」时的切换键、命令短语 cozs 写回这里"
+hint = "所有方案共用此状态。用「切换当前状态」的快捷键切换时，此处也会更新。"
 options = [{ value = "default", label = "默认" }, { value = "detail", label = "详细" }]
 dialog_title = "注释切换与显示"
 dialog_hint = "切换键、切换方式，上方注释条与最大字数"
@@ -3857,16 +3840,16 @@ dialog_extra_for = "ui.comment.state"
 
 [[items]]
 key = "ui.candidate.auto_comment_dicts"
-group = "ui"
-section = "候选标注"
+group = "dict"
+section = "系统词库"
 type = "toggle"
 label = "自动使用词库自带的注释"
 hint = "词库声明 comment 列时将其作为 ${dict} 的查询源，供注释模板与悬停提示使用；可在「注释词库」中单独启停与排序"
 
 [[items]]
 key = "ui.comment_dicts"
-group = "ui"
-section = "候选标注"
+group = "dict"
+section = "系统词库"
 type = "dialog_button_comment_dicts"
 label = "注释词库"
 hint = "供注释模板与悬停提示中的 ${dict} 变量查询；词库文件放在 schemas/comments/ 下"
@@ -4466,8 +4449,8 @@ hint = "开启：所有方案预先加载并留在内存里，切换方案零等
 
 [[items]]
 key = "schema.dict_cache_policy"
-group = "advanced"
-section = "性能与诊断"
+group = "dict"
+section = "系统词库"
 type = "select"
 label = "词库缓存策略"
 hint = "锁定：不让系统回收缓存。预加载：启动时载入缓存，允许系统回收。关闭：不做处理。改后需重启服务"

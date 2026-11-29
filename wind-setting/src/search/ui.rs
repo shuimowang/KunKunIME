@@ -217,7 +217,7 @@ fn commit(st: &SearchState, tab: Signal<usize>, jmp: Signal<Option<JumpRequest>>
     if !matches!(t, JumpTarget::SchemaLevel { .. }) && !st.hint.get().is_empty() {
         st.hint.set(String::new());
     }
-    if !matches!(t, JumpTarget::Dictionary(_)) && st.dictionary_visible.get() {
+    if !t.is_dictionary() && st.dictionary_visible.get() {
         st.dictionary_visible.set(false);
     }
     jump::request(tab, jmp, t);
@@ -236,7 +236,7 @@ pub fn build_jump_sink(
     jmp: Signal<Option<JumpRequest>>,
     hint: Signal<String>,
     fields: std::rc::Rc<crate::state::FieldRegistry>,
-    show_dictionary: impl Fn(super::index::DictionaryTarget) + 'static,
+    show_dictionary: impl Fn(super::index::DictionaryTarget) -> bool + 'static,
 ) -> Element {
     crate::pages::dict::reactive::reactive_effect(
         move || jmp.version(),
@@ -258,6 +258,15 @@ pub fn build_jump_sink(
                 JumpTarget::Dictionary(tab) => {
                     show_dictionary(*tab);
                     jmp.set(None);
+                }
+                JumpTarget::DictionaryRow { category, row } => {
+                    // Reuse the normal row/dialog scroll-and-highlight sequence once its dictionary
+                    // category has been selected. The lazy page can claim it after mounting.
+                    let next = show_dictionary(*category).then(|| JumpRequest {
+                        target: (**row).clone(),
+                        ..req
+                    });
+                    jmp.set(next);
                 }
                 _ => {}
             }
@@ -839,6 +848,56 @@ mod tests {
             Some(JumpTarget::Dictionary(DictionaryTarget::Current))
         ));
         assert!(!st.open.get());
+    }
+
+    #[test]
+    fn quick_input_shortcut_search_routes_then_highlights_its_row() {
+        use super::super::index::DictionaryTarget;
+        use crate::pages::dict::spec::LogicalTab;
+        use windui::core::Tree;
+
+        let st = state();
+        let tab = signal(3usize);
+        let jmp = signal(None);
+        let category = DictionaryTarget::Category("quick", LogicalTab::QuickFormat);
+        let anchor = "schema.mix_modes";
+        let visible = signal(false);
+        let routed = signal(None);
+        let sink = build_jump_sink(jmp, st.hint, Rc::default(), move |to| {
+            routed.set(Some(to));
+            visible.set(true);
+            true
+        });
+        let row = super::super::anchor::wrap(Element::label("快捷输入触发键"), anchor, jmp);
+        let mut tree = Tree::new();
+        let root = Element::col().child(row.visible_when(move || visible.get())).child(sink).build(&mut tree);
+        tree.root = Some(root);
+        let layout = |tree: &mut Tree| {
+            tree.layout_root(windui::geometry::Size::new(600, 400), &mut windui::text::NullTextEngine);
+        };
+        layout(&mut tree);
+        for query in ["快捷输入触发键", "快捷输入快捷键", "schema.mix_modes"] {
+            st.query.set(query.into());
+            st.refresh();
+            let target = st.selected_target().expect(query);
+            assert_eq!(target, JumpTarget::DictionaryRow {
+                category,
+                row: Box::new(JumpTarget::Row { tab: crate::cli::page_to_index("dict").unwrap(), anchor: anchor.into() }),
+            }, "{query}");
+            st.dictionary_visible.set(true);
+            commit(&st, tab, jmp, target);
+            assert_eq!(tab.get(), 3);
+            assert!(st.dictionary_visible.get());
+            assert!(jmp.get().unwrap().pending_anchor().is_none());
+            layout(&mut tree);
+            assert_eq!(jmp.get().unwrap().pending_anchor(), Some(anchor));
+            assert_eq!(routed.get(), Some(category));
+            layout(&mut tree);
+            layout(&mut tree);
+            assert!(jmp.get().is_none(), "the row should consume the jump");
+            visible.set(false);
+            routed.set(None);
+        }
     }
 
     #[test]
