@@ -61,18 +61,18 @@ pub fn managed_order(current: &[String], managed: &[String]) -> Vec<String> {
 
 /// 按界面结果重写 members：`ordered` 是**已按界面行序排好、且只含已勾选**的管理成员。
 ///
-/// 界面不认识的成员全部保留，落点按**锚点**还原：记下它原本前面有几个管理成员，
+/// 界面不认识的成员全部保留，落点按**锚点**还原：记下它原本前面有几个保留的管理成员，
 /// 重排后仍插在新序列的同一个序号处。这条规则让"用户没动过顺序"成为恒等变换
 /// （`ordered` 与原管理子序列一致时输出 == 输入），也让手写的混排编排在拖动后不失真。
 ///
 /// 反例是"外来成员一律追加末尾"：那会让用户每保存一次就把手写的编排推走一截。
 fn apply_member_order(current: &[String], managed: &[String], ordered: &[String]) -> Vec<String> {
-    // (锚点 = 它前面的管理成员个数, 成员)
+    // 只用两侧都存在的成员计数。勾选或取消单项不会挪动其它任何来源。
     let mut foreign: Vec<(usize, String)> = Vec::new();
     let mut seen = 0usize;
     for m in current {
         if rank(managed, m).is_some() {
-            seen += 1;
+            seen += usize::from(ordered.contains(m));
         } else {
             foreign.push((seen, m.clone()));
         }
@@ -80,12 +80,14 @@ fn apply_member_order(current: &[String], managed: &[String], ordered: &[String]
 
     let mut out: Vec<String> = Vec::with_capacity(ordered.len() + foreign.len());
     let mut fi = 0;
-    for (i, m) in ordered.iter().enumerate() {
-        while fi < foreign.len() && foreign[fi].0 <= i {
+    let mut retained = 0;
+    for m in ordered {
+        while fi < foreign.len() && foreign[fi].0 <= retained {
             out.push(foreign[fi].1.clone());
             fi += 1;
         }
         out.push(m.clone());
+        retained += usize::from(current.contains(m));
     }
     // 锚点落在新序列末尾之后的（原本排在所有管理成员之后，或管理成员被删到不够长）。
     for (_, m) in foreign.into_iter().skip(fi) {
@@ -309,6 +311,15 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(apply_member_order(&current, &managed(), &selected), current);
+    }
+
+    #[test]
+    fn toggling_history_leaves_all_other_sources_in_order() {
+        let current = strs(&["vendor.first", "english", "quick_input.history", "vendor.mid", "quick_input.calc", "vendor.last"]);
+        let off = apply_member_order(&current, &managed(), &strs(&["english", "quick_input.calc"]));
+        assert_eq!(off, strs(&["vendor.first", "english", "vendor.mid", "quick_input.calc", "vendor.last"]));
+        let on = apply_member_order(&off, &managed(), &strs(&["english", "quick_input.history", "quick_input.calc"]));
+        assert_eq!(on.into_iter().filter(|m| m != "quick_input.history").collect::<Vec<_>>(), off);
     }
 
     #[test]

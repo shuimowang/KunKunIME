@@ -574,6 +574,7 @@ mod tests {
         {
             let st = app.borrow();
             let _tabs = crate::pages::all_tabs(&app, &st);
+            let _dictionary_controls = crate::dict_window::settings_controls(&st);
         }
         let mounted = mounted_anchors();
 
@@ -587,6 +588,10 @@ mod tests {
             .iter()
             .map(|e| &e.target)
             .chain(handwritten.iter().copied())
+            .map(|t| match t {
+                JumpTarget::DictionaryRow { row, .. } => row.as_ref(),
+                _ => t,
+            })
             .flat_map(|t| match t {
                 // 页面上直接成行的项（manifest 派生的绝大多数条目都是这一类）。
                 // 曾经**不查**这一支——方案组那五十来个 key 从 `RowInDialog` 改成 `Row`

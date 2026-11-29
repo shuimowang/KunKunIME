@@ -633,6 +633,17 @@ pub fn build_pairs_dialog(
     labels: Vec<String>,
     defaults: Vec<String>,
 ) -> Element {
+    build_pairs_dialog_with_defaults(visible, title, hint, sigs, labels, move || defaults.clone())
+}
+
+pub(crate) fn build_pairs_dialog_with_defaults(
+    visible: Signal<bool>,
+    title: &str,
+    hint: &str,
+    sigs: Vec<(String, Signal<bool>)>,
+    labels: Vec<String>,
+    defaults: impl Fn() -> Vec<String> + 'static,
+) -> Element {
     let sigs_reset = sigs.clone();
     let checkboxes: Vec<Element> = sigs
         .iter()
@@ -676,6 +687,7 @@ pub fn build_pairs_dialog(
                         .small()
                         .outline_soft()
                         .on_click(move |_| {
+                            let defaults = defaults();
                             for (v, s) in &sigs_reset {
                                 s.set(defaults.iter().any(|d| d == v));
                             }

@@ -169,8 +169,6 @@ pub struct DictManagerState {
     /// 空态提示文本（无数据/未连接/无方案）；有数据时为空串（视图据此显隐覆盖层）。
     pub empty_msg: Signal<String>,
     pub(super) list_load_failed: Rc<Cell<bool>>,
-    /// 邮箱页当前生效的预置后缀。同个人条目分开，空列表也是有效配置。
-    pub(super) email_presets: Signal<Option<Vec<String>>>,
     /// 搜索框文本（可搜类别，由搜索框输入变化经响应式 effect 触发，见 [`Self::apply_search`]）。
     pub search: Signal<String>,
     /// 分页偏移（分页类别）。
@@ -670,7 +668,6 @@ impl DictManagerState {
             sort: signal(None),
             empty_msg: signal(String::new()),
             list_load_failed: Rc::new(Cell::new(false)),
-            email_presets: signal(None),
             search: signal(String::new()),
             offset: Rc::new(RefCell::new(0)),
             total: signal(0),
@@ -1266,25 +1263,10 @@ impl DictManagerState {
         Value::Object(p)
     }
 
-    pub(crate) fn update_email_presets(&self, presets: Option<&Value>) {
-        let parsed = presets.and_then(|v| {
-            v.as_array()?
-                .iter()
-                .map(|entry| entry.as_str().map(str::to_owned))
-                .collect()
-        });
-        if self.email_presets.get() != parsed {
-            self.email_presets.set(parsed);
-        }
-    }
-
     /// 把 list RPC 返回应用到 rows/total 并重建列表。
     pub fn apply_rows(&self, v: &Value) {
         self.list_load_failed.set(false);
         let spec = self.current_spec();
-        if spec.category == WordCategory::MailSuffix {
-            self.update_email_presets(v.get("presets"));
-        }
         let (rows, total) = WordRow::parse_list(spec.category, spec.paged, v);
         *self.rows.borrow_mut() = rows;
         self.total.set(total);
@@ -1530,9 +1512,6 @@ impl DictManagerState {
             Err(e) => {
                 // 保留上一份页数及页码，刷新时仍可重试当前页；错误态隐藏计数与分页。
                 self.list_load_failed.set(true);
-                if spec.category == WordCategory::MailSuffix {
-                    self.email_presets.set(None);
-                }
                 self.clear_selection();
                 self.rows.borrow_mut().clear();
                 self.notify_err(&format!("加载失败: {e}"));
@@ -1674,11 +1653,12 @@ impl DictManagerState {
         let Some(domain) = self.resolve_domain(schema_id) else {
             return false;
         };
-        let before = (self.domain.get(), self.sub_tab.get());
-        self.navigate_to(domain, None);
-        if (self.domain.get(), self.sub_tab.get()) == before {
+        if self.domain.get() == domain {
+            // Setting a signal to its current value still bumps its version. Calling
+            // navigate_to here would schedule on_nav_changed and close this list next frame.
             self.open_sys_cats();
         } else {
+            self.navigate_to(domain, None);
             self.pending_sys_list.set(true);
         }
         true

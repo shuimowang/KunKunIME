@@ -91,7 +91,7 @@ impl WordCategory {
                 title: "添加快捷输入内容",
                 edit_title: None,
                 example: "例如 请查收附件",
-                usage: "先在「输入规则 → 快捷输入」设置触发键。进入后按内容开头或全拼补全，如 qingcha 可选「请查收附件」。",
+                usage: "手动添加的文本可按开头或全拼补全，例如 qingcha 可选「请查收附件」。自动记录可记住 reset_time 这类上屏原文。",
             },
             _ => return None,
         })
@@ -1270,7 +1270,7 @@ const SPEC_URL_HISTORY: CategorySpec = CategorySpec {
 ///
 /// 「内容」列是用户上屏过的**字面文本**（`${reset_time}`、`RESET_TIME` 这类），不是
 /// 编码——快捷输入历史按前缀匹配的就是这串文本本身。条数上限
-/// `schema.quick_input.history_max` 在「输入 → 快捷输入 → 历史条数上限」。
+/// `schema.quick_input.history_max` 在此页与快捷输入页共用一个编辑值。
 const SPEC_QUICK_HISTORY: CategorySpec = CategorySpec {
     category: WordCategory::QuickHistory,
     title: "快捷输入历史",

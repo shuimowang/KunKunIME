@@ -28,7 +28,7 @@ use super::state::{DictManagerState, DomainKind};
 /// 按一份 [`DictManagerState`] 构建词库页主体。
 ///
 /// 事件回调持有同一份管理状态，切回设置后仍可恢复词库的筛选和选中项。
-pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Element) -> Element {
+pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Vec<Element>) -> Element {
     // ── 响应式 effect：数据域/子标签变化 → 归零分页 + 重载（搜索词刻意保留）──
     let dom_v = mgr.domain;
     let sub_v = mgr.sub_tab;
@@ -212,15 +212,16 @@ pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Element) ->
     let mut main_col = Element::col()
         .fill()
         .bg_role(Role::SurfaceAlt)
-        .padding_xy(20, 16)
-        .spacing(12);
+        .padding_xy(20, 12)
+        .spacing(8);
     if crate::widgets::PAGE_HEADER_ENABLED {
         main_col = main_col.child(crate::widgets::page_header("词库", "管理词库与自定义词条"));
     }
+    main_col = main_col.child(title_row).child(help);
+    for panel in controls {
+        main_col = main_col.child(panel);
+    }
     let main_col = main_col
-        .child(title_row)
-        .child(controls)
-        .child(help)
         .child(
             Element::label_signal(mgr.storage_notice)
                 .font_size(12.0)
@@ -233,7 +234,6 @@ pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Element) ->
                 }),
         )
         .child(build_lib_notice(&mgr))
-        .child(build_mail_presets(&mgr))
         .child(toolbar)
         .child(charset_hint)
         .child(star_hint)
@@ -296,49 +296,6 @@ fn pane_header(mgr: &DictManagerState) -> Element {
         .child(add_entry_button(mgr))
         .child(import_entry)
         .child(more)
-}
-
-fn build_mail_presets(mgr: &DictManagerState) -> Element {
-    let visible = mgr.clone();
-    let groups = mgr.email_presets.map(|presets| vec![presets.clone()]);
-    let presets = Element::host_signal(groups, |presets| {
-        let title = match &presets {
-            Some(items) => format!("预置后缀（{} 个）", items.len()),
-            None => "预置后缀".to_string(),
-        };
-        let contents = match presets {
-            Some(items) if !items.is_empty() => {
-                let mut domains = Element::flow().width_match().spacing(16).run_spacing(4);
-                for domain in items {
-                    domains = domains.child(Element::label(domain).font_size(12.0));
-                }
-                Element::scroll()
-                    .width_match()
-                    .max_height(84)
-                    .child(domains)
-            }
-            empty => Element::label(if empty.is_some() {
-                "当前配置没有预置后缀。"
-            } else {
-                "未能读取预置后缀，请点击左下角的「刷新」。"
-            })
-            .font_size(12.0)
-            .fg_role(Role::TextMuted)
-            .width_match(),
-        };
-        Element::col()
-            .width_match()
-            .spacing(6)
-            .child(Element::label(title).font_size(13.0).font_weight(600))
-            .child(contents)
-    });
-    Element::col()
-        .width_match()
-        .spacing(8)
-        .child(presets)
-        .child(Element::divider())
-        .child(Element::label("个人后缀").font_size(13.0).font_weight(600))
-        .visible_when(move || visible.current_category() == WordCategory::MailSuffix)
 }
 
 /// 选中分库有解析问题时的提示（「⚠ 分库「成语」：3 行格式不对，已跳过」）；没有问题不占位。
@@ -552,6 +509,8 @@ fn build_toolbar(mgr: &DictManagerState) -> Element {
             WordCategory::PhraseSystem | WordCategory::PhraseUser
         ) {
             "搜索触发码或短语内容…".to_string()
+        } else if search_mgr.current_category() == WordCategory::QuickFormat {
+            "搜索输出格式…".to_string()
         } else if search_mgr.current_category() == WordCategory::MailSuffix {
             "搜索个人后缀…".to_string()
         } else if search_mgr.current_category().completion_form().is_some() {
@@ -614,11 +573,23 @@ fn build_toolbar(mgr: &DictManagerState) -> Element {
         .on_segment_change(move |_, _| phrase_mgr.rebuild_list())
         .width(154)
         .visible_when(move || phrase_vis.current_category() == WordCategory::PhraseSystem);
+    let list_mgr = mgr.clone();
+    let list_label = Element::label_signal(mgr.table_epoch.map(move |_| {
+        match list_mgr.current_category() {
+            WordCategory::QuickFormat => "输出格式",
+            WordCategory::MailSuffix => "个人后缀",
+            WordCategory::UrlHistory => "网址历史",
+            _ => "",
+        }.to_owned()
+    }));
+    let label_mgr = mgr.clone();
     let row1 = Element::row()
         .width_match()
         .cross(Align::Center)
         .spacing(6)
         .padding_xy(0, 2)
+        .child(list_label.font_size(14.0).font_weight(600).max_lines(1).visible_when(move ||
+            matches!(label_mgr.current_category(), WordCategory::QuickFormat | WordCategory::MailSuffix | WordCategory::UrlHistory)))
         .child(search)
         .child(phrase_filter)
         .child(only_modified);
@@ -847,7 +818,7 @@ fn category_help(mgr: &DictManagerState) -> Option<&'static str> {
             Some("在拼音中文状态下，直接输入「触发码」一列的字母，再选候选。遇到符号组，先选组名，再选符号。")
         }
         WordCategory::PhraseUser => Some("触发码由你自己定。例如把常用地址设为 dz，在拼音中文状态输入 dz 就能从候选里选地址。"),
-        WordCategory::QuickFormat => Some("在「输入规则 → 快捷输入」设置触发键。拼音中文状态下先按触发键，再输入 1+2*3 可选 7，也可输入 12.25. 选择 12月25日。这里可以开关和调整输出格式。"),
+        WordCategory::QuickFormat => Some("拼音中文状态下按触发键，输入 1+2*3，再按空格上屏 7。"),
         WordCategory::Freq => Some("词频随选词变化。固定位置请用「候选调整」。"),
         WordCategory::Shadow if mgr.domain_kind() == DomainKind::Mixed => {
             Some("按编码调整位置或隐藏候选。添加词条请切换到码表或拼音。")
@@ -1789,20 +1760,8 @@ mod tests {
     }
 
     #[test]
-    fn completion_add_mail_presets_match_config_and_stay_out_of_personal_pages() {
+    fn completion_add_personal_mail_paging_and_clear_leave_preset_configuration_alone() {
         use super::super::state::DOMAIN_COMPLETION;
-        use windui::core::NodeId;
-        fn labels(tree: &Tree, root: NodeId) -> Vec<String> {
-            let node = tree.get(root).unwrap();
-            if !node.effective_visible() {
-                return vec![];
-            }
-            let mut result = node.widget.display_text().into_iter().collect::<Vec<_>>();
-            for child in &node.children {
-                result.extend(labels(tree, *child));
-            }
-            result
-        }
         let _guard = crate::rpc::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1824,22 +1783,11 @@ mod tests {
         let domains = ["custom.example", "other.example"];
         set_page(101, &domains);
         mgr.on_nav_changed();
-        let mut tree = Tree::new();
-        let root = build_mail_presets(&mgr).width(320).build(&mut tree);
-        tree.root = Some(root);
-        let texts = |tree: &mut Tree| {
-            tree.layout_root(Size::new(320, 180), &mut windui::text::NullTextEngine);
-            labels(tree, root)
-        };
-        let expected = [
-            "预置后缀（2 个）",
-            "custom.example",
-            "other.example",
-            "个人后缀",
-        ];
-        assert_eq!(texts(&mut tree), expected);
+        assert_eq!(mgr.total.get(), 101);
+        assert_eq!(mgr.visible_rows().len(), 1);
+        assert_eq!(mgr.visible_rows()[0].text, "personal.example");
         mgr.next_page();
-        assert_eq!(texts(&mut tree), expected);
+        assert_eq!(mgr.visible_rows().len(), 1);
         mgr.request_clear();
         assert!(mgr.confirm_msg.get().contains("个人后缀"));
         crate::rpc::take_mock_calls();
@@ -1847,17 +1795,10 @@ mod tests {
         mgr.confirm_pending();
         let calls = crate::rpc::take_mock_calls();
         assert!(calls.iter().any(|(method, _)| method == "mailSuffix.clear"));
-        assert_eq!(texts(&mut tree), expected);
+        assert!(calls.iter().all(|(method, _)| method != "config.setItems"));
+        assert!(mgr.visible_rows().is_empty());
         assert_eq!(mgr.page_status.get(), "个人后缀共 0 条");
         assert!(mgr.empty_msg.get().contains("还没有个人后缀"));
-        set_page(0, &[]);
-        mgr.reload();
-        assert_eq!(
-            texts(&mut tree),
-            ["预置后缀（0 个）", "当前配置没有预置后缀。", "个人后缀"]
-        );
-        mgr.sub_tab.set(1);
-        assert!(texts(&mut tree).is_empty());
         crate::rpc::force_mock_reply("mailSuffix.listPaged", None);
         unsafe { std::env::remove_var("WIND_RPC_MOCK") };
     }
@@ -1986,7 +1927,9 @@ mod tests {
             tree.root = Some(rid);
             tree.layout_root(Size::new(w, 110), &mut windui::text::NullTextEngine);
             let row1 = tree.get(rid).unwrap().children[0];
-            let holder = tree.get(row1).unwrap().children[0];
+            let holder = *tree.get(row1).unwrap().children.iter()
+                .find(|id| tree.get(**id).unwrap().effective_visible())
+                .expect("可见的搜索框");
             let search = *tree.get(holder).unwrap().children.last().unwrap();
             tree.abs_bounds(search)
         };

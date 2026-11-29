@@ -253,7 +253,11 @@ mod tests {
                 other => panic!("{k}: {other:?}"),
             }
         }
-        assert!(matches!(target("ui.comment_dicts"), JumpTarget::Row { .. }));
+        assert!(matches!(
+            target("ui.comment_dicts"),
+            JumpTarget::DictionaryRow { category: crate::search::index::DictionaryTarget::System, row }
+                if matches!(row.as_ref(), JumpTarget::Row { anchor, .. } if anchor == "ui.comment_dicts")
+        ));
     }
 
     fn uses(toggle: &[&str], groups: &[&str], session: &[(&str, &str)]) -> CtrlUses {

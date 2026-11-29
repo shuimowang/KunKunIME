@@ -42,6 +42,8 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
         reset_confirm,
         conn_failed,
         field_dialogs,
+        dictionary_controls,
+        dictionary_field_dialogs,
     ) = {
         // 「显示定制版隐藏的设置」可能在上一个主窗里切过：建树前按当前值重折清单。
         app.borrow_mut().refold_manifest_if_needed();
@@ -73,8 +75,10 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
             }
         }));
         // all_tabs 后各「支持全局」的功能键已登记 global_flags，汇总为 keys.global_hotkeys 写回/回填。
-        crate::manifest::register_global_hotkeys_collector(&st);
         let field_dialogs = std::mem::take(&mut *st.fields.dialogs.borrow_mut());
+        let dictionary_controls = crate::dict_window::settings_controls(&st);
+        let dictionary_field_dialogs = st.fields.dialogs.take();
+        crate::manifest::register_global_hotkeys_collector(&st);
         (
             tabs_vec,
             st.tab,
@@ -95,6 +99,8 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
             st.reset_confirm,
             st.conn_failed,
             field_dialogs,
+            dictionary_controls,
+            dictionary_field_dialogs,
         )
     };
     crate::memstat::mark("[全部对话框]");
@@ -137,8 +143,14 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
         // 逃生口打开时 `hides_*` 返回 false，被临时放出来的项照常搜得到。
         let store = st.user_hide_store.clone();
         let manifest = std::rc::Rc::new(st.manifest.clone());
+        let dictionary = st.dict_mgr.clone();
         st.search.set_filter(std::rc::Rc::new(
             move |e: &crate::search::index::SearchEntry| {
+                if let crate::search::index::JumpTarget::DictionaryRow { category, .. } = e.target
+                    && dictionary_search_scope(&dictionary, category).is_none()
+                {
+                    return false;
+                }
                 // 手写条目：`feature` 就是它的归属卡。
                 if let Some(f) = e.target_feature() {
                     return !store.hides_feature(f);
@@ -146,8 +158,12 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
                 // 清单项：按 key / 所在整节判，与页面那一行同一套判据。
                 match manifest.get(&e.id) {
                     Some(item) => {
-                        !store.hides_key(&item.key)
-                            && !store.hides_section(&item.group, &item.section)
+                        let visible = |it: &crate::manifest::MItem| {
+                            !it.hidden
+                                && !store.hides_key(&it.key)
+                                && !store.hides_section(&it.group, &it.section)
+                        };
+                        visible(item) && manifest.dialog_host_of(item).is_none_or(visible)
                     }
                     // 方案级条目（`schema-level:*`）：按它对应的全局项判，与方案对话框里
                     // 那一行同一套判据；没有全局对应项的照列。
@@ -238,7 +254,7 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
         .child(subnav_divider)
         .child(content)
         .visible_when(move || !dictionary_visible.get());
-    let (dictionary_content, dictionary_dialogs) = dictionary_surfaces(app, dictionary_visible);
+    let (dictionary_content, dictionary_dialogs) = dictionary_surfaces(app, dictionary_visible, dictionary_controls);
     let body = Element::row()
         .fill()
         .weight(1.0)
@@ -287,7 +303,6 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
         .child(backup_dialog)
         .child(stats_confirm_dialog)
         .child(build_reload_dialog(app, reload_confirm))
-        .child(build_reset_dialog(app, reset_confirm))
         .child(build_theme_delete_dialog(app))
         .child(crate::theme_gallery::info_dialog(
             &app.borrow().theme_gallery,
@@ -348,10 +363,13 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
         .child(search_overlay)
         .child(settings_layer)
         .child(dictionary_dialogs);
-    for dialog in app.borrow().fields.completion_rule_dialogs.take() {
-        root = root.child(dialog);
+    let mut field_layer = Element::stack().fill().visible_when(move || dictionary_visible.get());
+    for dialog in dictionary_field_dialogs {
+        field_layer = field_layer.child(dialog);
     }
+    root = root.child(field_layer);
     root = root
+        .child(build_reset_dialog(app, reset_confirm))
         .child(config_import_dialog)
         .child(crate::dialogs::schema_manager::build_import_confirm_dialog(
             app,
@@ -369,6 +387,13 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
         .child(build_failed_save_exit(app, discard_on_error));
     // 搜索在两种内容页上都可用；跳转监听排在设置锚点之后。
     root = root.child(crate::search::ui::build_query_watcher(&search_state));
+    // Loading or changing the enabled schemas can add or remove searchable dictionary rows.
+    let domains = app.borrow().dict_mgr.domain_rich_items;
+    let search = search_state.clone();
+    root = root.child(crate::pages::dict::reactive::reactive_effect(
+        move || domains.version(),
+        move || { if search.open.get() { search.refresh(); } },
+    ));
     root = root.child(crate::search::ui::build_jump_sink(
         jump_sig,
         search_state.hint,
@@ -379,28 +404,37 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
                 let st = app.borrow();
                 use crate::search::index::DictionaryTarget;
                 let mgr = &st.dict_mgr;
+                let target_scope = dictionary_search_scope(mgr, target);
+                if matches!(target, DictionaryTarget::Category(_, _) | DictionaryTarget::System)
+                    && target_scope.is_none()
+                {
+                    mgr.notify_err("当前没有启用适用的输入方案。");
+                    return false;
+                }
+                if mgr.has_open_dialog() {
+                    mgr.notify_err("请先完成当前词库操作。");
+                    return false;
+                }
                 if !matches!(target, DictionaryTarget::Category(_, _)) {
                     st.show_dictionary();
-                    if mgr.has_open_dialog() {
-                        return;
-                    }
                 }
                 match target {
                     DictionaryTarget::Current => {}
-                    DictionaryTarget::Category(schema, tab) => st.route_dict_target(crate::cli::DictTarget {
-                        schema: schema.into(),
+                    DictionaryTarget::Category(_, tab) => st.route_dict_target(crate::cli::DictTarget {
+                        schema: target_scope.unwrap(),
                         tab: Some(tab),
                         ..Default::default()
                     }),
                     DictionaryTarget::AddWord => mgr.open_personal_word(),
                     DictionaryTarget::ImportMain => mgr.open_main_word_import(),
                     DictionaryTarget::System => {
-                        let schema = mgr.current_schema_id().unwrap_or_else(|| "pinyin".into());
-                        if !mgr.open_sys_list_of(&schema) {
+                        if !mgr.open_sys_list_of(&target_scope.unwrap()) {
                             mgr.notify_err("请先在「输入方案」中启用要查看的方案。");
+                            return false;
                         }
                     }
                 }
+                true
             }
         },
     ));
@@ -419,8 +453,40 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
     root
 }
 
+/// Global categories have fixed ids. Scheme-specific settings belong to an engine,
+/// so resolve its active dictionary domain instead of treating the engine name as a schema id.
+fn dictionary_search_scope(
+    mgr: &crate::pages::dict::state::DictManagerState,
+    target: crate::search::index::DictionaryTarget,
+) -> Option<String> {
+    use crate::search::index::DictionaryTarget;
+    use crate::pages::dict::state::GLOBAL_DOMAINS;
+    let (kind, tab) = match target {
+        DictionaryTarget::Category(scope, tab) if matches!(scope, "" | "pinyin" | "english" | "codetable") => (scope, Some(tab)),
+        DictionaryTarget::Category(scope, _) => return Some(scope.to_owned()),
+        DictionaryTarget::System => ("", None),
+        _ => return None,
+    };
+    let domains = mgr.folded_domains();
+    let current = mgr.current_schema_id();
+    domains.iter().enumerate()
+        .filter(|(i, d)| {
+            (kind.is_empty() || d.kind == kind)
+                && match tab {
+                    Some(tab) => mgr.tabs_for_domain_at(i + GLOBAL_DOMAINS).contains(&tab),
+                    None => matches!(d.kind.as_str(), "pinyin" | "english" | "codetable"),
+                }
+        })
+        .min_by_key(|(_, d)| (Some(&d.rep_schema_id) != current.as_ref(), d.kind != "pinyin"))
+        .map(|(_, d)| d.rep_schema_id.clone())
+}
+
 /// 首次打开才构建词库；内容页保留表格位置，全窗对话框共用同一份词库状态。
-fn dictionary_surfaces(app: &Rc<RefCell<AppState>>, visible: Signal<bool>) -> (Element, Element) {
+fn dictionary_surfaces(
+    app: &Rc<RefCell<AppState>>,
+    visible: Signal<bool>,
+    controls: Vec<Element>,
+) -> (Element, Element) {
     let mounted = signal(visible.get());
     let mount_on_entry = crate::pages::dict::reactive::reactive_effect(
         move || visible.version(),
@@ -432,9 +498,15 @@ fn dictionary_surfaces(app: &Rc<RefCell<AppState>>, visible: Signal<bool>) -> (E
     );
     let mgr = app.borrow().dict_mgr.clone();
     let page_app = app.clone();
-    fn lazy(mounted: Signal<bool>, build: impl Fn() -> Element + 'static) -> Element {
+    fn lazy(mounted: Signal<bool>, build: impl FnOnce() -> Element + 'static) -> Element {
+        // mounted goes from false to true only once in this window's lifetime.
+        let build = RefCell::new(Some(build));
         Element::switcher(mounted, move |ready| {
-            let body = if ready { build() } else { Element::leaf() };
+            let body = if ready {
+                build.take().expect("dictionary surface mounted twice")()
+            } else {
+                Element::leaf()
+            };
             body.transition(windui::ui::presence::Presence::none())
         })
         .fill()
@@ -444,7 +516,7 @@ fn dictionary_surfaces(app: &Rc<RefCell<AppState>>, visible: Signal<bool>) -> (E
         .visible_when(move || visible.get())
         .child(mount_on_entry)
         .child(lazy(mounted, move || {
-            crate::dict_window::build_content(page_app.clone())
+            crate::dict_window::build_content(page_app, controls)
         }));
     let modal = mgr.clone();
     let dialogs = Element::stack()
@@ -1065,11 +1137,16 @@ fn build_footer(
         .visible_when(move || !dictionary_visible.get() && stats_tab == Some(tab_sig.get()));
 
     let reset_confirm = app.borrow().reset_confirm;
-    let reset_btn = Element::button("恢复本页")
+    let reset_state = app.clone();
+    let reset_btn = Element::button("恢复本页设置")
         .small()
         .outline_soft()
         .enabled_when(move || matches!(conn.get(), ConnState::Ready | ConnState::Mock))
-        .on_click(move |_| reset_confirm.set(true));
+        .on_click(move |_| reset_confirm.set(true))
+        .visible_when(move || {
+            show_page_actions() || (dictionary_visible.get()
+                && crate::dict_window::has_settings_to_reset(&reset_state.borrow()))
+        });
 
     let app_reload = app.clone();
     let reload_btn = Element::button("重新加载")
@@ -1148,7 +1225,7 @@ fn build_footer(
         .child(autosave_note)
         .child(retry_btn)
         .child(refresh_btn)
-        .child(reset_btn.visible_when(show_page_actions))
+        .child(reset_btn)
         .child(reload_btn.visible_when(show_page_actions))
         .child(
             Element::button("关闭")
@@ -1350,10 +1427,15 @@ fn build_assoc_confirm_dialogs(app: &Rc<RefCell<AppState>>) -> (Element, Element
 /// 还原后立即保存，覆盖已有设置前先确认。
 fn build_reset_dialog(app: &Rc<RefCell<AppState>>, visible: Signal<bool>) -> Element {
     let app_c = app.clone();
-    confirm_dialog(
+    let message = app.borrow().dictionary_visible.map(|dict| if *dict {
+        "将当前词库分类的设置恢复为出厂值并自动保存。词条和历史记录会保留。".to_owned()
+    } else {
+        "将覆盖本页可恢复的设置并自动保存。确定恢复默认值？".to_owned()
+    });
+    confirm_dialog_msg(
         visible,
-        "恢复本页为默认值",
-        "将覆盖本页可恢复的设置并自动保存。确定恢复默认值？",
+        "恢复本页设置为默认值",
+        message,
         "恢复默认",
         move |_| {
             if let Ok(s) = app_c.try_borrow() {
@@ -1684,6 +1766,29 @@ fn confirm_dialog_frame(
 #[cfg(test)]
 mod tests {
     use crate::state::AppState;
+
+    #[test]
+    fn dictionary_settings_search_uses_real_available_schemas() {
+        use crate::pages::dict::{spec::LogicalTab, state::DictManagerState};
+        use crate::search::index::DictionaryTarget::{Category, System};
+        use crate::state::SchemaInfo;
+        let mgr = DictManagerState::new();
+        let scope = |to| super::dictionary_search_scope(&mgr, to);
+        assert_eq!(scope(Category("quick", LogicalTab::QuickFormat)).as_deref(), Some("quick"));
+        assert!(scope(Category("codetable", LogicalTab::Freq)).is_none());
+        assert!(scope(System).is_none());
+        for (id, kind) in [("en-variant", "english"), ("cangjie", "codetable"), ("zh-shape", "codetable")] {
+            mgr.schemas.borrow_mut().push(SchemaInfo {
+                id: id.into(), kind: kind.into(), ..Default::default()
+            });
+        }
+        assert_eq!(scope(Category("", LogicalTab::Shadow)).as_deref(), Some("en-variant"));
+        assert_eq!(scope(Category("codetable", LogicalTab::Freq)).as_deref(), Some("cangjie"));
+        mgr.domain.set(mgr.resolve_domain("zh-shape").unwrap());
+        assert_eq!(scope(Category("codetable", LogicalTab::Freq)).as_deref(), Some("zh-shape"));
+        assert_eq!(scope(Category("", LogicalTab::Shadow)).as_deref(), Some("zh-shape"));
+        assert_eq!(scope(System).as_deref(), Some("zh-shape"));
+    }
 
     #[test]
     fn unified_window_keeps_the_same_navigation_and_title_on_every_page() {
