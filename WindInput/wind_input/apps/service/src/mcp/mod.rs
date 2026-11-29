@@ -1,6 +1,7 @@
 //! Local MCP stdio adapter. Handshakes and tool discovery do not access the IME service.
 
 mod dictionary;
+mod phrases;
 mod settings;
 
 use std::io::{self, BufRead, Read, Write};
@@ -91,6 +92,7 @@ impl Session {
     fn new() -> Self {
         let mut tools = dictionary::tools();
         tools.extend(settings::tools());
+        tools.push(phrases::create_tool());
         Self {
             legacy: None,
             tools,
@@ -270,7 +272,9 @@ impl Session {
             Some(Value::Object(p)) => p,
             _ => return Err(invalid_params(id, "arguments must be an object")),
         };
-        let value = if name.starts_with("dictionary_") {
+        let value = if name == phrases::CREATE {
+            phrases::create(args, rpc)
+        } else if name.starts_with("dictionary_") {
             dictionary::call(name, args, rpc)
         } else {
             settings::call(name, args, rpc)
@@ -345,7 +349,9 @@ mod tests {
                 .iter()
                 .all(|t| {
                     let name = t["name"].as_str().unwrap();
-                    name.starts_with("settings_") || name.starts_with("dictionary_")
+                    name == phrases::CREATE
+                        || name.starts_with("settings_")
+                        || name.starts_with("dictionary_")
                 })
         );
         assert_eq!(out[0]["result"]["resultType"], "complete");
@@ -369,6 +375,38 @@ mod tests {
         assert_eq!(text, call["structuredContent"]);
         assert_eq!(out[3]["error"]["code"], -32602);
         assert_eq!(out[4]["result"]["isError"], true);
+    }
+
+    #[test]
+    fn phrase_tool_validates_arguments_before_using_the_backend() {
+        for args in [
+            json!({"code":"FJ","text":"附件"}),
+            json!({"code":"fj2","text":"附件"}),
+            json!({"code":"fj","text":"  "}),
+            json!({"code":"fj","text":"附件","command":"unused"}),
+            json!({"code":"a".repeat(33),"text":"附件"}),
+        ] {
+            let out = exchanges(&[modern(
+                8,
+                "tools/call",
+                json!({"name":"phrase_create","arguments":args}),
+            )]);
+            assert_eq!(out[0]["result"]["isError"], true);
+        }
+        let mut session = Session::new();
+        let msg = modern(
+            9,
+            "tools/call",
+            json!({"name":"phrase_create","arguments":{"code":"fj","text":"请查收附件。"}}),
+        );
+        let reply = session
+            .dispatch(&msg, &mut |method, params| {
+                assert_eq!(method, "phrase.createUser");
+                assert_eq!(params, json!({"code":"fj","text":"请查收附件。"}));
+                Ok(json!({"code":"fj","created":true}))
+            })
+            .unwrap();
+        assert_eq!(reply["result"]["structuredContent"]["created"], true);
     }
 
     #[test]

@@ -111,6 +111,27 @@ pub struct PhraseImportReport {
 /// 又留足余量给用户手动上调（约定值域 0~10000）。与系统短语常用档 800~2000 同轴。
 pub const DEFAULT_USER_PHRASE_WEIGHT: i32 = 1800;
 
+/// Create-by-literal inputs are shared by the local RPC and MCP schema.
+pub const MAX_LITERAL_CODE: usize = 32;
+pub const MAX_LITERAL_TEXT: usize = 10_000;
+
+pub fn validate_literal_phrase(code: &str, text: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=MAX_LITERAL_CODE).contains(&code.len())
+            && code.bytes().all(|c| c.is_ascii_lowercase()),
+        "触发码须为 1 至 {MAX_LITERAL_CODE} 个小写英文字母，例如 fj"
+    );
+    anyhow::ensure!(
+        !text.trim().is_empty()
+            && text.chars().count() <= MAX_LITERAL_TEXT
+            && !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')),
+        "短语内容须有可见文字，最多 {MAX_LITERAL_TEXT} 个字符，可含换行和制表符"
+    );
+    Ok(())
+}
+
 fn default_true() -> bool {
     true
 }
@@ -331,6 +352,50 @@ impl Store {
                 overrides_system: false,
             }),
         )])
+    }
+
+    /// Add literal text without replacing a preset, an existing user row, or its metadata.
+    pub fn create_literal_phrase(&self, code: &str, text: &str) -> anyhow::Result<bool> {
+        validate_literal_phrase(code, text)?;
+        self.check_not_editing(&self.phrases_path())?;
+
+        // Keep ordinary text human-readable on disk. When template syntax could
+        // be interpreted, serialize one constant string expression with the
+        // command parser's own quoting. In particular, braces and $CC stay text.
+        let source = if text.contains(['$', '{', '\r']) {
+            use wind_cmdbar::ast::{Expr, StringPart};
+            let literal = Expr::StringLit(vec![StringPart::Text(text.to_owned())]);
+            // Template rows keep their on-disk \n and \t escapes in memory.
+            // Compare against that same representation on retries.
+            wind_wdict::escape_text_field(&format!("{{{literal}}}").replace('\r', r"\r"))
+        } else {
+            text.to_owned()
+        };
+        let same_key = |c: &str, t: &str| c == code && (t == source || t == text);
+        let catalog = self.phrase_sys.read().unwrap_or_else(|e| e.into_inner());
+        self.phrase_table().edit_current(&["code", "text"], |doc| {
+            if catalog.iter().any(|p| same_key(&p.code, &p.text))
+                || doc
+                    .rows
+                    .iter()
+                    .any(|r| same_key(doc.get(r, "code"), doc.get(r, "text")))
+            {
+                return (Vec::new(), false);
+            }
+            let row = FileRow {
+                code: code.into(),
+                text: source.clone(),
+                weight: DEFAULT_USER_PHRASE_WEIGHT,
+                position: 0,
+                enabled: true,
+                category: String::new(),
+                overrides_system: false,
+            };
+            (
+                vec![(vec![row.code.clone(), row.text.clone()], vec![row.fields()])],
+                true,
+            )
+        })
     }
 
     /// 删除一条短语的文件行（不存在静默成功）。删的是用户行或修改行；系统条目随之恢复默认。

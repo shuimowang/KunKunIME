@@ -373,7 +373,7 @@ pub struct DictManagerState {
     /// 列表是全表（8104 条），自己动过的那几个靠翻页根本找不到；搜索也不行——用户记不住
     /// 自己改过哪些字，正是要靠这个开关**列出来**。
     pub only_modified: Signal<bool>,
-    /// 系统短语的状态筛选：0 已启用，1 尚未启用的可选短语。
+    /// 系统短语的状态筛选：0 已启用，1 已停用。
     pub system_phrase_filter: Signal<usize>,
     /// 临时词库筛选（t63）：次数上限（`count ≤ N`）。空串/非数字 = 不筛。
     pub temp_max_count: Signal<String>,
@@ -1438,9 +1438,9 @@ impl DictManagerState {
         if let Some(q) = self.active_search() {
             if self.current_category() == WordCategory::PhraseSystem {
                 return if self.system_phrase_filter.get() == 0 {
-                    format!("已启用的短语中未找到「{q}」，也可切换到「可选短语」查找。")
+                    format!("已启用的短语中未找到「{q}」，也可切换到「已停用」查找。")
                 } else {
-                    format!("可选短语中未找到「{q}」，可清除搜索。")
+                    format!("已停用的短语中未找到「{q}」，可清除搜索。")
                 };
             }
             if self.current_category() == WordCategory::MailSuffix {
@@ -1453,9 +1453,9 @@ impl DictManagerState {
         }
         match self.current_category() {
             WordCategory::PhraseSystem if self.system_phrase_filter.get() == 0 => {
-                "没有已启用的系统短语，可在「可选短语」中启用。"
+                "没有已启用的系统短语，可在「已停用」中重新启用。"
             }
-            WordCategory::PhraseSystem => "没有可启用的系统短语。",
+            WordCategory::PhraseSystem => "没有已停用的系统短语。",
             WordCategory::UserDict | WordCategory::UserLib => "还没有个人词条，可点「添加词条」或「批量导入」。",
             WordCategory::PhraseUser => "还没有用户短语，可添加常用短码和对应文本。",
             WordCategory::Temp => "还没有待转正的临时词。",

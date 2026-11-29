@@ -58,7 +58,7 @@ fn build_for(exe: Option<&str>) -> Element {
         .width_match()
         .padding_xy(0, 9)
         .spacing(6)
-        .child(paragraph("MCP 是让 Codex 等 AI 助手连接本机输入法的接口。你可以让助手批量加词、精确删除指定候选，或查询和修改输入设置。"))
+        .child(paragraph("MCP 让 Codex 等 AI 助手连接本机输入法。你可以让助手批量加词、创建用户短语、精确删除指定候选，或查询和修改输入设置。"))
         .child(Element::label("助手查询到的词条和设置值会交给你使用的 AI 客户端。")
             .width_match().font_size(12.5).fg_role(Role::TextMuted));
 
@@ -101,6 +101,7 @@ fn build_for(exe: Option<&str>) -> Element {
         .child(paragraph(
             "「创建一个叫星河人物的拼音分库，加入林溪、林夕和沈舟。」",
         ))
+        .child(paragraph("「给我创建一条用户短语，触发码用 fj（附件的首字母），内容是『请查收附件』。」"))
         .child(paragraph("「把每页候选数改成 8 个，再读回来确认。」"));
 
     page(

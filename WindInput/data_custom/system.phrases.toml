@@ -1,5 +1,5 @@
 # 困困输入法的系统短语。category 是管理页显示的用途；code 是实际输入的触发码。
-# 默认只启用日期、时间和星期。可选输出按需开启，平台程序和网页启动命令不随产品提供。
+# 精选的 16 条全部默认启用。之后可在「系统短语」逐条关闭。
 
 [[phrases]]
 code = "date"
@@ -23,7 +23,6 @@ position = 1
 code = "date"
 category = "日期（年-月-日）"
 text = '$Y-$MM-$DD'
-enabled = false
 weight = 800
 position = 2
 
@@ -31,7 +30,6 @@ position = 2
 code = "time"
 category = "时间（含秒）"
 text = '$HH:$mm:$ss'
-enabled = false
 weight = 800
 position = 2
 
@@ -39,75 +37,64 @@ position = 2
 code = "datetime"
 category = "日期和时间"
 text = '$Y-$MM-$DD $HH:$mm:$ss'
-enabled = false
 position = 1
 
 [[phrases]]
 code = "nongli"
 category = "农历日期"
 text = '农历$LMD$LF'
-enabled = false
 position = 1
 
 [[phrases]]
 code = "pianpang"
 category = "汉字偏旁"
 text = '$AA("汉字偏旁", "氵扌忄辶讠钅纟艹灬疒礻衤")'
-enabled = false
 position = 1
 
 [[phrases]]
 code = "danwei"
 category = "计量单位"
 text = '$AA("计量单位", "℃℉㎡㎥°‰")'
-enabled = false
 position = 1
 
 [[phrases]]
 code = "shengdiao"
 category = "拼音声调"
 text = '$AA("拼音", "āáǎàōóǒòêēéěèīíǐìǖǘǚǜüūúǔù")'
-enabled = false
 position = 1
 
 [[phrases]]
 code = "bianhao"
 category = "带圈编号"
 text = '$AA("带圈编号", "①②③④⑤⑥⑦⑧⑨⑩")'
-enabled = false
 position = 1
 
 [[phrases]]
 code = "huobi"
 category = "货币符号"
 text = '$AA("货币符号", "￥$€£¥₩¢")'
-enabled = false
 position = 1
 
 [[phrases]]
 code = "jiantou"
 category = "箭头"
 text = '$AA("箭头符号", "→↑←↓↖↗↘↙")'
-enabled = false
 position = 1
 
 [[phrases]]
 code = "shuxue"
 category = "数学符号"
 text = '$AA("数学符号", "±×÷≈≠≤≥√∞π")'
-enabled = false
 position = 1
 
 [[phrases]]
 code = "shangbiao"
 category = "上标"
 text = '$AA("上标", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")'
-enabled = false
 position = 1
 
 [[phrases]]
 code = "xiabiao"
 category = "下标"
 text = '$AA("下标", "₀₁₂₃₄₅₆₇₈₉₊₋")'
-enabled = false
 position = 1

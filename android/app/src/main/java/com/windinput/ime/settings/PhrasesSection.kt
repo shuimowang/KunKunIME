@@ -104,7 +104,7 @@ internal fun PhrasesSection() {
             TextField(
                 value = newCode,
                 onValueChange = { newCode = it },
-                label = "触发码（例如用 dz 输入常用地址）",
+                label = "自定触发码（例如用地址的首字母 dz）",
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
             )
@@ -152,6 +152,12 @@ internal fun PhrasesSection() {
 
     SectionTitle("已启用的系统短语 · ${active.size} 条")
     Card(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            "在拼音状态输入完整触发码。例如输入 huobi（货币的拼音）选符号，输入 date（日期的英文）选日期。",
+            modifier = Modifier.padding(12.dp),
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            fontSize = 13.sp,
+        )
         if (active.isEmpty()) NavRow(if (q.isEmpty()) "还没有启用的系统短语" else "没有匹配的已启用短语", null, null)
         for (p in active) {
             PhraseRow(p, false, null, { on -> write(null) { it.phraseSetEnabled(p.code, p.text, on); null } }, null)
@@ -160,19 +166,19 @@ internal fun PhrasesSection() {
     Card(modifier = Modifier.fillMaxWidth()) {
         if (q.isEmpty()) {
             NavRow(
-                if (showOptional) "收起可选短语" else "可选短语（${optional.size}）",
-                "需要某个短语时打开开关，就能用它的触发码输入",
+                if (showOptional) "收起已停用短语" else "已停用短语（${optional.size}）",
+                "可以随时重新开启",
             ) { showOptional = !showOptional }
         } else {
-            NavRow("匹配的可选短语（${optional.size}）", null, null)
+            NavRow("匹配的已停用短语（${optional.size}）", null, null)
         }
         if (showOptional || q.isNotEmpty()) {
-            if (optional.isEmpty()) NavRow("没有匹配的可选短语", null, null)
+            if (optional.isEmpty()) NavRow("没有已停用的短语", null, null)
             for (p in optional) {
                 PhraseRow(p, false, null, { on -> write(null) { it.phraseSetEnabled(p.code, p.text, on); null } }, null)
             }
         }
-        NavRow("系统短语恢复默认", "开关回到出厂设定（出厂关闭的仍关闭），自己加的不动") {
+        NavRow("系统短语恢复默认", "将系统短语恢复为出厂设置，保留自己的短语") {
             // 核心同步系统短语失败时只记日志、返回 0（成功时是系统短语条数，不会是 0）
             write("已恢复默认") { if (it.phrasesRestoreDefaults() == 0uL) "恢复失败，系统短语没有改动" else null }
         }

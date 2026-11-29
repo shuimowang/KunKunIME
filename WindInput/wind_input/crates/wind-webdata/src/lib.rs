@@ -613,6 +613,7 @@ fn web_data_dispatch<H: WebDataRpc + ?Sized>(
         // ── phrase.*（用户短语，全局）──────────
         "phrase.list" => h.web_phrase_list(),
         "phrase.add" => h.web_phrase_add(params),
+        "phrase.createUser" => h.web_phrase_create_user(params),
         "phrase.update" => h.web_phrase_update(params),
         "phrase.remove" => h.web_phrase_remove(params),
         "phrase.setEnabled" => h.web_phrase_set_enabled(params),
@@ -3028,6 +3029,21 @@ pub trait WebDataRpc: WebDataHost {
         Ok(json!({ "ok": true }))
     }
 
+    fn web_phrase_create_user(&self, params: &Value) -> anyhow::Result<Value> {
+        let code = str_param(params, "code")?;
+        // This RPC takes literal end-user text, including real newlines. The UI
+        // add/edit RPCs take escaped template source and cannot be substituted.
+        let text = str_param(params, "text")?;
+        let store = self
+            .user_store()
+            .ok_or_else(|| anyhow::anyhow!("无持久化存储"))?;
+        let created = store.create_literal_phrase(code, text)?;
+        if created {
+            self.rebuild_phrases();
+        }
+        Ok(json!({ "code": code, "created": created }))
+    }
+
     fn web_phrase_update(&self, params: &Value) -> anyhow::Result<Value> {
         let (code, text) = (str_param(params, "code")?, str_param(params, "text")?);
         let new_code = params.get("newCode").and_then(|v| v.as_str());
@@ -5220,6 +5236,61 @@ outside: rare
         let store = Arc::new(Store::open(&path).unwrap());
         let data = charsets_data_dir(tag);
         Coordinator::new_headless_with_store(Config::default(), Some(&data), store)
+    }
+
+    #[test]
+    fn create_user_phrase_preserves_literal_output_and_existing_rows() {
+        let c = coord("create_user_literal");
+        let create = |code: &str, text: &str| {
+            c.web_data_rpc("phrase.createUser", &json!({"code":code,"text":text}))
+                .unwrap()["created"]
+                .as_bool()
+                .unwrap()
+        };
+        let store = c.user_store().unwrap();
+        let template = "$Y年$M月$D日";
+        store
+            .set_system_phrases(&[wind_store::phrases::SystemPhrase {
+                code: "date".into(),
+                text: template.into(),
+                weight: 17,
+                position: 3,
+                category: "日期".into(),
+                enabled: false,
+            }])
+            .unwrap();
+        assert!(!create("date", template));
+        let original = store.list_system_phrases().unwrap();
+        assert_eq!(original.len(), 1);
+        assert!(!original[0].enabled);
+        assert_eq!((original[0].weight, original[0].position), (17, 3));
+
+        store.add_phrase("fj", "附件已收到。", 7, 327).unwrap();
+        store
+            .set_phrase_enabled("fj", "附件已收到。", false)
+            .unwrap();
+        assert!(create("fj", "请查收附件。"));
+        assert!(!create("fj", "附件已收到。"));
+        assert!(!create("fj", "请查收附件。"));
+        assert_eq!(c.debug_phrase_texts("fj"), ["请查收附件。"]);
+        let disabled = store
+            .list_user_phrases_paged(Some("fj"), 0, 5)
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|p| p.text == "附件已收到。")
+            .unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!((disabled.weight, disabled.position), (327, 7));
+
+        // Directory variables, interpolations, command markers and JSON quotes
+        // handed to this endpoint are candidate text, including after persistence.
+        let literal = "示例 {clip()} / ${APP_DIR} / $Y / $CC(\"例子\", notify(\"示例\"))\r\n路径 C:\\new\\test\t结束";
+        assert!(create("wb", literal));
+        assert_eq!(c.debug_phrase_texts("wb"), [literal]);
+        assert!(!create("wb", literal));
+        assert!(create("wb", "普通文字"));
+        assert_eq!(c.debug_phrase_texts("wb").len(), 2);
     }
 
     #[test]

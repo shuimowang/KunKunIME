@@ -68,12 +68,8 @@ fn check_phrase_presets(config: &Config, data: &Path, fixture: &Path) {
         .web_data_rpc("phrase.listSystem", &serde_json::json!({}))
         .unwrap();
     let rows = list.as_array().unwrap();
-    let enabled: Vec<_> = rows
-        .iter()
-        .filter(|r| r["enabled"] == true)
-        .map(|r| r["code"].as_str().unwrap())
-        .collect();
-    assert_eq!(enabled, ["date", "time", "week"]);
+    assert_eq!(rows.len(), 16);
+    assert!(rows.iter().all(|r| r["enabled"] == true));
     assert!(!config.input.phrase.prefix_match);
     let retired = [
         "cobd", "coca", "cono", "cohm", "coen", "coss", "cots", "zzxe",
@@ -83,7 +79,6 @@ fn check_phrase_presets(config: &Config, data: &Path, fixture: &Path) {
         assert!(rows.iter().all(|r| r["code"] != removed), "{removed} is retired");
     }
     let numbering = rows.iter().find(|r| r["code"] == "bianhao").unwrap();
-    assert_eq!(numbering["enabled"], false);
     assert_eq!(numbering["preview"], "① · ② · ③ · …");
 
     let type_candidates = |code: &str| {
@@ -108,13 +103,13 @@ fn check_phrase_presets(config: &Config, data: &Path, fixture: &Path) {
     )));
 
     let currency = rows.iter().find(|r| r["code"] == "huobi").unwrap();
-    assert_eq!(currency["enabled"], false);
     assert_eq!(currency["preview"], "￥ · $ · € · …");
     assert!(!type_candidates("zzhb").iter().any(|s| s == "￥"));
     let ordinary = type_candidates("huobi");
     assert!(ordinary.iter().any(|s| s == "货币"));
+    assert!(ordinary.iter().any(|s| s == "货币符号"));
     assert!(!ordinary.iter().any(|s| s == "￥"));
-    for enabled in [true, false] {
+    for enabled in [false, true] {
         c.web_data_rpc(
             "phrase.setEnabled",
             &serde_json::json!({

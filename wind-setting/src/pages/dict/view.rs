@@ -610,7 +610,7 @@ fn build_toolbar(mgr: &DictManagerState) -> Element {
 
     let phrase_mgr = mgr.clone();
     let phrase_vis = mgr.clone();
-    let phrase_filter = Element::segmented(vec!["已启用", "可选短语"], mgr.system_phrase_filter)
+    let phrase_filter = Element::segmented(vec!["已启用", "已停用"], mgr.system_phrase_filter)
         .on_segment_change(move |_, _| phrase_mgr.rebuild_list())
         .width(154)
         .visible_when(move || phrase_vis.current_category() == WordCategory::PhraseSystem);
@@ -844,9 +844,10 @@ fn build_table(mgr: &DictManagerState) -> Element {
 fn category_help(mgr: &DictManagerState) -> Option<&'static str> {
     match mgr.current_category() {
         WordCategory::PhraseSystem => {
-            Some("在拼音模式输入触发码即可选用已启用的短语。遇到符号组时，先选组名，再选符号。")
+            Some("在拼音中文状态下，直接输入「触发码」一列的字母，再选候选。遇到符号组，先选组名，再选符号。")
         }
-        WordCategory::PhraseUser => Some("在拼音模式输入已启用的短语触发码，即可从候选中选择。"),
+        WordCategory::PhraseUser => Some("触发码由你自己定。例如把常用地址设为 dz，在拼音中文状态输入 dz 就能从候选里选地址。"),
+        WordCategory::QuickFormat => Some("在「输入规则 → 快捷输入」设置触发键。拼音中文状态下先按触发键，再输入 1+2*3 可选 7，也可输入 12.25. 选择 12月25日。这里可以开关和调整输出格式。"),
         WordCategory::Freq => Some("词频随选词变化。固定位置请用「候选调整」。"),
         WordCategory::Shadow if mgr.domain_kind() == DomainKind::Mixed => {
             Some("按编码调整位置或隐藏候选。添加词条请切换到码表或拼音。")
@@ -972,6 +973,7 @@ fn render_cell(
             }))
         }
         WordField::Code => {
+            let r = mgr.display_row(row)?;
             let badge = Element::label(text)
                 .font_size(12.5)
                 .fg_role(Role::TextMuted)
@@ -982,8 +984,24 @@ fn render_cell(
                 .max_lines(1)
                 // 编码过长时末尾省略（编码前缀…），不再无差别硬裁。
                 .truncate(Truncate::End);
+            if let Some(hint) = r.trigger_hint() {
+                return Some(
+                    Element::col()
+                        .cross(Align::Start)
+                        .spacing(1)
+                        .child(badge)
+                        .child(
+                            Element::label(hint)
+                                .font_size(11.0)
+                                .fg_role(Role::TextMuted)
+                                .max_lines(1)
+                                .truncate(Truncate::End)
+                                .tooltip(hint),
+                        ),
+                );
+            }
             // 屏蔽整词行：编码仍显示 `*`，旁边补一枚「全部」徽标，tooltip 写明含义。
-            let badge = if mgr.display_row(row).is_some_and(|r| r.is_all_codes()) {
+            let badge = if r.is_all_codes() {
                 Element::row()
                     .cross(Align::Center)
                     .spacing(4)
@@ -1003,9 +1021,7 @@ fn render_cell(
             };
             // 多选类别：编码徽章前挂勾选框（t63）。挂在单元格里而不另起一列——表头
             // 不支持非数据列，另起一列会与排序列下标错位。
-            if mgr.current_spec().ops.multi_select
-                && let Some(r) = mgr.display_row(row)
-            {
+            if mgr.current_spec().ops.multi_select {
                 let version = mgr.table_rows.version();
                 let checked = signal(mgr.is_selected(&r));
                 let m = mgr.clone();
@@ -1027,7 +1043,7 @@ fn render_cell(
                     ),
                 );
             }
-            if !mgr.display_row(row).is_some_and(|r| r.overrides_system) {
+            if !r.overrides_system {
                 return Some(badge);
             }
             Some(

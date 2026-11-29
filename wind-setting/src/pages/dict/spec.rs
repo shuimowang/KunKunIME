@@ -489,6 +489,31 @@ impl WordRow {
         f
     }
 
+    /// Explain a known preset's spelling only when its actual purpose matches.
+    /// A personal phrase can reuse the same letters for entirely different text.
+    pub(super) fn trigger_hint(&self) -> Option<&'static str> {
+        if !self.is_system {
+            return None;
+        }
+        Some(match (self.code.as_str(), self.group.as_str()) {
+            ("date", "日期" | "日期（年-月-日）") => "日期的英文单词",
+            ("time", "时间" | "时间（含秒）") => "时间的英文单词",
+            ("week", "星期") => "星期的英文单词",
+            ("datetime", "日期和时间") => "date + time",
+            ("nongli", "农历日期") => "「农历」的拼音",
+            ("pianpang", "汉字偏旁") => "「偏旁」的拼音",
+            ("danwei", "计量单位") => "「单位」的拼音",
+            ("shengdiao", "拼音声调") => "「声调」的拼音",
+            ("bianhao", "带圈编号") => "「编号」的拼音",
+            ("huobi", "货币符号") => "「货币」的拼音",
+            ("jiantou", "箭头") => "「箭头」的拼音",
+            ("shuxue", "数学符号") => "「数学」的拼音",
+            ("shangbiao", "上标") => "「上标」的拼音",
+            ("xiabiao", "下标") => "「下标」的拼音",
+            _ => return None,
+        })
+    }
+
     /// 某列的展示文本（非交互列用；`Enabled`/`Kind` 由视图特殊渲染，这里给回退文本）。
     pub fn cell_text(&self, field: WordField) -> String {
         match field {
@@ -1840,6 +1865,34 @@ pub fn spec_for(cat: WordCategory) -> &'static CategorySpec {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn factory_trigger_hints_match_the_actual_codes_and_exclude_personal_phrases() {
+        let catalog: toml::Value =
+            include_str!("../../../../WindInput/data_custom/system.phrases.toml")
+                .parse()
+                .unwrap();
+        for item in catalog["phrases"].as_array().unwrap() {
+            let mut row = WordRow {
+                is_system: true,
+                code: item["code"].as_str().unwrap().into(),
+                group: item["category"].as_str().unwrap().into(),
+                ..Default::default()
+            };
+            let hint = row.trigger_hint().unwrap();
+            match row.code.as_str() {
+                "date" | "time" | "week" => assert!(hint.contains("英文")),
+                "datetime" => assert_eq!(hint, "date + time"),
+                _ => assert!(hint.contains("拼音"), "{}", row.code),
+            }
+            assert_eq!(row.cell_text(WordField::Code), row.code);
+            row.is_system = false;
+            assert_eq!(row.trigger_hint(), None);
+            row.is_system = true;
+            row.group = "我的项目".into();
+            assert_eq!(row.trigger_hint(), None);
+        }
+    }
 
     /// ★ [`LogicalTab::ALL`] 必须列全每个变体。
     ///
