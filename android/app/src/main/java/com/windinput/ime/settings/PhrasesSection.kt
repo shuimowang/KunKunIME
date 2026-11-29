@@ -14,6 +14,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,9 +38,7 @@ import uniffi.wind_android.WindCore
 /**
  * 命令短语：打编码出一段固定文字（地址、常用回复）或模板（日期、时间）。
  *
- * 与电脑版短语管理同一份数据（系统短语 + 用户短语的叠加视图）。系统短语只能开关——出厂关着的
- * （时间戳 tmts）在这里打开；自己加的可删。此前手机设置里没有这一页，出厂关闭的系统短语
- * 根本打不开。
+ * 系统短语可分别启停，用户短语可新增和删除。列表显示模板展开后的示例。
  */
 @Composable
 internal fun PhrasesSection() {
@@ -49,6 +48,7 @@ internal fun PhrasesSection() {
     var loadError by remember { mutableStateOf<String?>(null) }
     var reload by remember { mutableIntStateOf(0) }
     var query by remember { mutableStateOf("") }
+    var showOptional by rememberSaveable { mutableStateOf(false) }
     var newCode by remember { mutableStateOf("") }
     var newText by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf<PhraseInfo?>(null) }
@@ -104,7 +104,7 @@ internal fun PhrasesSection() {
             TextField(
                 value = newCode,
                 onValueChange = { newCode = it },
-                label = "编码（打这个编码时出现在候选里）",
+                label = "触发码（例如用 dz 输入常用地址）",
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
             )
@@ -132,8 +132,9 @@ internal fun PhrasesSection() {
         }
     }
     val q = query.trim()
-    val shown = if (q.isEmpty()) all else all.filter { q in it.code || q in it.text }
+    val shown = if (q.isEmpty()) all else all.filter { q in it.code || q in it.text || q in it.preview }
     val (system, mine) = shown.partition { it.isSystem }
+    val (active, optional) = system.partition { it.enabled }
 
     SectionTitle("我的短语 · ${mine.size} 条")
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -149,24 +150,31 @@ internal fun PhrasesSection() {
         }
     }
 
-    SectionTitle("系统短语 · ${system.size} 条")
-    // 恢复默认放在列表前：系统短语七十多条、每条两三行，放在末尾要翻到底才找得到
+    SectionTitle("已启用的系统短语 · ${active.size} 条")
     Card(modifier = Modifier.fillMaxWidth()) {
-        NavRow("系统短语恢复默认", "开关回到出厂设定（出厂关闭的仍关闭），自己加的不动") {
-            // 核心同步系统短语失败时只记日志、返回 0（成功时是系统短语条数，不会是 0）
-            write("已恢复默认") { if (it.phrasesRestoreDefaults() == 0uL) "恢复失败，系统短语没有改动" else null }
+        if (active.isEmpty()) NavRow(if (q.isEmpty()) "还没有启用的系统短语" else "没有匹配的已启用短语", null, null)
+        for (p in active) {
+            PhraseRow(p, false, null, { on -> write(null) { it.phraseSetEnabled(p.code, p.text, on); null } }, null)
         }
     }
     Card(modifier = Modifier.fillMaxWidth()) {
-        if (system.isEmpty()) NavRow("没有找到", null, null)
-        for (p in system) {
-            PhraseRow(
-                phrase = p,
-                selected = false,
-                onClick = null,
-                onToggle = { on -> write(null) { it.phraseSetEnabled(p.code, p.text, on); null } },
-                onDelete = null,
-            )
+        if (q.isEmpty()) {
+            NavRow(
+                if (showOptional) "收起可选短语" else "可选短语（${optional.size}）",
+                "需要某个短语时打开开关，就能用它的触发码输入",
+            ) { showOptional = !showOptional }
+        } else {
+            NavRow("匹配的可选短语（${optional.size}）", null, null)
+        }
+        if (showOptional || q.isNotEmpty()) {
+            if (optional.isEmpty()) NavRow("没有匹配的可选短语", null, null)
+            for (p in optional) {
+                PhraseRow(p, false, null, { on -> write(null) { it.phraseSetEnabled(p.code, p.text, on); null } }, null)
+            }
+        }
+        NavRow("系统短语恢复默认", "开关回到出厂设定（出厂关闭的仍关闭），自己加的不动") {
+            // 核心同步系统短语失败时只记日志、返回 0（成功时是系统短语条数，不会是 0）
+            write("已恢复默认") { if (it.phrasesRestoreDefaults() == 0uL) "恢复失败，系统短语没有改动" else null }
         }
     }
 }

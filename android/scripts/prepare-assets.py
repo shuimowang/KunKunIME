@@ -89,6 +89,9 @@ def prepare() -> None:
     if OUTPUT.exists():
         shutil.rmtree(OUTPUT)
     shutil.copytree(SHARED, OUTPUT)
+    # Android packages a single data directory. Apply the same product phrase
+    # list that the Windows loader resolves from data_custom.
+    shutil.copyfile(REPO / "WindInput/data_custom/system.phrases.toml", OUTPUT / "system.phrases.toml")
     shutil.copytree(MOBILE, OUTPUT, dirs_exist_ok=True)
     (OUTPUT / "config.toml").write_text(dump_toml(config), encoding="utf-8")
 

@@ -193,7 +193,7 @@ fn file_rows(doc: &wind_userdata::text::table::TableDoc) -> Vec<FileRow> {
 
 /// 叠加视图（设计 §2.2）：系统条目（来自 TOML，内存）∪ 文件行。修改行改写同键系统条目的字段、
 /// 归属仍是系统；用户行与系统条目同键 ⇒ 遮蔽它（`overrides_system = true`）；系统里已没有的
-/// 修改行不呈现（TOML 同步时删掉）。按 `code\0text` 升序。
+/// 修改行在有效目录载入并转成用户短语后呈现。按 `code\0text` 升序。
 fn overlay(sys: &[SystemPhrase], rows: &[FileRow]) -> Vec<PhraseRecord> {
     use std::collections::BTreeMap;
     let mut m: BTreeMap<(String, String), PhraseRecord> = sys
@@ -215,12 +215,20 @@ fn overlay(sys: &[SystemPhrase], rows: &[FileRow]) -> Vec<PhraseRecord> {
         })
         .collect();
     for r in rows {
-        let in_sys = m.get(&r.key()).is_some_and(|p| p.is_system);
+        let key = r.key();
+        let preset = m.get(&key).filter(|p| p.is_system);
+        let in_sys = preset.is_some();
         if r.overrides_system && !in_sys {
             continue;
         }
+        // Older catalogs did not have categories. An override without a category
+        // inherits the current preset's label; personal entries keep their own.
+        let category = match preset {
+            Some(p) if r.overrides_system && r.category.is_empty() => p.category.clone(),
+            _ => r.category.clone(),
+        };
         m.insert(
-            r.key(),
+            key,
             PhraseRecord {
                 code: r.code.clone(),
                 text: r.text.clone(),
@@ -229,7 +237,7 @@ fn overlay(sys: &[SystemPhrase], rows: &[FileRow]) -> Vec<PhraseRecord> {
                 enabled: r.enabled,
                 is_system: r.overrides_system,
                 overrides_system: !r.overrides_system && in_sys,
-                category: r.category.clone(),
+                category,
             },
         );
     }
@@ -459,7 +467,31 @@ impl Store {
         self.meta_get("phrase_sys_hash")
     }
 
-    /// 系统短语 TOML 变了：设定新的系统条目；修改行的 weight / position / category 回到 TOML 值、
+    /// 启动载入新的系统目录后，将已撤下且有个人修改的预设转为用户短语。
+    /// 未修改的预设没有文件行，会自然消失；保留的条目继续叠加原有开关、排序和权重。
+    pub fn keep_retired_phrase_overrides(&self) -> anyhow::Result<()> {
+        let system = self.system_phrases();
+        let keys: std::collections::HashSet<_> = system
+            .iter()
+            .map(|p| (p.code.as_str(), p.text.as_str()))
+            .collect();
+        self.check_not_editing(&self.phrases_path())?;
+        self.phrase_table().edit_current(&["code", "text"], |doc| {
+            let edits: Vec<_> = file_rows(doc)
+                .into_iter()
+                .filter(|r| {
+                    r.overrides_system && !keys.contains(&(r.code.as_str(), r.text.as_str()))
+                })
+                .map(|mut r| {
+                    r.overrides_system = false;
+                    (vec![r.code.clone(), r.text.clone()], vec![r.fields()])
+                })
+                .collect();
+            (edits, ())
+        })
+    }
+
+    /// 显式恢复系统默认：设定新的系统条目；修改行的 weight / position / category 回到 TOML 值、
     /// 保留 enabled；TOML 里已没有的键，其修改行删掉。用户行不动（遮蔽照旧）。
     pub fn sync_system_phrases(&self, entries: &[SystemPhrase]) -> anyhow::Result<SyncStats> {
         use std::collections::{HashMap, HashSet};
@@ -1371,7 +1403,7 @@ mod tests {
         assert_eq!(
             (a.weight, a.position),
             (1000, 1),
-            "sync 以 TOML 为准（供恢复默认/文件变更用），故补齐场景不能用它"
+            "显式恢复以 TOML 为准，故补齐场景不能用它"
         );
         let _ = std::fs::remove_file(&path);
     }
@@ -1563,9 +1595,9 @@ mod tests {
         assert!(sj.is_system && !sj.enabled);
     }
 
-    /// TOML 升级 ⇒ 修改行回到新 TOML 的权重、保留禁用；TOML 删掉的条目连同修改行消失。
+    /// 显式同步出厂设置时，修改行回到新 TOML 的权重、保留禁用。
     #[test]
-    fn toml_upgrade_resets_edits_but_keeps_disabled() {
+    fn explicit_system_sync_resets_edits_but_keeps_disabled() {
         let s = Store::open(tmp("wind_ph_upgrade.redb")).unwrap();
         s.set_system_phrases(&[sys("a", "甲", 10), sys("b", "乙", 10), sys("c", "丙", 10)])
             .unwrap();

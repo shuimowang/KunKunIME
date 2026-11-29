@@ -1,0 +1,246 @@
+# 困困输入法的系统短语。category 是管理页显示的用途；code 是实际输入的触发码。
+# 默认只启用日期、时间和星期。可选输出按需开启，平台程序和网页启动命令不随产品提供。
+
+[[phrases]]
+code = "date"
+category = "日期"
+text = '$Y年$M月$D日'
+position = 1
+
+[[phrases]]
+code = "time"
+category = "时间"
+text = '$HH:$mm'
+position = 1
+
+[[phrases]]
+code = "week"
+category = "星期"
+text = '星期$WC'
+position = 1
+
+[[phrases]]
+code = "date"
+category = "日期（年-月-日）"
+text = '$Y-$MM-$DD'
+enabled = false
+weight = 800
+position = 2
+
+[[phrases]]
+code = "time"
+category = "时间（含秒）"
+text = '$HH:$mm:$ss'
+enabled = false
+weight = 800
+position = 2
+
+[[phrases]]
+code = "datetime"
+category = "日期和时间"
+text = '$Y-$MM-$DD $HH:$mm:$ss'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "nongli"
+category = "农历日期"
+text = '农历$LMD$LF'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "shijianchuo"
+category = "秒级时间戳"
+text = '$ts'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "haomiaochuo"
+category = "毫秒时间戳"
+text = '$tsms'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "uuid"
+category = "随机标识符（UUID）"
+text = '$uuid'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "biaodian"
+category = "常用标点"
+text = '$AA("标点", "、。·ˉˇ¨〃々—～‖…‘’“”〔〕〈〉《》「」『』〖〗【】±×÷∶∧∨∑∏∪∩∈∷√⊥∥∠⌒⊙∫∮≡≌≈∽∝≠≮≯≤≥∞∵∴♂♀°′″℃＄¤￠￡‰§№☆★○●◎◇◆□■△▲※→←↑↓〓")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "heiquanshuzi"
+category = "黑圈数字"
+text = '$AA("数字", "❶❷❸❹❺❻❼❽❾❿")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "quanzimu"
+category = "带圈字母"
+text = '$AA("字母", "ⓐⓑⓒⓓⓔⓕⓖⓗⓘⓙⓚⓛⓜⓝⓞⓟⓠⓡⓢⓣⓤⓥⓦⓧⓨⓩ")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "pianpang"
+category = "汉字偏旁"
+text = '$AA("偏旁", "亻彳讠饣艹丶乛亠冖宀冫丷扌氵灬丨亅丿乚勹匚冂凵爫忄丬纟疒阝刂卩犭辶廴钅礻衤罒覀夂癶耂牜虍歺糹釒飠")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "danwei"
+category = "计量单位"
+text = '$AA("单位", "㎎㎏㎜㎝㎞㎡㏄㏎㏑㏒㏕")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "shengdiao"
+category = "拼音声调"
+text = '$AA("拼音", "āáǎàōóǒòêēéěèīíǐìǖǘǚǜüūúǔù")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "dianhaoshuzi"
+category = "带点数字"
+text = '$AA("点号数字", "⒈⒉⒊⒋⒌⒍⒎⒏⒐⒑⒒⒓⒔⒕⒖⒗⒘⒙⒚⒛")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "kuohaoshuzi"
+category = "括号数字"
+text = '$AA("括号数字", "⑴⑵⑶⑷⑸⑹⑺⑻⑼⑽⑾⑿⒀⒁⒂⒃⒄⒅⒆⒇")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "quanshuzi"
+category = "带圈数字"
+text = '$AA("圆圈数字", "①②③④⑤⑥⑦⑧⑨⑩")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "zhongwenshuzi"
+category = "括号中文数字"
+text = '$AA("中文数字", "㈠㈡㈢㈣㈤㈥㈦㈧㈨㈩")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "huobi"
+category = "货币符号"
+text = '$AA("货币符号", "￥$€£¥₩¢")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "jiantou"
+category = "箭头"
+text = '$AA("箭头符号", "→↑←↓↖↗↘↙")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "daxieewen"
+category = "大写俄文字母"
+text = '$AA("大写俄文", "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯЁ")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "xiaoxieewen"
+category = "小写俄文字母"
+text = '$AA("小写俄文", "абвгдежзийклмнопрстуфхцчшщъыьэюяё")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "daxieluoma"
+category = "大写罗马数字"
+text = '$AA("大写罗马", "ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "xiaoxieluoma"
+category = "小写罗马数字"
+text = '$AA("小写罗马", "ⅰⅱⅲⅳⅴⅵⅶⅷⅸⅹ")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "daxiexila"
+category = "大写希腊字母"
+text = '$AA("大写希腊", "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "xiaoxiexila"
+category = "小写希腊字母"
+text = '$AA("小写希腊", "αβγδεζηθικλμνξοπρστυφχψω")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "pingjiaming"
+category = "平假名"
+text = '$AA("平假名", "ぁあぃいぅうぇえぉおかがきぎぱくぐけげこごさざしじすずせぜそぞただちぢっつづてでとどなにぬねのはばひびぴふぶぷへべぺほぼぽまみむめもゃやゅゆょよらりるれろゎわゐゑをん゛゜ゝゞ")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "pianjiaming"
+category = "片假名"
+text = '$AA("片假名", "ァアィイゥウェエォオカガキギクグケゲコゴサザシジスズセゼソゾタダチヂッツヅテデトドナニヌネノハバパヒビピフブプヘベペホボポマミムメモャヤュユョヨラリルレロヮワヰヱヲンヴヵヶーヽヾ")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "shuxue"
+category = "数学符号"
+text = '$AA("数学符号", "＋－＜＝＞±×÷∈∏∑∕√∝∞∟∠∣∥∧∨∩∪∫∮∴∵∶∷∽≈≌≒≠≡≤≥≦≧≮≯⊕⊙⊥⊿")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "teshufuhao"
+category = "特殊符号"
+text = '$AA("特殊符号", "℃°‰♂♀§№☆★○●◎◇◆□■△▲※〓＃＆＠＼＾＿￣")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "zhuyin"
+category = "注音符号"
+text = '$AA("注音符号", "ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦ")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "shangbiao"
+category = "上标"
+text = '$AA("上标", "¹²³⁴⁵⁶⁷⁸⁹⁰⁺⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ")'
+enabled = false
+position = 1
+
+[[phrases]]
+code = "xiabiao"
+category = "下标"
+text = '$AA("下标", "₁₂₃₄₅₆₇₈₉₀₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ")'
+enabled = false
+position = 1

@@ -91,15 +91,7 @@ pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Element) ->
     let title_row = pane_header(&mgr);
     let context_mgr = mgr.clone();
     let help = Element::host_signal(mgr.table_epoch, move |_| {
-        let text = match context_mgr.current_category() {
-            WordCategory::Freq => Some("词频随选词变化。固定位置请用「候选调整」。"),
-            WordCategory::Shadow if context_mgr.domain_kind() == DomainKind::Mixed => {
-                Some("按编码调整位置或隐藏候选。添加词条请切换到码表或拼音。")
-            }
-            WordCategory::Shadow => Some("按编码固定候选位置或隐藏候选。"),
-            cat => cat.completion_form().map(|form| form.usage),
-        };
-        text.map_or_else(
+        category_help(&context_mgr).map_or_else(
             || Element::leaf().height(0),
             |text| {
                 Element::label(text)
@@ -111,16 +103,7 @@ pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Element) ->
         )
     });
     let help_vis = mgr.clone();
-    let help = help.visible_when(move || {
-        matches!(
-            help_vis.current_category(),
-            WordCategory::Freq
-                | WordCategory::Shadow
-                | WordCategory::MailSuffix
-                | WordCategory::UrlHistory
-                | WordCategory::QuickHistory
-        )
-    });
+    let help = help.visible_when(move || category_help(&help_vis).is_some());
 
     // ── 工具栏：批量操作（左）+ 搜索（右）──
     // 系统词库表既没有批量操作也不搜索：整行收起，不留一条空行。
@@ -564,7 +547,12 @@ fn build_toolbar(mgr: &DictManagerState) -> Element {
         (mgr.clone(), mgr.clone(), mgr.clone(), mgr.clone());
     let search_mgr = mgr.clone();
     let placeholder = mgr.table_epoch.map(move |_| {
-        if search_mgr.current_category() == WordCategory::MailSuffix {
+        if matches!(
+            search_mgr.current_category(),
+            WordCategory::PhraseSystem | WordCategory::PhraseUser
+        ) {
+            "搜索触发码或短语内容…".to_string()
+        } else if search_mgr.current_category() == WordCategory::MailSuffix {
             "搜索个人后缀…".to_string()
         } else if search_mgr.current_category().completion_form().is_some() {
             "搜索补全内容…".to_string()
@@ -620,12 +608,19 @@ fn build_toolbar(mgr: &DictManagerState) -> Element {
         })
         .visible_when(move || v_om.current_category() == super::spec::WordCategory::CommonChars);
 
+    let phrase_mgr = mgr.clone();
+    let phrase_vis = mgr.clone();
+    let phrase_filter = Element::segmented(vec!["已启用", "可选短语"], mgr.system_phrase_filter)
+        .on_segment_change(move |_, _| phrase_mgr.rebuild_list())
+        .width(154)
+        .visible_when(move || phrase_vis.current_category() == WordCategory::PhraseSystem);
     let row1 = Element::row()
         .width_match()
         .cross(Align::Center)
         .spacing(6)
         .padding_xy(0, 2)
         .child(search)
+        .child(phrase_filter)
         .child(only_modified);
 
     let selected = mgr.selected_count;
@@ -844,6 +839,21 @@ fn build_table(mgr: &DictManagerState) -> Element {
         },
     )
     .fill()
+}
+
+fn category_help(mgr: &DictManagerState) -> Option<&'static str> {
+    match mgr.current_category() {
+        WordCategory::PhraseSystem => {
+            Some("在拼音模式输入触发码即可选用已启用的短语。遇到符号组时，先选组名，再选符号。")
+        }
+        WordCategory::PhraseUser => Some("在拼音模式输入已启用的短语触发码，即可从候选中选择。"),
+        WordCategory::Freq => Some("词频随选词变化。固定位置请用「候选调整」。"),
+        WordCategory::Shadow if mgr.domain_kind() == DomainKind::Mixed => {
+            Some("按编码调整位置或隐藏候选。添加词条请切换到码表或拼音。")
+        }
+        WordCategory::Shadow => Some("按编码固定候选位置或隐藏候选。"),
+        cat => cat.completion_form().map(|form| form.usage),
+    }
 }
 
 /// 有具体词库时直接显示库名；其余页面显示类别名。
@@ -1472,7 +1482,12 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
         let sig = signal(row.enabled);
         let m = mgr.clone();
         let target = row.clone();
-        r = r.child(Element::checkbox("", sig).small().on_toggle(move |_| {
+        let label = if spec.category == WordCategory::PhraseSystem {
+            "启用"
+        } else {
+            ""
+        };
+        r = r.child(Element::checkbox(label, sig).small().on_toggle(move |_| {
             let v = !sig.get();
             sig.set(v);
             m.do_set_enabled(&target, v);
@@ -2578,7 +2593,7 @@ mod tests {
         let root = table_view(&mgr).build(&mut tree);
         tree.root = Some(root);
         layout(&mut tree);
-        assert_eq!(table_shape(&tree).1, 2, "前提：正文有两行");
+        assert_eq!(table_shape(&tree).1, 1, "默认只展示已启用的短语");
 
         // 首轮重建后取基线：建树那一轮还含着不属于行的一次性信号。
         mgr.apply_rows(&rows(1));
@@ -2623,7 +2638,7 @@ mod tests {
         let root = table_view(&mgr).build(&mut tree);
         tree.root = Some(root);
         layout(&mut tree);
-        assert_eq!(table_shape(&tree).1, 2, "前提：正文有两行");
+        assert_eq!(table_shape(&tree).1, 1, "默认只展示已启用的短语");
 
         // 表头约 38px 高，首行落在其下。x=100 在编码列内。
         let (mut hover, mut capture) = (None, None);
@@ -2662,8 +2677,8 @@ mod tests {
         layout(&mut tree);
         assert_eq!(
             table_shape(&tree),
-            (4, 2),
-            "初始：短语 3 数据列 + 操作列，2 行"
+            (3, 1),
+            "初始：系统短语 2 数据列 + 操作列，1 条已启用"
         );
         assert!(
             mgr.current_spec().ops.reset_default,
@@ -2693,7 +2708,7 @@ mod tests {
             { "code": "dd", "text": "(^_^)", "weight": 1000, "enabled": false, "isSystem": true },
         ]));
         layout(&mut tree);
-        assert_eq!(table_shape(&tree), (4, 2), "切回后：短语列集恢复，2 行数据");
+        assert_eq!(table_shape(&tree), (3, 1), "切回后：系统短语列集恢复，1 条已启用");
         assert!(
             mgr.current_spec().ops.reset_default,
             "切回系统短语后恢复默认操作应可用（按钮 visible_when 据此显隐）"

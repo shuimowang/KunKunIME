@@ -167,9 +167,7 @@ hint = "输入z时首选为上一次上屏的内容，快速重复输入"
 # 融合/特殊模式的实例 id 随已安装方案增删，清单只列内置的 quick_mix；配了其他实例的
 # 用户，其取值由下拉的「保留当前配置」项兜住，不会在保存时被抹掉。
 # `rare_char` 必须列出：输入页「生僻字触发键」的提示语把字母键指路到这里（GH#146）。
-# 出厂 `zz*` 短语让首键 z 恒让位，进模式靠 core 的 z 夺取回路（`try_z_fallback`），
-# 生僻字那一臂与本项同批补上，input_flow 的 test_z_key_action_enters_rare_char 钉住。
-# `reverse` 同 `rare_char`：出厂 `zz*` 短语下靠 core 的 z 夺取进入。
+# 若用户配置了以 z 开头的短语，核心通过 try_z_fallback 仲裁其与引导模式的冲突。
 [[items]]
 key = "schema.codetable.z_key_action"
 group = "schema"
@@ -1894,7 +1892,7 @@ group = "input"
 section = "命令短语"
 type = "toggle"
 label = "短语前缀匹配"
-hint = "敲短语编码的前几位时，列出以它开头的短语（如敲 co 列出 cobd、coad…）。关闭后只有编码完全相同的短语才出。纯码表方案开启「精确匹配」时本来就不列前缀，不受此项影响"
+hint = "关闭时，打完整触发码才出现短语候选。开启后也可输入前几位，例如用 da 查找 date。纯码表方案开启「精确匹配」时仍需输入完整触发码。"
 
 [[items]]
 key = "input.phrase.min_prefix"
@@ -3770,7 +3768,7 @@ section = "候选标注"
 subsection = "切换"
 type = "segmented"
 label = "当前状态"
-hint = "两态所有方案共用；切换方式为「切换当前状态」时的切换键、命令短语 cozs 写回这里"
+hint = "所有方案共用此状态。用「切换当前状态」的快捷键切换时，此处也会更新。"
 options = [{ value = "default", label = "默认" }, { value = "detail", label = "详细" }]
 dialog_title = "注释切换与显示"
 dialog_hint = "切换键、切换方式，上方注释条与最大字数"

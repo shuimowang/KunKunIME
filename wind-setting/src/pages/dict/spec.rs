@@ -232,7 +232,7 @@ pub struct WordRow {
     /// 从系统短语列表隐去。此位供列表标注来源，并提示「删掉它即恢复系统默认」——
     /// 否则用户看到系统短语少了一条却不知道去哪儿找。
     pub overrides_system: bool,
-    /// 快捷输入专用：该条格式的示例效果（core 用示例输入跑真实候选生成，读 `sample`）。
+    /// 快捷输入格式的示例效果（`sample`），或系统短语的静态候选预览（`preview`）。
     /// 其余类别恒空。列表里全是 `$YC年$MC月$DC日` 这样的模板，光看认不出哪条是哪条。
     pub sample: String,
     /// 快捷输入专用：该条在**候选**里的 0-based 下标（读 `moveIndex`）。
@@ -299,7 +299,7 @@ pub struct WordRow {
     /// 字符集分类专用：**出厂类**（读 `builtin`）。出厂类不能删、范围只读，只能
     /// 「恢复默认」；反之是用户自建类，右键有「删除」。
     pub class_builtin: bool,
-    /// 系统词库：分组（已按来源归好；主库为「主词库」）。
+    /// 系统词库的来源分组，或系统短语在出厂文件中声明的用途。
     pub group: String,
     /// 系统词库：能不能关（主库与方案设为必选的不能）。
     pub togglable: bool,
@@ -322,6 +322,8 @@ impl WordRow {
                 enabled: b("enabled"),
                 is_system: b("isSystem"),
                 overrides_system: b("overridesSystem"),
+                group: s("category"),
+                sample: s("preview"),
                 ..Default::default()
             },
             WordCategory::UserDict | WordCategory::UserLib => WordRow {
@@ -491,6 +493,17 @@ impl WordRow {
     pub fn cell_text(&self, field: WordField) -> String {
         match field {
             WordField::Code => self.code.clone(),
+            WordField::Text if self.is_system && !self.group.is_empty() && !self.sample.is_empty() => {
+                format!("{} · {}", self.group, self.sample)
+            }
+            WordField::Text if self.is_system => match (self.code.as_str(), self.text.as_str()) {
+                ("date", "$Y年$M月$D日") => "当前日期，如 2026年4月8日",
+                ("time", "$HH:$mm") => "当前时间，如 09:05",
+                ("week", "星期$WC") => "星期几，如星期三",
+                _ if !self.group.is_empty() => &self.group,
+                _ => &self.text,
+            }
+            .to_owned(),
             WordField::Text => self.display_text(),
             WordField::Weight => self.weight.to_string(),
             WordField::Count if self.count < 0 => "—".to_string(),
@@ -862,12 +875,12 @@ pub struct CategorySpec {
 // 短语无「启用」数据列：启用开关是交互控件，移入表格尾部操作列（见 view::build_row_actions）。
 const COLS_PHRASE: &[ColumnSpec] = &[
     ColumnSpec {
-        header: "编码",
+        header: "触发码",
         weight: 1.0,
         field: WordField::Code,
     },
     ColumnSpec {
-        header: "短语",
+        header: "短语内容",
         weight: 2.2,
         field: WordField::Text,
     },
@@ -875,6 +888,15 @@ const COLS_PHRASE: &[ColumnSpec] = &[
         header: "权重",
         weight: 0.7,
         field: WordField::Weight,
+    },
+];
+
+const COLS_SYSTEM_PHRASE: &[ColumnSpec] = &[
+    COLS_PHRASE[0],
+    ColumnSpec {
+        header: "用途与示例",
+        weight: 3.0,
+        field: WordField::Text,
     },
 ];
 
@@ -975,7 +997,7 @@ const SPEC_PHRASE_SYSTEM: CategorySpec = CategorySpec {
     paged: false,
     searchable: false,
     client_search: true,
-    columns: COLS_PHRASE,
+    columns: COLS_SYSTEM_PHRASE,
     ops: OpFlags {
         set_enabled: true,
         reset_default: true,

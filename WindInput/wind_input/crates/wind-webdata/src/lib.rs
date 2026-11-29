@@ -3113,6 +3113,7 @@ pub trait WebDataRpc: WebDataHost {
                 json!({
                     "code": p.code, "text": ui_text(&p.text), "weight": p.weight,
                     "position": p.position, "enabled": p.enabled, "isSystem": true,
+                    "category": p.category, "preview": symbol_group_preview(&p.text),
                 })
             })
             .collect();
@@ -4606,6 +4607,28 @@ impl WebDataRpc for wind_coordinator::Coordinator {}
 /// 照做却因为本层先吃掉一个而在 lexer 里变成换行。
 fn ui_text(s: &str) -> String {
     wind_store::wdict::escape_text_field(s)
+}
+
+/// Show a few literal symbols from a character group. Parse without calling the
+/// evaluator: merely opening the list must never execute a user's commands.
+fn symbol_group_preview(text: &str) -> Option<String> {
+    use wind_cmdbar::{Expr, Phrase, ast::StringPart};
+    if !text.trim_start().starts_with("$AA(") {
+        return None;
+    }
+    let Phrase::Array(group) = wind_cmdbar::parse(text).ok()? else {
+        return None;
+    };
+    let mut symbols = Vec::new();
+    for element in group.elements.iter().take(3) {
+        let Expr::StringLit(parts) = element else { return None };
+        let [StringPart::Text(symbol)] = parts.as_slice() else { return None };
+        symbols.push(symbol.as_str());
+    }
+    if group.elements.len() > symbols.len() {
+        symbols.push("…");
+    }
+    Some(symbols.join(" · "))
 }
 
 /// 影子规则行的**显示文本**：`candId` 形如 `phrase:{code}:{模板}` 时取模板原文，否则回落 `word`。
