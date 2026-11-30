@@ -115,6 +115,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path WindInput/wind_input/Cargo.toml --profile $env:KUNKUN_CARGO_PROFILE -p wind-webdata --lib create_user_phrase_preserves_literal_output_and_existing_rows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path WindInput/wind_input/Cargo.toml --profile $env:KUNKUN_CARGO_PROFILE -p wind-webdata --lib voice_test_uses_only_an_existing_saved_command
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path WindInput/wind_input/Cargo.toml --profile $env:KUNKUN_CARGO_PROFILE -p wind_service --bin KunKunIME register_ime::
 
       - name: Verify uninstall cleanup in disposable directories
@@ -181,6 +183,8 @@ jobs:
           cargo test --locked --manifest-path wind-setting/Cargo.toml --profile $env:KUNKUN_SETTINGS_PROFILE --lib update:: -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path wind-setting/Cargo.toml --profile $env:KUNKUN_SETTINGS_PROFILE --lib windows_update_ -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path wind-setting/Cargo.toml --profile $env:KUNKUN_SETTINGS_PROFILE --lib voice -- --test-threads=1
 
   publish:
     name: Publish the verified Windows release
