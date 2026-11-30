@@ -72,6 +72,8 @@ mod tsf_log;
 mod update;
 mod user_dir;
 mod user_hide;
+#[cfg(target_os = "windows")]
+mod voice_binding;
 mod weight;
 mod widgets;
 mod wizard;
