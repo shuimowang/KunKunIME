@@ -30,11 +30,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Download two published Windows releases and verify their SHA-256
+      - name: Download three published Windows releases and verify their SHA-256
         run: |
           $releases = @{
             '0.1.14' = '6c71319fdfee88c9b6a325401b1c4858d27aa05ef355eda1f52f47340abac3d4'
             '0.1.15' = 'bd0d56b53adcb9474ca061cb669e864e2e7530daba1ab125a0a8ea134af60890'
+            '0.1.16' = '2f417ceb18f756377a2b1af9f26b91933c897f875c8fdf9d6dd81a70761ace06'
           }
           foreach ($version in $releases.Keys) {
             $name = "KunKunIME-$version-Windows-x64.zip"
@@ -47,7 +48,10 @@ jobs:
           }
       - name: Verify file preservation, rejection of damaged packages and locked files
         run: |
-          ./tests/windows/quicker_upgrade.ps1 -OldArchive "$env:RUNNER_TEMP/KunKunIME-0.1.14-Windows-x64.zip" -NewArchive "$env:RUNNER_TEMP/KunKunIME-0.1.15-Windows-x64.zip"
+          ./tests/windows/quicker_upgrade.ps1 -OldArchive "$env:RUNNER_TEMP/KunKunIME-0.1.15-Windows-x64.zip" -NewArchive "$env:RUNNER_TEMP/KunKunIME-0.1.16-Windows-x64.zip"
       - name: Upgrade a running IME and read back its saved setting and two homophones
         run: |
-          ./tests/windows/quicker_running_service.ps1 -OldArchive "$env:RUNNER_TEMP/KunKunIME-0.1.14-Windows-x64.zip" -NewArchive "$env:RUNNER_TEMP/KunKunIME-0.1.15-Windows-x64.zip"
+          ./tests/windows/quicker_running_service.ps1 -OldArchive "$env:RUNNER_TEMP/KunKunIME-0.1.15-Windows-x64.zip" -NewArchive "$env:RUNNER_TEMP/KunKunIME-0.1.16-Windows-x64.zip"
+      - name: Upgrade twice while existing MCP clients are connected
+        run: |
+          ./tests/windows/quicker_consecutive_upgrade.ps1 -OldArchive "$env:RUNNER_TEMP/KunKunIME-0.1.14-Windows-x64.zip" -MiddleArchive "$env:RUNNER_TEMP/KunKunIME-0.1.15-Windows-x64.zip" -NewArchive "$env:RUNNER_TEMP/KunKunIME-0.1.16-Windows-x64.zip"
