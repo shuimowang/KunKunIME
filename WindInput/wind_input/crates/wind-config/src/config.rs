@@ -5845,24 +5845,33 @@ impl VoiceInputConfig {
     /// table. An unconfigured profile may read that value until its first edit.
     fn previous_voice_expression(verb: &str) -> Option<&str> {
         let expr = Self::bound_expression(verb)?;
-        let args = expr.strip_prefix("proc.run")?.trim_start().strip_prefix('(')?.strip_suffix(')')?;
+        let args = expr
+            .strip_prefix("proc.run")?
+            .trim_start()
+            .strip_prefix('(')?
+            .strip_suffix(')')?;
         let [program, argument] = serde_json::from_str::<[String; 2]>(&format!("[{args}]")).ok()?;
         let launcher = program.rsplit(['/', '\\']).next()?;
         let arg = argument.strip_prefix("runaction:97a34a52-d2fd-4505-ab9b-0961e7718c53")?;
-        (launcher.eq_ignore_ascii_case("QuickerStarter.exe") && matches!(arg, "?voice" | " voice")).then_some(expr)
+        (launcher.eq_ignore_ascii_case("QuickerStarter.exe") && matches!(arg, "?voice" | " voice"))
+            .then_some(expr)
     }
 
     pub fn expression<'a>(&'a self, actions: &'a BTreeMap<String, String>) -> Option<&'a str> {
         match self.command.as_deref() {
             Some(expr) => (!expr.trim().is_empty()).then_some(expr.trim()),
-            None => actions.values().find_map(|verb| Self::previous_voice_expression(verb)),
+            None => actions
+                .values()
+                .find_map(|verb| Self::previous_voice_expression(verb)),
         }
     }
 
     pub fn owns(&self, key: &str, verb: &str) -> bool {
         match self.command.as_deref() {
-            Some(expr) => self.bindings.iter().any(|k| k.eq_ignore_ascii_case(key))
-                && Self::bound_expression(verb) == Some(expr.trim()),
+            Some(expr) => {
+                self.bindings.iter().any(|k| k.eq_ignore_ascii_case(key))
+                    && Self::bound_expression(verb) == Some(expr.trim())
+            }
             None => Self::previous_voice_expression(verb).is_some(),
         }
     }
@@ -10760,7 +10769,10 @@ impl Config {
     /// 而言后者才是正确语义；若将来要支持「锁定某值不随升级变化」（pin），需要另设表达方式，
     /// **不要**靠退回「照原样写入」来实现——那等于把这 62 颗雷再埋回去。
     pub fn set_user_value(path: &[&str], value: toml::Value) -> anyhow::Result<()> {
-        Self::set_user_values(vec![(path.iter().map(|part| (*part).to_owned()).collect(), value)])
+        Self::set_user_values(vec![(
+            path.iter().map(|part| (*part).to_owned()).collect(),
+            value,
+        )])
     }
 
     /// Apply the settings from a single RPC to one user config snapshot. The
@@ -10859,7 +10871,8 @@ impl Config {
             // 出厂默认取不到时 `is_default` 恒 false → 退化为「照常写入」的旧行为（安全降级）。
             // `is_known_key` 与 `prune_redundant` 同一道保险：未登记键（废弃键 / Map 子路径）不收口。
             let is_default = crate::config_schema::is_known_key(&path.join("."))
-                && preset.as_ref()
+                && preset
+                    .as_ref()
                     .and_then(|p| get_nested(p, &path))
                     .is_some_and(|d| *d == value);
             if let toml::Value::Table(t) = &mut root

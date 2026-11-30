@@ -1483,7 +1483,12 @@ pub fn validate(key: &str, value: &toml::Value) -> Result<(), ValidateError> {
         FieldType::StructList => value.is_array(),
     };
     if type_ok {
-        if key == "keys.voice_input" && value.clone().try_into::<crate::config::VoiceInputConfig>().is_err() {
+        if key == "keys.voice_input"
+            && value
+                .clone()
+                .try_into::<crate::config::VoiceInputConfig>()
+                .is_err()
+        {
             return Err(ValidateError::TypeMismatch {
                 expected: "{ command: string, bindings: string[] }",
                 got: toml_type_name(value),
