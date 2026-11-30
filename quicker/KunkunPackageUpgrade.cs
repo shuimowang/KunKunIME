@@ -242,47 +242,97 @@ public static class KunkunPackageUpgrade
         }
     }
 
-    static void RemoveStage(string path)
+    static bool SharingViolation(Exception error)
+    {
+        int code = error.HResult & 0xffff;
+        return code == 32 || code == 33 || code == 1224;
+    }
+
+    static bool BusyImage(string path, Exception error)
+    {
+        if (!IsBinary(Path.GetFileName(path))) return false;
+        if (SharingViolation(error)) return true;
+        // Deleting a mapped image can report access denied. Distinguish it
+        // from a read-only file or a directory ACL before starting another update.
+        if (!(error is UnauthorizedAccessException)) return false;
+        try { using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } }
+        catch (IOException e) when (SharingViolation(e)) { return true; }
+        catch (UnauthorizedAccessException) { }
+        return false;
+    }
+
+    static bool RemoveStage(string path, bool deferBusyImages = false)
     {
         // Do not recurse through links, including links created since extraction.
+        bool empty = true;
         foreach (string child in Directory.EnumerateFileSystemEntries(path))
         {
             var flags = File.GetAttributes(child);
             if ((flags & FileAttributes.ReparsePoint) != 0) throw Invalid("暂存目录包含链接，已停止清理。");
             if ((flags & FileAttributes.Directory) != 0) RemoveStage(child);
-            else File.Delete(child);
+            else
+            {
+                try { File.Delete(child); }
+                catch (Exception e) when (deferBusyImages && BusyImage(child, e)) { empty = false; }
+            }
         }
-        Directory.Delete(path);
+        if (empty) Directory.Delete(path);
+        return empty;
     }
 
-    static void RecoverLocked(string root)
+    // A locked image may keep the canonical journal alive across several
+    // releases. Only completed journals may coexist with the next transaction.
+    static IEnumerable<string> Journals(string root)
     {
-        string txn = Path.Combine(root, Workspace);
+        if (!Directory.Exists(root)) yield break;
+        string primary = Path.Combine(root, Workspace);
+        if (Attributes(primary).HasValue) yield return primary;
+        string prefix = Workspace + ".txn-";
+        foreach (string entry in Directory.EnumerateFileSystemEntries(root, prefix + "*"))
+        {
+            string name = Path.GetFileName(entry);
+            if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                Guid.TryParseExact(name.Substring(prefix.Length), "N", out _)) yield return entry;
+        }
+    }
+
+    static bool RecoverJournal(string root, string txn, bool opening, ref bool restart)
+    {
         NoLinks(txn);
-        if (!Directory.Exists(txn)) return;
         string marker = Path.Combine(txn, "owner.txt");
         NoLinks(marker);
-        if (!File.Exists(marker) || File.ReadAllText(marker) != Owner)
+        if (!File.Exists(marker) || new FileInfo(marker).Length != Encoding.UTF8.GetByteCount(Owner) ||
+            File.ReadAllText(marker) != Owner)
+        {
+            if (opening) return false;
             throw Invalid("升级暂存目录已被其他文件占用：" + txn);
+        }
+        string restartFile = Path.Combine(txn, "restart");
+        NoLinks(restartFile);
+        restart |= File.Exists(restartFile);
         string plan = Path.Combine(txn, "plan.json");
         string done = Path.Combine(txn, "done");
         NoLinks(plan);
         NoLinks(done);
         bool committed = File.Exists(done);
+        if (committed && (new FileInfo(done).Length != 1 || File.ReadAllBytes(done)[0] != 1))
+            throw Invalid("升级暂存目录的提交标记无效：" + txn);
         if (!committed && File.Exists(plan)) Restore(root, txn);
         // Mapped old images (e.g. an open MCP client) may prevent immediate cleanup.
         // Keep the ownership and commit markers until temporary payloads are gone.
+        bool waitingForImage = false;
         foreach (string dir in new[] { "old", "new" })
         {
             string path = Path.Combine(txn, dir);
             NoLinks(path);
             if (Directory.Exists(path))
             {
-                try { RemoveStage(path); }
-                catch (IOException) when (committed) { return; }
-                catch (UnauthorizedAccessException) when (committed) { return; }
+                try { if (!RemoveStage(path, committed && dir == "old")) waitingForImage = true; }
+                catch (IOException) when (committed) { return false; }
+                catch (UnauthorizedAccessException) when (committed) { return false; }
             }
         }
+        if (waitingForImage) return true;
         foreach (var name in new[] { "plan.json.writing", "restart.writing", "done.writing", "restart", "plan.json", "done" })
             File.Delete(Path.Combine(txn, name));
         // Detach the transaction while it still has an owner marker. Even if
@@ -291,6 +341,16 @@ public static class KunkunPackageUpgrade
         Directory.Move(txn, empty);
         File.Delete(Path.Combine(empty, "owner.txt"));
         Directory.Delete(empty);
+        return true;
+    }
+
+    static bool RecoverLocked(string root, bool opening, out bool restart)
+    {
+        restart = false;
+        bool ready = true;
+        foreach (string txn in Journals(root).ToArray())
+            ready &= RecoverJournal(root, txn, opening, ref restart);
+        return ready;
     }
 
     static void WithLock(string root, Action action)
@@ -312,21 +372,12 @@ public static class KunkunPackageUpgrade
         if (String.IsNullOrWhiteSpace(programPath) || !Path.IsPathFullyQualified(programPath) ||
             !Same(Path.GetFileName(programPath), Exe)) return;
         string root = Path.GetDirectoryName(Path.GetFullPath(programPath));
-        string marker = Path.Combine(root, Workspace, "owner.txt");
-        // An unrelated file/directory with our reserved name prevents an
-        // update but should not prevent opening a working installation.
-        if (!File.Exists(marker)) return;
+        if (!Journals(root).Any()) return;
         WithLock(InstalledRoot(programPath), () => {
-            if (!File.Exists(marker)) return;
-            NoLinks(marker);
-            if (new FileInfo(marker).Length != Encoding.UTF8.GetByteCount(Owner) || File.ReadAllText(marker) != Owner) return;
             // If the host died after stopping the service, restore the service as
             // well as the files. A complete transaction can have a mapped old
             // image awaiting cleanup, so leave a live backend alone.
-            string restartFile = Path.Combine(root, Workspace, "restart");
-            NoLinks(restartFile);
-            bool restart = File.Exists(restartFile);
-            RecoverLocked(root);
+            RecoverLocked(root, true, out bool restart);
             if (restart)
             {
                 using (var running = MatchingService(programPath))
@@ -484,12 +535,13 @@ public static class KunkunPackageUpgrade
     static void ApplyLocked(string program, string root, string archive, Version wanted, string digest, long length)
     {
         NoLinks(root);
-        RecoverLocked(root);
+        bool ready = RecoverLocked(root, false, out _);
         string txn = Path.Combine(root, Workspace);
         Version installed = ProductVersion(program);
         if (installed > wanted) throw Invalid("已安装的困困输入法版本更高，已取消降级。");
         if (installed == wanted) return;
-        if (Directory.Exists(txn)) throw new IOException("旧版程序文件仍在使用，请断开旧的 MCP 连接并关闭设置后再试。");
+        if (!ready) throw new IOException("上次升级的暂存文件仍无法清理，请检查安装目录的文件占用和权限。");
+        if (Directory.Exists(txn)) txn += ".txn-" + Guid.NewGuid().ToString("N");
         // An interrupted or denied marker write must never leave an unowned
         // directory at the recovery path that blocks ordinary launches.
         string preparing = txn + "-" + Guid.NewGuid().ToString("N");
@@ -540,7 +592,7 @@ public static class KunkunPackageUpgrade
         }
         finally
         {
-            try { RecoverLocked(root); consistent = true; }
+            try { bool ignored = false; RecoverJournal(root, txn, false, ref ignored); consistent = true; }
             finally
             {
                 if (guard != null) guard.Dispose();
