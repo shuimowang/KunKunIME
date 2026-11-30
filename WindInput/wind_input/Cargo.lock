@@ -4631,7 +4631,7 @@ dependencies = [
 
 [[package]]
 name = "wind_setting"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "base64",
  "chrono",
@@ -4649,6 +4649,7 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "url",
+ "wind-cmdbar",
  "wind-config",
  "wind-hook",
  "wind-ipc",

@@ -3331,12 +3331,7 @@ pub(crate) fn candidate_delete_menu(
 /// `$CC("", $CC(...))` 这种嵌套。
 ///
 /// 第一个参数是**候选显示文本**，工具栏按钮不进候选列表，故给空串。
-fn wrap_command_source(action: &str) -> String {
-    if action.starts_with("$CC(") {
-        return action.to_string();
-    }
-    format!("$CC(\"\", {action})")
-}
+use wind_cmdbar::command_source as wrap_command_source;
 
 /// 返回当前鼠标光标的屏幕坐标；获取失败时返回 (0, 0)。
 /// 唯一调用者是 `focus_monitor` 的无前台窗口回退分支，故只在 Windows 下存在。

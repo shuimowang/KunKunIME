@@ -789,6 +789,8 @@ pub struct Node {
     /// 用户让本节点失焦时的回调（`Element::on_blur`）。时机与过滤同 [`Widget::on_blur`]，
     /// 在控件自己的 `on_blur` 之后调用——输入框的 `on_commit` 先落定，这里读到的是提交后的状态。
     pub on_blur: Option<ClickFn>,
+    /// 用户将焦点移入本节点时的回调（`Element::on_focus`）。
+    pub on_focus: Option<ClickFn>,
     /// 是否为窗口拖动区（自定义标题栏）：无边框窗口中在此区域按下可拖动窗口。
     /// 命中沿父链继承（标记容器即其内非交互区均可拖），但落在子交互控件上不拖动。
     pub window_drag: bool,
@@ -4830,6 +4832,28 @@ impl Tree {
         // 让同一次分发里的菜单构建读到正确值。
         crate::event::set_pointer_mods(ev.mods);
 
+        // A blur handler can disable the button which just captured the pointer.
+        // That button will never receive Up through the normal enabled-node filter.
+        // Cancel the gesture without passing its release to some other control.
+        if ev.kind == PointerKind::Up && ev.button == MouseButton::Left {
+            if let Some(id) = *capture {
+                let available = self.ancestor_chain(id).iter().all(|&p| {
+                    self.get(p).is_some_and(|n| n.own_enabled() && n.effective_visible())
+                });
+                if !available {
+                    if let Some(n) = self.get_mut(id) {
+                        n.widget.reset_interaction();
+                    }
+                    *capture = None;
+                    *hover = None;
+                    res.repaint = true;
+                    res.damage = DamageReq::Full;
+                    res.consumed = true;
+                    return res;
+                }
+            }
+        }
+
         // 轻量关闭：浮层外按下即收起。**在主事件之前**做，这样同一次按下里「关掉旧
         // 浮层」与「命中新控件」都能发生（点 A 的面板外的 B 按钮，面板收起且 B 被按到）。
         // 关闭改变显隐 → 无法局部化，直接升整窗。
@@ -4989,14 +5013,17 @@ impl Tree {
         }
     }
 
-    /// 通知 `id` 用户让它失焦了（见 [`Widget::on_blur`]），返回其回调的副作用。
+    /// 派发用户引发的得焦或失焦回调，返回其副作用。
     ///
     /// 节点已删除、被禁用或不可见（含祖先）时不通知：那是结构变化顺带丢了焦点，
     /// 不是用户离开——同一次点击里"隐藏编辑框并把焦点给别人"也算这一类。
     ///
     /// 回调期间写过信号即升整窗：失焦提交写的多是别处读的共享状态（改名后的标题、
     /// 列表项），与指针 Down/Up 同一档（见 `call_on_event`）。
-    pub(crate) fn dispatch_blur(&mut self, id: NodeId) -> DispatchResult {
+    pub(crate) fn dispatch_focus_event(&mut self, id: NodeId, gained: bool) -> DispatchResult {
+        if gained && !self.get(id).is_some_and(|n| n.on_focus.is_some()) {
+            return DispatchResult::default();
+        }
         let shown = self
             .ancestor_chain(id)
             .iter()
@@ -5008,7 +5035,11 @@ impl Tree {
             return DispatchResult::default();
         };
         let mut widget = std::mem::replace(&mut n.widget, Box::new(EmptyWidget));
-        let mut callback = n.on_blur.take();
+        let mut callback = if gained {
+            n.on_focus.take()
+        } else {
+            n.on_blur.take()
+        };
         let prev_held = self.held_accepts_text.replace((id, widget.accepts_text()));
         let mut ctx = EventCtx {
             tree: self,
@@ -5016,7 +5047,9 @@ impl Tree {
             out: EventOutcome::default(),
         };
         crate::signal::begin_event();
-        widget.on_blur(&mut ctx);
+        if !gained {
+            widget.on_blur(&mut ctx);
+        }
         if let Some(f) = callback.as_mut() {
             f(&mut ctx);
         }
@@ -5029,11 +5062,15 @@ impl Tree {
         match self.get_mut(id) {
             Some(n) => {
                 n.widget = widget;
-                n.on_blur = callback;
+                if gained {
+                    n.on_focus = callback;
+                } else {
+                    n.on_blur = callback;
+                }
             }
             None => debug_assert!(
                 false,
-                "on_blur 回调内删除了 self 节点，违反与 call_on_event 相同的契约"
+                "焦点回调内删除了 self 节点，违反与 call_on_event 相同的契约"
             ),
         }
         DispatchResult {
@@ -9689,14 +9726,14 @@ mod tests {
         tree.dispatch_key(skey(Key::Char('x'), false), Some(field));
 
         vis.set(false);
-        tree.dispatch_blur(field);
+        tree.dispatch_focus_event(field, false);
         assert_eq!(hits.get(), 0, "隐藏的节点不该收到失焦通知");
         vis.set(true);
         en.set(false);
-        tree.dispatch_blur(field);
+        tree.dispatch_focus_event(field, false);
         assert_eq!(hits.get(), 0, "祖先禁用的节点不该收到失焦通知");
         en.set(true);
-        tree.dispatch_blur(field);
+        tree.dispatch_focus_event(field, false);
         assert_eq!(hits.get(), 1, "对照：可见且启用时应通知并提交");
     }
 

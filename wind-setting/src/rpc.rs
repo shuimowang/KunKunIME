@@ -226,6 +226,12 @@ pub fn call_core(method: &str, params: &Value) -> Result<Value, String> {
     call_core_within(method, params, timeout_for(method))
 }
 
+#[cfg(windows)]
+pub(crate) fn run_voice_test() -> Result<(), String> {
+    let reply = call_core("voice.test", &json!({}))?;
+    crate::voice_launch::complete(reply)
+}
+
 /// 同 [`call_core`]，但由调用方给超时。用于建窗前那类「拿不到就先用默认值」的调用：
 /// core 管道在、却正忙（登录后冷加载词库）时，不该让窗口等满 5 秒才出来。
 pub fn call_core_within(
@@ -270,6 +276,9 @@ fn call_core_inner(endpoint: &str, method: &str, params: &Value) -> Result<Value
     {
         let mut stream = connect_pipe(endpoint, 100)
             .map_err(|e| format!("{CONNECT_FAILED} ({endpoint}): {e}"))?;
+        if method == "voice.test" {
+            crate::voice_launch::verify_service(&stream)?;
+        }
         call_on_stream(&mut stream, method, params)
     }
 }
@@ -2918,6 +2927,7 @@ pub(crate) fn mock_reply(method: &str, params: &Value) -> Value {
             "keptShared": [],
             "schemaIds": ["demo"]
         }),
+        "voice.test" => json!({ "started": true, "shellExec": [] }),
         // 配置片段导入（core 契约：previewPatch 只读逐条校验，current 缺席=未设置；
         // applyPatch 全部合法才落盘，逐键错误时整体为 RPC error）。
         // Map 键（key_actions）刻意给一条：预览逐**条目**报告、显示键为

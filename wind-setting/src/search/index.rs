@@ -467,6 +467,8 @@ const HANDWRITTEN: &[Handwritten] = &[
     #[cfg(windows)]
     Handwritten { id: "about:uninstall", anchor: "about:uninstall", page: "about", title: "卸载困困输入法", section: "关于", keywords: "删除 移除 注册 卸载向导 Windows", feature: "" },
     Handwritten { id: "mcp:main", anchor: "mcp:main", page: "mcp", title: "AI 助手接入（MCP）", section: "接入指南", keywords: "Codex Agent 智能体 客户端 配置 命令 stdio 词库管理 管理词库 更改设置", feature: "" },
+    #[cfg(windows)]
+    Handwritten { id: "voice:settings", anchor: "voice:settings", page: "voice", title: "语音输入", section: "语音触发键与运行命令", keywords: "语音设置 听写 麦克风 录音 说话 语音识别 Quicker 快捷键 触发键 运行命令 试说 右 Ctrl", feature: "" },
 ];
 
 /// 手写页面名（面包屑首段）。
@@ -797,6 +799,21 @@ mod tests {
                 results.iter().any(|hit| entries[hit.index].target == expected),
                 "搜索 {query} 应可直接进入 AI 助手接入页",
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn voice_settings_are_searchable_by_input_and_trigger_terms() {
+        use crate::search::matcher::{search, DEFAULT_LIMIT};
+        let entries = build_index(&manifest());
+        let target = JumpTarget::Card {
+            tab: page_tab("voice"),
+            anchor: "voice:settings".into(),
+        };
+        for query in ["语音设置", "麦克风", "听写", "Quicker", "右 Ctrl"] {
+            assert!(search(&entries, query, DEFAULT_LIMIT)
+                .iter().any(|hit| entries[hit.index].target == target), "{query}");
         }
     }
 

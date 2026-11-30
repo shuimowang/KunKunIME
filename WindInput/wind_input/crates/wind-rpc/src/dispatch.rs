@@ -396,10 +396,12 @@ fn apply_writes(
     writes: Vec<(String, toml::Value)>,
     reason: &str,
 ) -> anyhow::Result<bool> {
-    for (key, toml_val) in writes {
-        let parts: Vec<&str> = key.split('.').collect();
-        Config::set_user_value(&parts, toml_val)?;
-    }
+    Config::set_user_values(
+        writes
+            .into_iter()
+            .map(|(key, value)| (key.split('.').map(str::to_owned).collect(), value))
+            .collect(),
+    )?;
     let needs_restart = state.core.apply_config();
     state
         .events

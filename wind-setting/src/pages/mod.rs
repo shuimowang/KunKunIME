@@ -19,6 +19,8 @@ pub(crate) mod mcp;
 pub mod memory;
 pub mod phrase_import;
 pub mod stats;
+#[cfg(windows)]
+pub(crate) mod voice;
 
 use crate::dialogs::schema_manager::build_schema_inline_list;
 use crate::manifest::scheme_config_section;
@@ -70,6 +72,8 @@ pub fn all_tabs(app: &Rc<RefCell<AppState>>, state: &AppState) -> Vec<TabDef> {
             crate::search::anchor::wrap(mcp::build(), "mcp:main", state.jump).fill(),
             tab("mcp"),
         ),
+        #[cfg(windows)]
+        tab_def("语音输入", voice::build(app), tab("voice")),
     ]
 }
 

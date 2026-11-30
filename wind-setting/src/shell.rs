@@ -641,7 +641,9 @@ fn build_nav(
     let mut col = Element::col().width_match().spacing(2);
 
     let mut previous_group = None;
-    for (i, name) in names.iter().enumerate() {
+    let mut rows: Vec<_> = names.iter().enumerate().collect();
+    rows.sort_by_key(|(index, _)| crate::cli::page_nav(*index).1);
+    for (i, name) in rows {
         if empty[i] {
             continue;
         }
@@ -1126,9 +1128,10 @@ fn build_footer(
     let dictionary_visible = app.borrow().dictionary_visible;
     let mcp_tab = crate::cli::page_to_index("mcp");
     let about_tab = crate::cli::page_to_index("about");
+    let voice_tab = crate::cli::page_to_index("voice");
     let show_page_actions = move || {
         let tab = Some(tab_sig.get());
-        !dictionary_visible.get() && tab != mcp_tab && tab != about_tab
+        !dictionary_visible.get() && tab != mcp_tab && tab != about_tab && tab != voice_tab
     };
     let refresh_btn = Element::button("刷新数据")
         .small()

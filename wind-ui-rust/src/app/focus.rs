@@ -32,7 +32,7 @@ pub(super) struct FocusState {
     /// 声明式初始焦点是否已兑现过。**一次性**：兑现后焦点归用户，不会每帧粘回去。
     autofocus_done: bool,
     /// 正在落地 App 级回调（定时器 / 通道消息 / 关窗询问…）的副作用：其间的焦点转移
-    /// 不是用户离开，不通知失焦（见 `notify_blur`）。
+    /// 不是用户离开，不通知失焦（见 `notify_user_focus_change`）。
     pub(super) in_app_callback: bool,
 }
 
@@ -295,7 +295,7 @@ impl UiHost {
         // 用户最近一次交互用的什么。
     }
 
-    /// **用户**让 `old` 失焦（焦点去了 `new`）：通知它并落地回调的副作用。返回是否需要重绘。
+    /// 用户把焦点从 `old` 移到 `new` 时按顺序通知两个控件，并落地回调的副作用。
     ///
     /// 只由用户导致的转移调用——点到别的控件、点空白、Tab、控件经 ctx 要焦点。
     /// 框架自己的调度（`refresh_focus` 的归一化与 on_update 相位的焦点请求、
@@ -310,24 +310,29 @@ impl UiHost {
     /// 回调可能再要焦点（校验失败留在原框），那会经 `apply_dispatch_effects` 再走一次
     /// 本函数——深度由应用代码决定。`source` 原样下传，否则 Tab 引发的连锁会把键盘
     /// 焦点环冲成鼠标态。
-    pub(super) fn notify_blur(
+    pub(super) fn notify_user_focus_change(
         &mut self,
         old: Option<NodeId>,
         new: Option<NodeId>,
         source: FocusSource,
     ) -> bool {
-        let Some(o) = old else {
-            return false;
-        };
-        if Some(o) == new || self.focus.in_app_callback {
+        if old == new || self.focus.in_app_callback {
             return false;
         }
-        let res = self.tree.dispatch_blur(o);
-        if !res.has_effects() {
-            return false;
+        let mut repaint = false;
+        for (target, gained) in [(old, false), (new, true)] {
+            let Some(id) = target else { continue };
+            // The old control's validation may have moved focus again.
+            if gained && self.focus.current != Some(id) {
+                continue;
+            }
+            let res = self.tree.dispatch_focus_event(id, gained);
+            if res.has_effects() {
+                let (dirty, damage, _) = self.apply_dispatch_effects(res, source, None);
+                self.apply_damage(damage);
+                repaint |= dirty;
+            }
         }
-        let (repaint, damage, _) = self.apply_dispatch_effects(res, source, None);
-        self.apply_damage(damage);
         repaint
     }
 
@@ -353,7 +358,7 @@ impl UiHost {
         self.focus.current = nf;
         // 新焦点可能在滚动区外（滚出视口的节点仍在焦点环里），滚过去让它露出来。
         // 调用方 Tab 分支已置 needs_full，本帧的全窗路径会重排并钳制新的 scroll_y。
-        self.notify_blur(old, nf, FocusSource::Keyboard);
+        self.notify_user_focus_change(old, nf, FocusSource::Keyboard);
         // 滚向通知**之后**的焦点：提交回调可能把焦点要回原框（校验失败），视口该跟着它，
         // 而不是停在已经不是焦点的 nf 上。
         if let Some(f) = self.focus.current {
@@ -2231,6 +2236,91 @@ mod tests {
         h.on_key(ctrl_enter);
         assert_eq!(commits.get(), 1, "Ctrl+Enter 应提交");
         assert_eq!(shortcuts.get(), 1, "提交不该吞掉 Ctrl+Enter 快捷键");
+    }
+
+    #[test]
+    fn button_disabled_by_editor_blur_releases_pointer_capture_on_up() {
+        use crate::event::{MouseButton, PointerEvent, PointerKind};
+        use crate::geometry::Point;
+        use crate::platform::AppHandler;
+        use crate::render::PixmapTarget;
+        use crate::signal::signal;
+
+        let dirty = signal(true);
+        let saved_clicks = signal(0u32);
+        let entered = signal(0u32);
+        let app = App::new("t", 220, 150).content(Element::col()
+            .child(Element::text_input(signal(String::new()), "command").height(32).autofocus()
+                .on_blur(move |_| dirty.set(false)))
+            .child(Element::button("Save").width(160).height(32)
+                .enabled_when(move || dirty.get())
+                .on_click(move |_| saved_clicks.update(|n| *n += 1)))
+            .child(Element::text_input(signal(String::new()), "test").height(32)
+                .on_focus(move |_| entered.update(|n| *n += 1))));
+        let mut h = app.into_handler_for_test();
+        h.set_scale(1.0);
+        let mut pm = tiny_skia::Pixmap::new(220, 150).unwrap();
+        h.render(&mut PixmapTarget { pixmap: &mut pm }, Size::new(220, 150));
+        let point = |index: usize| {
+            let r = h.tree.abs_bounds(h.focus.order[index]);
+            Point::new(r.x + 8, r.y + 8)
+        };
+        let (save, sample) = (point(1), point(2));
+        let click = |h: &mut UiHost, pos| {
+            for kind in [PointerKind::Down, PointerKind::Up] {
+                h.on_pointer(PointerEvent::single(kind, pos, MouseButton::Left));
+            }
+        };
+        click(&mut h, save);
+        assert!(!dirty.get());
+        assert_eq!(saved_clicks.get(), 0);
+        assert!(!h.capture_active());
+        click(&mut h, sample);
+        assert_eq!(entered.get(), 1);
+    }
+
+    #[test]
+    fn text_focus_runs_once_per_user_entry_and_ignores_window_reactivation() {
+        use crate::event::{MouseButton, PointerEvent, PointerKind};
+        use crate::geometry::Point;
+        use crate::platform::AppHandler;
+        use crate::render::PixmapTarget;
+        use crate::signal::signal;
+
+        let calls = signal(0usize);
+        let field = Element::text_input(signal(String::new()), "")
+            .width(160).height(32)
+            .on_focus(move |_| calls.update(|n| *n += 1));
+        let app = App::new("t", 220, 120).content(
+            Element::col()
+                .child(Element::button("Other").width(160).height(32).autofocus())
+                .child(field),
+        );
+        let mut host = app.into_handler_for_test();
+        host.set_scale(1.0);
+        let mut image = tiny_skia::Pixmap::new(220, 120).unwrap();
+        let mut render = |h: &mut UiHost| h.render(&mut PixmapTarget { pixmap: &mut image }, Size::new(220, 120));
+        render(&mut host);
+        let bounds = host.tree.abs_bounds(host.focus.order[1]);
+        let point = Point::new(bounds.x + 10, bounds.y + 10);
+        let click = |h: &mut UiHost| {
+            for kind in [PointerKind::Down, PointerKind::Up] {
+                h.on_pointer(PointerEvent::single(kind, point, MouseButton::Left));
+            }
+        };
+        assert_eq!(calls.get(), 0);
+        click(&mut host);
+        assert_eq!(calls.get(), 1);
+        click(&mut host);
+        render(&mut host);
+        host.on_window_activated(false);
+        host.on_window_activated(true);
+        render(&mut host);
+        assert_eq!(calls.get(), 1);
+        host.on_key(key_ev()(Key::Tab));
+        assert_eq!(calls.get(), 1);
+        host.on_key(key_ev()(Key::Tab));
+        assert_eq!(calls.get(), 2);
     }
 
     /// `Element::on_blur` 的典型用法：点一下进入捕获态的「快捷键框」，点别处即退出。

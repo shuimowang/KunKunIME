@@ -28,6 +28,7 @@ const LAYERS: &str = include_str!("../res/icons/ui/layers.svg");
 const SLIDERS: &str = include_str!("../res/icons/ui/sliders.svg");
 const APPS: &str = include_str!("../res/icons/ui/apps.svg");
 const PLUG: &str = include_str!("../res/icons/ui/plug.svg");
+const MIC: &str = include_str!("../res/icons/ui/mic.svg");
 /// 信息角标。侧栏「关于」按 [`ICON_PX`] 整尺寸渲染，遵守上面的 2px 网格约定。
 pub const INFO: &str = include_str!("../res/icons/ui/info.svg");
 /// [`INFO`] 的细描边版（1.4px），**专供缩小渲染的角标**
@@ -63,6 +64,7 @@ pub fn nav_icon(tab: &str) -> &'static str {
         "高级" => SLIDERS,
         "关于" => INFO,
         "AI 助手" => PLUG,
+        "语音输入" => MIC,
         _ => SLIDERS,
     }
 }
@@ -80,6 +82,7 @@ pub fn section_icon(title: &str) -> &'static str {
         "候选窗口" | "候选字体" | "候选排版" | "候选标注" | "候选行为" | "候选操作"
         | "候选词管理" | "候选项提示" | "候选无效按键" => LIST,
         "功能快捷键" | "中英文切换" | "按键行为" => KEYBOARD,
+        "语音输入" | "试说一句" => MIC,
         "字符与标点" | "标点配对" | "简繁转换" | "模糊音" => LINES,
         "上屏行为" | "默认状态" => CHECK,
         _ => SLIDERS,
@@ -132,6 +135,7 @@ mod tests {
         ("list", LIST),
         ("check", CHECK),
         ("search", SEARCH),
+        ("mic", MIC),
     ];
 
     /// 取 XML 属性值（`attr="..."` 的第 `nth` 次出现）。

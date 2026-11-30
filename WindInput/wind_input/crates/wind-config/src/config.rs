@@ -5822,6 +5822,67 @@ impl Default for CmdbarConfig {
 
 // ───────────────────────── keys（全部按键）─────────────────────────
 
+/// The saved external voice command also works without a shortcut. Track which
+/// global bindings were assigned here, so an unrelated binding with the same
+/// command is never removed when the voice shortcut changes.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceInputConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<String>,
+}
+
+impl VoiceInputConfig {
+    pub fn bound_expression(verb: &str) -> Option<&str> {
+        let (kind, expr) = verb.trim().split_once(':')?;
+        let expr = expr.trim();
+        (kind.eq_ignore_ascii_case("command") && !expr.is_empty()).then_some(expr)
+    }
+
+    /// Previous Windows builds only stored a literal Quicker call in the key
+    /// table. An unconfigured profile may read that value until its first edit.
+    fn previous_voice_expression(verb: &str) -> Option<&str> {
+        let expr = Self::bound_expression(verb)?;
+        let args = expr
+            .strip_prefix("proc.run")?
+            .trim_start()
+            .strip_prefix('(')?
+            .strip_suffix(')')?;
+        let [program, argument] = serde_json::from_str::<[String; 2]>(&format!("[{args}]")).ok()?;
+        let launcher = program.rsplit(['/', '\\']).next()?;
+        let arg = argument.strip_prefix("runaction:97a34a52-d2fd-4505-ab9b-0961e7718c53")?;
+        (launcher.eq_ignore_ascii_case("QuickerStarter.exe") && matches!(arg, "?voice" | " voice"))
+            .then_some(expr)
+    }
+
+    pub fn expression<'a>(&'a self, actions: &'a BTreeMap<String, String>) -> Option<&'a str> {
+        match self.command.as_deref() {
+            Some(expr) => (!expr.trim().is_empty()).then_some(expr.trim()),
+            None => actions
+                .values()
+                .find_map(|verb| Self::previous_voice_expression(verb)),
+        }
+    }
+
+    pub fn owns(&self, key: &str, verb: &str) -> bool {
+        match self.command.as_deref() {
+            Some(expr) => {
+                self.bindings.iter().any(|k| k.eq_ignore_ascii_case(key))
+                    && Self::bound_expression(verb) == Some(expr.trim())
+            }
+            None => Self::previous_voice_expression(verb).is_some(),
+        }
+    }
+}
+
+impl Config {
+    pub fn voice_command(&self) -> Option<&str> {
+        self.keys.voice_input.expression(&self.keys.key_actions)
+    }
+}
+
 /// 全部按键绑定（[keys]，扁平）：原 hotkeys.* + 散在 input 的选择/导航键 + overflow。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeysConfig {
@@ -5937,6 +5998,8 @@ pub struct KeysConfig {
     /// `HashMap` 会让同一份配置在不同进程里表现不同（`schema_hotkeys` 为此要显式排序）。
     #[serde(default)]
     pub key_actions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub voice_input: VoiceInputConfig,
     /// 引导键**物化**迁移的版本号（0 = 未物化）。见 [`Config::materialize_key_actions`]。
     ///
     /// 置位后 [`Config::migrate_trigger_keys_into_key_actions`] 不再折算——五处
@@ -6250,6 +6313,7 @@ impl Default for KeysConfig {
             global_hotkeys: Vec::new(),
             legacy_schema_hotkeys: HashMap::new(),
             key_actions: BTreeMap::new(),
+            voice_input: VoiceInputConfig::default(),
             // 0 = 未物化：新装机器由 `materialize_key_actions` 在服务启动时置位。
             key_actions_materialized: 0,
             session_actions: BTreeMap::new(),
@@ -10705,9 +10769,23 @@ impl Config {
     /// 而言后者才是正确语义；若将来要支持「锁定某值不随升级变化」（pin），需要另设表达方式，
     /// **不要**靠退回「照原样写入」来实现——那等于把这 62 颗雷再埋回去。
     pub fn set_user_value(path: &[&str], value: toml::Value) -> anyhow::Result<()> {
-        if path.is_empty() {
+        Self::set_user_values(vec![(
+            path.iter().map(|part| (*part).to_owned()).collect(),
+            value,
+        )])
+    }
+
+    /// Apply the settings from a single RPC to one user config snapshot. The
+    /// command and its key binding must either both reach disk or neither.
+    pub fn set_user_values(values: Vec<(Vec<String>, toml::Value)>) -> anyhow::Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        if values.iter().any(|(path, _)| path.is_empty()) {
             anyhow::bail!("set_user_value: empty path");
         }
+        static USER_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = USER_WRITE.lock().unwrap_or_else(|err| err.into_inner());
         let dir = Self::user_config_dir().ok_or_else(Self::no_user_config_dir_error)?;
         std::fs::create_dir_all(&dir)?;
         let file = dir.join("config.toml");
@@ -10771,36 +10849,42 @@ impl Config {
         // 语法模型总开关：老用户只写了 weight + model 时，要在写新值**之前**补上 enabled = true，
         // 否则别的键的保存会把与出厂相同的 weight / model 剪掉，补 true 的依据就丢了。
         Self::migrate_grammar_enabled_value(&mut root);
-        // 供落盘后通知钩子用：下方 set_nested 会 move 掉 value。
-        let value_for_hook = value.clone();
-        // 注释分配的单格 / 单个模板：按名字寻址，不走静态注册表（见 `CommentDynKey`）。
-        // 通知必须发**真实存在的路径**（分配的范围表 / 模板数组）——设置端镜像直接按路径写入，
-        // 虚拟键会在里面建出游离子树，之后被它整键写回覆盖。
-        let joined = path.join(".");
-        let mut dyn_notify: Option<(Vec<String>, toml::Value)> = None;
-        if let Some(dynk) = crate::config_schema::comment_dyn_key(&joined) {
-            let Some(text) = value.as_str() else {
-                anyhow::bail!("{joined} 的值须为字符串");
-            };
-            if let toml::Value::Table(t) = &mut root {
-                dyn_notify = Some(Self::apply_comment_dyn_key(t, dynk, text)?);
+        let preset = Self::preset_for_pruning();
+        let mut notices = Vec::with_capacity(values.len());
+        for (segments, value) in values {
+            let path: Vec<&str> = segments.iter().map(String::as_str).collect();
+            // 供落盘后通知钩子用：下方 set_nested 会 move 掉 value。
+            let value_for_hook = value.clone();
+            // 注释分配的单格 / 单个模板：按名字寻址，不走静态注册表（见 `CommentDynKey`）。
+            // 通知必须发**真实存在的路径**（分配的范围表 / 模板数组）——设置端镜像直接按路径写入，
+            // 虚拟键会在里面建出游离子树，之后被它整键写回覆盖。
+            let joined = path.join(".");
+            let mut dyn_notify: Option<(Vec<String>, toml::Value)> = None;
+            if let Some(dynk) = crate::config_schema::comment_dyn_key(&joined) {
+                let Some(text) = value.as_str() else {
+                    anyhow::bail!("{joined} 的值须为字符串");
+                };
+                if let toml::Value::Table(t) = &mut root {
+                    dyn_notify = Some(Self::apply_comment_dyn_key(t, dynk, text)?);
+                }
             }
-        }
-        // 出厂默认取不到时 `is_default` 恒 false → 退化为「照常写入」的旧行为（安全降级）。
-        // `is_known_key` 与 `prune_redundant` 同一道保险：未登记键（废弃键 / Map 子路径）不收口。
-        let is_default = crate::config_schema::is_known_key(&path.join("."))
-            && Self::preset_for_pruning()
-                .as_ref()
-                .and_then(|p| get_nested(p, path))
-                .is_some_and(|d| *d == value);
-        if let toml::Value::Table(t) = &mut root
-            && dyn_notify.is_none()
-        {
-            if is_default {
-                remove_nested(t, path);
-            } else {
-                set_nested(t, path, value);
+            // 出厂默认取不到时 `is_default` 恒 false → 退化为「照常写入」的旧行为（安全降级）。
+            // `is_known_key` 与 `prune_redundant` 同一道保险：未登记键（废弃键 / Map 子路径）不收口。
+            let is_default = crate::config_schema::is_known_key(&path.join("."))
+                && preset
+                    .as_ref()
+                    .and_then(|p| get_nested(p, &path))
+                    .is_some_and(|d| *d == value);
+            if let toml::Value::Table(t) = &mut root
+                && dyn_notify.is_none()
+            {
+                if is_default {
+                    remove_nested(t, &path);
+                } else {
+                    set_nested(t, &path, value);
+                }
             }
+            notices.push(dyn_notify.unwrap_or((segments, value_for_hook)));
         }
         // 角标旧色值：放在 set_nested **之后**，盘上已有的与本次新传入的一并迁掉
         // （旧写法只读不写）；放在之前则新值里的 `auto` / 8 位色值会原样落盘。
@@ -10813,12 +10897,10 @@ impl Config {
         // 落盘成功后通知订阅方（设置界面等）。放在 rename 之后：失败路径提前 `?`
         // 返回，不会误报。传出的是入参值——键被剪枝删除时用户层虽无此键，生效值
         // 仍是它（见上方剪枝说明），对订阅方语义一致。
-        match &dyn_notify {
-            Some((p, v)) => {
-                let p: Vec<&str> = p.iter().map(String::as_str).collect();
-                crate::change_hook::notify_changed(&p, v)
-            }
-            None => crate::change_hook::notify_changed(path, &value_for_hook),
+        drop(guard);
+        for (segments, value) in notices {
+            let path: Vec<&str> = segments.iter().map(String::as_str).collect();
+            crate::change_hook::notify_changed(&path, &value);
         }
         Ok(())
     }

@@ -645,6 +645,7 @@ static REGISTRY: &[ConfigField] = &[
     // 不再接受对它的写入——写旧键的客户端会收到 skipped 而不是静默成功，这正是我们想要的
     // 可见性（本仓最忌讳「写进去了、没人读」）。
     f("keys.key_actions", Map(&[])),
+    f("keys.voice_input", Map(&["command", "bindings"])),
     f("keys.session_actions", Map(&[])),
     f("keys.select_key_groups", StrList),
     f("keys.page_keys", StrList),
@@ -1482,6 +1483,17 @@ pub fn validate(key: &str, value: &toml::Value) -> Result<(), ValidateError> {
         FieldType::StructList => value.is_array(),
     };
     if type_ok {
+        if key == "keys.voice_input"
+            && value
+                .clone()
+                .try_into::<crate::config::VoiceInputConfig>()
+                .is_err()
+        {
+            return Err(ValidateError::TypeMismatch {
+                expected: "{ command: string, bindings: string[] }",
+                got: toml_type_name(value),
+            });
+        }
         // 分配格的值：空串（删除）/ none / inherit / 形状合法的模板 id。
         if let (Some(CommentDynKey::Cell { .. }), Some(v)) = (comment_dyn_key(key), value.as_str())
             && !v.is_empty()
