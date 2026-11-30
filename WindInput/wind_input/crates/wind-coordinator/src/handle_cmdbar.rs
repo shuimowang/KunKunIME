@@ -44,7 +44,10 @@ impl Coordinator {
         svc.ime = Some(Arc::new(CoordIme(weak.clone())));
         svc.dict = Some(Arc::new(CoordDict(weak.clone())));
         // 无需 coordinator 回调的能力：进程启动、打开 URL/文件、写剪贴板（纯平台/std）。
-        let launcher = Arc::new(CoordProc { coord: weak.clone(), foreground_requests: None });
+        let launcher = Arc::new(CoordProc {
+            coord: weak.clone(),
+            foreground_requests: None,
+        });
         svc.proc = Some(launcher.clone());
         svc.open = Some(launcher);
         svc.clip = Some(Arc::new(SysClip(weak.clone())));
@@ -84,11 +87,20 @@ impl Coordinator {
         }
     }
 
-    pub(crate) fn run_saved_voice_command(&self) -> anyhow::Result<Vec<wind_ipc::ShellExecRequest>> {
-        let expression = self.rt().config.voice_command().map(wind_cmdbar::command_source)
+    pub(crate) fn run_saved_voice_command(
+        &self,
+    ) -> anyhow::Result<Vec<wind_ipc::ShellExecRequest>> {
+        let expression = self
+            .rt()
+            .config
+            .voice_command()
+            .map(wind_cmdbar::command_source)
             .ok_or_else(|| anyhow::anyhow!("请先填写并保存语音运行命令。"))?;
-        let mut services = self.cmdbar_services.get()
-            .ok_or_else(|| anyhow::anyhow!("输入服务未准备好。"))?.clone();
+        let mut services = self
+            .cmdbar_services
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("输入服务未准备好。"))?
+            .clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let launcher = Arc::new(CoordProc {
             coord: self.self_weak.get().cloned().unwrap_or_default(),
@@ -108,7 +120,12 @@ impl Coordinator {
         Ok(requests)
     }
 
-    fn run_command_with_services(&self, src: &str, input: &str, services: &Services) -> Result<(), String> {
+    fn run_command_with_services(
+        &self,
+        src: &str,
+        input: &str,
+        services: &Services,
+    ) -> Result<(), String> {
         let (front_app, front_title, front_sel) = self.front_ctx_snapshot();
         let ctx = CmdbarCtx {
             input: input.to_string(),
@@ -455,10 +472,19 @@ struct CoordProc {
 
 impl CoordProc {
     fn capture(&self, target: &str, params: &str, cwd: &str, verb: &str, show: &str) -> bool {
-        let Some(requests) = &self.foreground_requests else { return false };
-        requests.lock().unwrap_or_else(|e| e.into_inner()).push(wind_ipc::ShellExecRequest {
-            target: target.into(), params: params.into(), cwd: cwd.into(), verb: verb.into(), show: show.into(),
-        });
+        let Some(requests) = &self.foreground_requests else {
+            return false;
+        };
+        requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(wind_ipc::ShellExecRequest {
+                target: target.into(),
+                params: params.into(),
+                cwd: cwd.into(),
+                verb: verb.into(),
+                show: show.into(),
+            });
         true
     }
 }
@@ -467,7 +493,9 @@ impl ProcessRunner for CoordProc {
     fn run(&self, spec: &ProcSpawn<'_>) -> anyhow::Result<()> {
         let dir = resolve_workdir("proc.run", spec.cmd, spec.cwd);
         let params = shell_quote_args(spec.args);
-        if self.capture(spec.cmd, &params, &dir, spec.verb, spec.show) { return Ok(()); }
+        if self.capture(spec.cmd, &params, &dir, spec.verb, spec.show) {
+            return Ok(());
+        }
         // macOS：进程内直接 spawn（无需 IPC 转 TSF）；其它平台经 push_shell_exec 借前台权限。
         #[cfg(ext_presenter)]
         {
@@ -882,15 +910,29 @@ fn shell_quote_args(args: &[String]) -> String {
 #[cfg(all(test, windows))]
 #[test]
 fn shell_quote_args_round_trip_windows_argv() {
-    use windows::Win32::{Foundation::{HLOCAL, LocalFree}, UI::Shell::CommandLineToArgvW};
-    let args = ["", "a\tb", "C:\\a b\\", "a\\\\\"b", "中文", "a\\", "a \\\"b\\\\"].map(str::to_owned);
+    use windows::Win32::{
+        Foundation::{HLOCAL, LocalFree},
+        UI::Shell::CommandLineToArgvW,
+    };
+    let args = [
+        "",
+        "a\tb",
+        "C:\\a b\\",
+        "a\\\\\"b",
+        "中文",
+        "a\\",
+        "a \\\"b\\\\",
+    ]
+    .map(str::to_owned);
     let line = windows::core::HSTRING::from(format!("ignored.exe {}", shell_quote_args(&args)));
     let mut len = 0;
     let got = unsafe {
         let argv = CommandLineToArgvW(&line, &mut len);
         assert!(!argv.is_null());
-        let decoded = std::slice::from_raw_parts(argv, len as usize).iter()
-            .map(|p| p.to_string().unwrap()).collect::<Vec<_>>();
+        let decoded = std::slice::from_raw_parts(argv, len as usize)
+            .iter()
+            .map(|p| p.to_string().unwrap())
+            .collect::<Vec<_>>();
         let _ = LocalFree(HLOCAL(argv.cast()));
         decoded
     };
@@ -1030,7 +1072,9 @@ fn home_dir() -> Option<std::path::PathBuf> {
 impl UrlOpener for CoordProc {
     fn open(&self, target: &str) -> anyhow::Result<()> {
         let dir = resolve_workdir("open", target, "");
-        if self.capture(target, "", &dir, "", "") { return Ok(()); }
+        if self.capture(target, "", &dir, "", "") {
+            return Ok(());
+        }
         // macOS：进程内经 `open` CLI 拉起（无需 IPC 转 TSF）；其它平台经 push_shell_exec。
         #[cfg(ext_presenter)]
         {
