@@ -4649,6 +4649,7 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "url",
+ "wind-cmdbar",
  "wind-config",
  "wind-hook",
  "wind-ipc",

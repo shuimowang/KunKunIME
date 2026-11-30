@@ -576,6 +576,15 @@ fn web_data_dispatch<H: WebDataRpc + ?Sized>(
         "freq.delete" => h.web_freq_delete(params),
         "freq.clear" => h.web_freq_clear(params),
 
+        "voice.test" => {
+            anyhow::ensure!(
+                params.as_object().is_some_and(|p| p.is_empty()),
+                "语音试说只使用已保存的运行命令，无需传入参数。"
+            );
+            h.test_voice_input()?;
+            Ok(json!({ "started": true }))
+        }
+
         // ── mailSuffix.* / urlHistory.*（补全学习数据）──
         // 两组共用一份实现，只差 `CompletionKind`：存储层本就是一张表两个分区，
         // RPC 再各写一遍等于把「同形态」这件事在第三处重新论证一遍。
@@ -5255,6 +5264,17 @@ outside: rare
         let store = Arc::new(Store::open(&path).unwrap());
         let data = charsets_data_dir(tag);
         Coordinator::new_headless_with_store(Config::default(), Some(&data), store)
+    }
+
+    #[test]
+    fn voice_test_uses_only_an_existing_saved_command() {
+        let c = coord("voice_test");
+        let missing = c.web_data_rpc("voice.test", &json!({})).unwrap_err();
+        assert!(missing.to_string().contains("运行命令"));
+        let unexpected = c
+            .web_data_rpc("voice.test", &json!({"command": "anything"}))
+            .unwrap_err();
+        assert!(unexpected.to_string().contains("无需传入参数"));
     }
 
     #[test]

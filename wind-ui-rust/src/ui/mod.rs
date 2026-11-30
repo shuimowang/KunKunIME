@@ -737,6 +737,7 @@ pub struct Element {
     clip_children: bool,
     scroll_axis: crate::spec::ScrollAxis,
     click: Option<ClickFn>,
+    focus_gain: Option<ClickFn>,
     blur: Option<ClickFn>,
     on_drop: Option<DropFn>,
     /// 滚动容器的跟随底部 / 头部锚定 / 边缘回调（见 [`Element::stick_to_bottom`] 等）。
@@ -799,6 +800,7 @@ impl Element {
             clip_children: false,
             scroll_axis: crate::spec::ScrollAxis::Vertical,
             click: None,
+            focus_gain: None,
             blur: None,
             on_drop: None,
             scroll_ext: None,
@@ -1061,6 +1063,13 @@ impl Element {
     /// 不必防「旧框的失焦把新框刚进入的状态清掉」。按下就动作的控件则相反。
     pub fn on_blur(mut self, f: impl FnMut(&mut EventCtx) + 'static) -> Self {
         self.blur = Some(Box::new(f));
+        self
+    }
+
+    /// 当用户通过点击或键盘导航把焦点移入此控件时执行一次。
+    /// 再次点击已聚焦的控件、窗口重新激活和布局期间的自动聚焦均不会触发。
+    pub fn on_focus(mut self, f: impl FnMut(&mut EventCtx) + 'static) -> Self {
+        self.focus_gain = Some(Box::new(f));
         self
     }
 
@@ -5388,6 +5397,7 @@ impl Element {
             on_drop: self.on_drop,
             context_menu: self.context_menu,
             on_blur: self.blur,
+            on_focus: self.focus_gain,
             window_drag: self.window_drag,
             autofocus: self.autofocus,
             focus_when,

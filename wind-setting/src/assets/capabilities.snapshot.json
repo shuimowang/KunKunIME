@@ -1872,6 +1872,15 @@
     },
     {
       "default": {},
+      "key": "keys.voice_input",
+      "type": "map",
+      "values": [
+        "command",
+        "bindings"
+      ]
+    },
+    {
+      "default": {},
       "key": "keys.session_actions",
       "type": "map"
     },

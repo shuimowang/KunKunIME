@@ -125,6 +125,8 @@ fn drain_clamped<T>(v: &RefCell<Vec<T>>, r: (usize, usize)) {
 #[derive(Default)]
 pub struct FieldRegistry {
     generation: Cell<u64>,
+    #[cfg(windows)]
+    pub(crate) voice_command_editor: Cell<Option<crate::pages::voice::CommandEditor>>,
     /// 保存时把各 Signal 值写回 Config。
     pub writers: RefCell<Vec<FieldWriter>>,
     /// key → 当前值取值器（供 enabled_when 联动）。
@@ -257,6 +259,8 @@ impl FieldRegistry {
     /// 这条前提以前由「主窗等于进程」免费保证着（`shell::build` 一辈子只跑一次），
     /// 主窗改成可重建之后就得显式维护了。
     pub fn reset(&self) {
+        #[cfg(windows)]
+        self.voice_command_editor.set(None);
         self.generation.set(self.generation.get().wrapping_add(1));
         self.writers.borrow_mut().clear();
         self.getters.borrow_mut().clear();

@@ -226,6 +226,16 @@ pub fn call_core(method: &str, params: &Value) -> Result<Value, String> {
     call_core_within(method, params, timeout_for(method))
 }
 
+#[cfg(windows)]
+pub(crate) fn run_voice_test() -> Result<(), String> {
+    let reply = call_core("voice.test", &json!({}))?;
+    if reply["started"] == true {
+        Ok(())
+    } else {
+        Err("输入服务未能启动语音命令。".to_owned())
+    }
+}
+
 /// 同 [`call_core`]，但由调用方给超时。用于建窗前那类「拿不到就先用默认值」的调用：
 /// core 管道在、却正忙（登录后冷加载词库）时，不该让窗口等满 5 秒才出来。
 pub fn call_core_within(
@@ -2918,6 +2928,7 @@ pub(crate) fn mock_reply(method: &str, params: &Value) -> Value {
             "keptShared": [],
             "schemaIds": ["demo"]
         }),
+        "voice.test" => json!({ "started": true }),
         // 配置片段导入（core 契约：previewPatch 只读逐条校验，current 缺席=未设置；
         // applyPatch 全部合法才落盘，逐键错误时整体为 RPC error）。
         // Map 键（key_actions）刻意给一条：预览逐**条目**报告、显示键为

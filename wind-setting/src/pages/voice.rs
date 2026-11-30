@@ -34,12 +34,73 @@ fn summary(st: &AppState) -> String {
     }
 }
 
+/// Window-local editing state. Stage only complete expressions, also when the
+/// user closes the window without first leaving a focused text input.
+#[derive(Clone, Copy)]
+pub(crate) struct CommandEditor {
+    text: Signal<String>,
+    saved: Signal<String>,
+    error: Signal<String>,
+}
+
+impl CommandEditor {
+    pub(crate) fn stage(self, state: &AppState) -> Result<(), String> {
+        let text = self.text.get();
+        if text == self.saved.get() {
+            return Ok(());
+        }
+        let current = voice_binding::command(state);
+        let result = if current != self.saved.get() && current != text {
+            Err("运行命令已在其他设置中更改，请先点「撤销更改」读取最新值。".into())
+        } else {
+            voice_binding::set_command(state, &text)
+        };
+        self.error
+            .set(result.as_ref().err().cloned().unwrap_or_default());
+        result?;
+        let normalized = voice_binding::command(state);
+        self.text.set(normalized.clone());
+        self.saved.set(normalized);
+        Ok(())
+    }
+
+    fn commit(self, state: &mut AppState) -> Result<(), String> {
+        self.stage(state)?;
+        if !state.schema_mgr.key_actions_loaded.get() || !state.flush_autosave() {
+            let message = "运行命令未保存，请检查与输入服务的连接。".to_owned();
+            self.error.set(message.clone());
+            return Err(message);
+        }
+        self.error.set(String::new());
+        Ok(())
+    }
+}
+
 pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
+    voice_binding::register(&app.borrow());
     let status = signal(summary(&app.borrow()));
+    let command_text = signal(voice_binding::command(&app.borrow()));
+    let saved_command = signal(command_text.get());
+    let command_error = signal(String::new());
+    let editor = CommandEditor {
+        text: command_text,
+        saved: saved_command,
+        error: command_error,
+    };
+    app.borrow().fields.voice_command_editor.set(Some(editor));
     let (watch, refresh) = (app.clone(), app.clone());
     let sync = reactive_effect(
         move || voice_binding::revision(&watch.borrow()),
-        move || status.set(summary(&refresh.borrow())),
+        move || {
+            let model = refresh.borrow();
+            status.set(summary(&model));
+            let command = voice_binding::command(&model);
+            if command != saved_command.get() && command_text.get() == saved_command.get() {
+                command_text.set(command.clone());
+                saved_command.set(command);
+                command_error.set(String::new());
+            }
+        },
     );
     let editing = signal(false);
     let draft = signal(String::new());
@@ -129,25 +190,85 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
         .child(setting_row_desc_signal("语音触发键", status, menu))
         .child(custom);
 
-    let about = Element::col().width_match().padding_xy(0, 8).spacing(4)
-        .child(Element::label("Quicker 在线语音识别").font_size(14.0))
-        .child(note("需要 Quicker 2.3.51 或更新版本，以及支持 voice 参数的「困困输入法」动作。首次使用时，Quicker 会提示登录并授权上传录音。"))
-        .child(note("要调整停顿时长，可在该动作的「语音输入」分支中编辑「录制声音/语音识别」步骤。"));
+    let enter = app.clone();
+    let commit = move || editor.commit(&mut enter.borrow_mut());
+    let leave_editor = commit.clone();
+    let save_button = commit.clone();
+    let revert = app.clone();
+    let can_edit = state.schema_mgr.key_actions_loaded.clone();
+    let command_row = Element::col()
+        .width_match()
+        .spacing(6)
+        .padding_xy(0, 8)
+        .child(
+            Element::row()
+                .width_match()
+                .cross(Align::Center)
+                .child(Element::label("运行命令").font_size(14.0).weight(1.0))
+                .child(
+                    Element::button("撤销更改")
+                        .small()
+                        .outline_soft()
+                        .visible_when(move || {
+                            !command_error.get().is_empty() && command_text.get() != saved_command.get()
+                        })
+                        .on_click(move |_| {
+                            let value = voice_binding::command(&revert.borrow());
+                            command_text.set(value.clone());
+                            saved_command.set(value);
+                            command_error.set(String::new());
+                        }),
+                )
+                .child(
+                    Element::button("保存命令")
+                        .small()
+                        .outline_soft()
+                        .enabled_when(move || {
+                            command_text.get() != saved_command.get()
+                                || !command_error.get().is_empty()
+                        })
+                        .on_click(move |_| {
+                            let _ = save_button();
+                        }),
+                ),
+        )
+        .child(
+            Element::text_input(command_text, r#"例如 proc.run("程序路径", "参数")"#)
+                .width_match()
+                .multiline()
+                .wrap(true)
+                .height(66)
+                .enabled_when(move || can_edit.get())
+                .on_commit(move |_| {
+                    let _ = leave_editor();
+                }),
+        )
+        .child(
+            Element::label_signal(command_error)
+                .width_match()
+                .fg_role(Role::Danger)
+                .visible_when(move || !command_error.get().is_empty()),
+        );
 
     let sample = signal(String::new());
     let practice = Element::col()
         .width_match()
         .spacing(8)
         .padding_xy(0, 8)
-        .child(note(
-            "切到困困输入法，点下面的输入框，再按触发键说话。停顿后，识别文字会填入框内。",
-        ))
+        .child(note("焦点进入输入框时，会执行上面的命令一次。"))
         .child(
-            Element::text_input(sample, "点这里，试说一句话…")
+            Element::text_input(sample, "点这里开始试说…")
                 .width_match()
                 .multiline()
                 .wrap(true)
-                .height(84),
+                .height(84)
+                .on_focus(move |ctx| {
+                    if commit().is_ok() {
+                        if let Err(message) = crate::rpc::run_voice_test() {
+                            ctx.toast_err(message);
+                        }
+                    }
+                }),
         )
         .child(
             Element::row().child(
@@ -164,7 +285,7 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
             .width_match()
             .spacing(18)
             .child(crate::search::anchor::wrap(
-                section("语音输入", vec![key_row, about]),
+                section("语音输入", vec![key_row, command_row]),
                 "voice:settings",
                 state.jump,
             ))
@@ -178,4 +299,31 @@ fn note(text: &str) -> Element {
         .width_match()
         .font_size(12.5)
         .fg_role(Role::TextMuted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_with_a_focused_command_stages_the_edit_and_keeps_invalid_drafts_open() {
+        let mut state = AppState::empty();
+        voice_binding::register(&state);
+        state.schema_mgr.key_actions_loaded.set(true);
+        let editor = CommandEditor {
+            text: signal("proc.run(".to_owned()),
+            saved: signal(voice_binding::command(&state)),
+            error: signal(String::new()),
+        };
+        state.fields.voice_command_editor.set(Some(editor));
+        assert!(!crate::finish_settings_close(&mut state));
+        assert!(!editor.error.get().is_empty());
+        assert_eq!(voice_binding::command(&state), editor.saved.get());
+
+        let valid = r#"proc.run("C:/voice-test/app.exe", "dictate")"#;
+        editor.text.set(valid.into());
+        assert!(crate::finish_settings_close(&mut state));
+        assert_eq!(voice_binding::command(&state), valid);
+        assert_eq!(editor.saved.get(), valid);
+    }
 }

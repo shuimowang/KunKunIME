@@ -28,6 +28,15 @@ pub use funcs::action::validate_toast_args;
 pub use funcs::value::generate_uuid;
 pub use lint::{Hint, lint_parsed, lint_phrase};
 pub use parser::{contains_marker_call, parse};
+
+/// A settings/toolbar command may be a bare action or an explicit command phrase.
+pub fn command_source(action: &str) -> String {
+    if action.starts_with("$CC(") {
+        action.to_string()
+    } else {
+        format!("$CC(\"\", {action})")
+    }
+}
 pub use phrase::{PhraseEval, evaluate_phrase, is_cmdbar_grammar, run_actions};
 pub use registry::{Category, FuncSpec, Registry, default_registry};
 pub use services::{

@@ -3300,7 +3300,7 @@ impl UiHost {
             };
         }
         if let Some((old, new)) = blurred {
-            repaint |= self.notify_blur(old, new, focus_from);
+            repaint |= self.notify_user_focus_change(old, new, focus_from);
         }
         (repaint, damage, consumed)
     }

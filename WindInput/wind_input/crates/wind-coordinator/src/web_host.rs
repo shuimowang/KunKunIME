@@ -29,6 +29,7 @@ pub trait WebDataHost {
     fn engine_mgr(&self) -> &EngineManager;
     fn user_store(&self) -> Option<&Arc<Store>>;
     fn email_suffix_presets(&self) -> Vec<String>;
+    fn test_voice_input(&self) -> anyhow::Result<()>;
     fn stat_collector(&self) -> Option<&StatCollector>;
     fn reverse_lookup(&self) -> &RwLock<ReverseLookup>;
     // 曾有 `themes_dir() -> Option<&Path>`（安装目录的 themes 根），已删：它只有一个
@@ -290,6 +291,15 @@ impl WebDataHost for Coordinator {
     }
     fn email_suffix_presets(&self) -> Vec<String> {
         self.rt().config.input.email.suffixes.clone()
+    }
+    fn test_voice_input(&self) -> anyhow::Result<()> {
+        let runtime = self.rt();
+        let expression = runtime
+            .config
+            .voice_command()
+            .ok_or_else(|| anyhow::anyhow!("请先填写并保存语音运行命令。"))?;
+        self.run_bound_command(expression);
+        Ok(())
     }
     fn add_word_context(&self) -> crate::handle_addword::AddWordContext {
         Coordinator::add_word_context(self)

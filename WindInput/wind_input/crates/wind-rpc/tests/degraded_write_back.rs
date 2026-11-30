@@ -212,5 +212,14 @@ fn degraded_section_blocks_map_write_back() {
         "无降级时设置端发来的整表须落盘，实际:\n{after}"
     );
 
+    // The second setting cannot be merged: simulate a user-stored value
+    // with the wrong shape. The first update must not reach disk either.
+    let invalid_leaf = "[ui.comment]\ntemplates = 1\n";
+    std::fs::write(&file, invalid_leaf).unwrap();
+    assert!(call(&state, "config.setItems", json!({"items": [
+        {"key": "keys.ctrl_space_toggle", "value": false},
+        {"key": "ui.comment.template.atomic_test", "value": "test"}
+    ]})).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid_leaf);
     let _ = std::fs::remove_dir_all(&tmp);
 }

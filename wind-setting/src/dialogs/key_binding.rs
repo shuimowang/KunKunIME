@@ -477,10 +477,6 @@ const COMMAND_LABEL_WIDTH: usize = 36;
 /// `command:` 值 → 「运行命令：<表达式>」（过长按显示宽度截断）。两张表共用。
 pub fn command_verb_label(value: &str) -> Option<String> {
     let expr = command_expr(value)?;
-    #[cfg(target_os = "windows")]
-    if crate::voice_binding::is_voice_command(value) {
-        return Some("语音输入（Quicker）".to_owned());
-    }
     Some(format!(
         "运行命令：{}",
         truncate_width(expr, COMMAND_LABEL_WIDTH)

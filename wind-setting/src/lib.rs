@@ -199,6 +199,15 @@ fn autosave_settings(app: &Rc<RefCell<state::AppState>>) {
 
 /// 标题栏、系统关闭和快捷键共用此路径。写入失败时留在设置页重试。
 fn finish_settings_close(st: &mut state::AppState) -> bool {
+    #[cfg(windows)]
+    if let Some(editor) = st.fields.voice_command_editor.get()
+        && let Err(message) = editor.stage(st)
+    {
+        st.return_to_settings();
+        st.tab.set(cli::page_to_index("voice").expect("Windows voice page"));
+        st.notify_err(message);
+        return false;
+    }
     if !st.flush_autosave() {
         st.return_to_settings();
         return false;
