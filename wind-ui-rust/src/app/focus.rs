@@ -2239,6 +2239,47 @@ mod tests {
     }
 
     #[test]
+    fn button_disabled_by_editor_blur_releases_pointer_capture_on_up() {
+        use crate::event::{MouseButton, PointerEvent, PointerKind};
+        use crate::geometry::Point;
+        use crate::platform::AppHandler;
+        use crate::render::PixmapTarget;
+        use crate::signal::signal;
+
+        let dirty = signal(true);
+        let saved_clicks = signal(0u32);
+        let entered = signal(0u32);
+        let app = App::new("t", 220, 150).content(Element::col()
+            .child(Element::text_input(signal(String::new()), "command").height(32).autofocus()
+                .on_blur(move |_| dirty.set(false)))
+            .child(Element::button("Save").width(160).height(32)
+                .enabled_when(move || dirty.get())
+                .on_click(move |_| saved_clicks.update(|n| *n += 1)))
+            .child(Element::text_input(signal(String::new()), "test").height(32)
+                .on_focus(move |_| entered.update(|n| *n += 1))));
+        let mut h = app.into_handler_for_test();
+        h.set_scale(1.0);
+        let mut pm = tiny_skia::Pixmap::new(220, 150).unwrap();
+        h.render(&mut PixmapTarget { pixmap: &mut pm }, Size::new(220, 150));
+        let point = |index: usize| {
+            let r = h.tree.abs_bounds(h.focus.order[index]);
+            Point::new(r.x + 8, r.y + 8)
+        };
+        let (save, sample) = (point(1), point(2));
+        let click = |h: &mut UiHost, pos| {
+            for kind in [PointerKind::Down, PointerKind::Up] {
+                h.on_pointer(PointerEvent::single(kind, pos, MouseButton::Left));
+            }
+        };
+        click(&mut h, save);
+        assert!(!dirty.get());
+        assert_eq!(saved_clicks.get(), 0);
+        assert!(!h.capture_active());
+        click(&mut h, sample);
+        assert_eq!(entered.get(), 1);
+    }
+
+    #[test]
     fn text_focus_runs_once_per_user_entry_and_ignores_window_reactivation() {
         use crate::event::{MouseButton, PointerEvent, PointerKind};
         use crate::geometry::Point;

@@ -17,7 +17,7 @@
 use crate::coordinator::Coordinator;
 use chrono::{DateTime, Local};
 use std::process::Command;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use tracing::warn;
 use wind_cmdbar::{
     CliSpawn, ClipboardService, ConfigService, DictService, EvalContext, ImeController,
@@ -44,8 +44,9 @@ impl Coordinator {
         svc.ime = Some(Arc::new(CoordIme(weak.clone())));
         svc.dict = Some(Arc::new(CoordDict(weak.clone())));
         // 无需 coordinator 回调的能力：进程启动、打开 URL/文件、写剪贴板（纯平台/std）。
-        svc.proc = Some(Arc::new(CoordProc(weak.clone())));
-        svc.open = Some(Arc::new(CoordOpener(weak.clone())));
+        let launcher = Arc::new(CoordProc { coord: weak.clone(), foreground_requests: None });
+        svc.proc = Some(launcher.clone());
+        svc.open = Some(launcher);
         svc.clip = Some(Arc::new(SysClip(weak.clone())));
         // 按键合成：macOS 服务进程（LaunchAgent）无辅助功能授权无法 post CGEvent，改推 IPC 帧
         // 给 .app 侧 KeySynthesizer 合成（见 handle_cmdbar_macos）；其它平台进程内 SendInput/CGEvent。
@@ -78,6 +79,36 @@ impl Coordinator {
         let Some(services) = self.cmdbar_services.get() else {
             return;
         };
+        if let Err(error) = self.run_command_with_services(src, input, services) {
+            self.show_command_error(&error);
+        }
+    }
+
+    pub(crate) fn run_saved_voice_command(&self) -> anyhow::Result<Vec<wind_ipc::ShellExecRequest>> {
+        let expression = self.rt().config.voice_command().map(wind_cmdbar::command_source)
+            .ok_or_else(|| anyhow::anyhow!("请先填写并保存语音运行命令。"))?;
+        let mut services = self.cmdbar_services.get()
+            .ok_or_else(|| anyhow::anyhow!("输入服务未准备好。"))?.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let launcher = Arc::new(CoordProc {
+            coord: self.self_weak.get().cloned().unwrap_or_default(),
+            foreground_requests: Some(requests.clone()),
+        });
+        services.proc = Some(launcher.clone());
+        services.open = Some(launcher);
+        let result = self.run_command_with_services(&expression, "", &services);
+        let requests = std::mem::take(&mut *requests.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Err(error) = result {
+            if requests.is_empty() {
+                anyhow::bail!("{error}");
+            }
+            // Successful launches that preceded a failed action must still be delivered.
+            self.show_command_error(&error);
+        }
+        Ok(requests)
+    }
+
+    fn run_command_with_services(&self, src: &str, input: &str, services: &Services) -> Result<(), String> {
         let (front_app, front_title, front_sel) = self.front_ctx_snapshot();
         let ctx = CmdbarCtx {
             input: input.to_string(),
@@ -96,11 +127,10 @@ impl Coordinator {
                 actions, on_error, ..
             }) => (actions, on_error),
             // $SS 数组的动作在各元素自身选中时执行，整组选中不跑动作。
-            Ok(wind_cmdbar::PhraseEval::Array(_)) => return,
+            Ok(wind_cmdbar::PhraseEval::Array(_)) => return Ok(()),
             Err(e) => {
                 warn!("cmdbar 命令求值失败 ({:?}): {}", src, e);
-                self.show_command_error(&e.to_string());
-                return;
+                return Err(e.to_string());
             }
         };
         let mut text_pending = false;
@@ -152,9 +182,7 @@ impl Coordinator {
                 break;
             }
         }
-        if let Some(msg) = first_err {
-            self.show_command_error(&msg);
-        }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// 弹一条桌面提示。`ui.toast` 短语函数与 RPC `ui.toast`（CLI / 外部脚本）的共同落点。
@@ -420,15 +448,29 @@ impl DictService for CoordDict {
 }
 
 /// 进程启动：proc.run 经 TSF 侧执行（前台权限）；proc.shell 仍走本地 shell。
-struct CoordProc(Weak<Coordinator>);
+struct CoordProc {
+    coord: Weak<Coordinator>,
+    foreground_requests: Option<Arc<Mutex<Vec<wind_ipc::ShellExecRequest>>>>,
+}
+
+impl CoordProc {
+    fn capture(&self, target: &str, params: &str, cwd: &str, verb: &str, show: &str) -> bool {
+        let Some(requests) = &self.foreground_requests else { return false };
+        requests.lock().unwrap_or_else(|e| e.into_inner()).push(wind_ipc::ShellExecRequest {
+            target: target.into(), params: params.into(), cwd: cwd.into(), verb: verb.into(), show: show.into(),
+        });
+        true
+    }
+}
 
 impl ProcessRunner for CoordProc {
     fn run(&self, spec: &ProcSpawn<'_>) -> anyhow::Result<()> {
         let dir = resolve_workdir("proc.run", spec.cmd, spec.cwd);
+        let params = shell_quote_args(spec.args);
+        if self.capture(spec.cmd, &params, &dir, spec.verb, spec.show) { return Ok(()); }
         // macOS：进程内直接 spawn（无需 IPC 转 TSF）；其它平台经 push_shell_exec 借前台权限。
         #[cfg(ext_presenter)]
         {
-            let _ = &self.0;
             // verb/show 是 ShellExecuteW 的概念，本平台没有对应物。**必须留 WARN**：
             // 词条能跨机器走，用户在 macOS 上写了 verb="runas" 却什么都不发生时，
             // 日志是唯一能说明「被忽略了」而不是「没生效」的线索。
@@ -442,10 +484,10 @@ impl ProcessRunner for CoordProc {
         }
         #[cfg(not(ext_presenter))]
         {
-            match self.0.upgrade() {
+            match self.coord.upgrade() {
                 Some(c) => c.push_shell_exec(
                     spec.cmd,
-                    &shell_quote_args(spec.args),
+                    &params,
                     &dir,
                     spec.verb,
                     spec.show,
@@ -480,7 +522,7 @@ impl ProcessRunner for CoordProc {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let child = cmd.spawn()?;
-        let coord = self.0.clone();
+        let coord = self.coord.clone();
         let mode = spec.toast.to_string();
         let ok_text = spec.ok_text.to_string();
         let wait = std::time::Duration::from_millis(spec.wait_ms);
@@ -807,20 +849,52 @@ impl ConfigService for CoordConfig {
     }
 }
 
-/// 将 argv 列表拼成 ShellExecuteW lpParameters 字符串，含空格/引号的参数加双引号。
-/// 仅非 macOS（经 push_shell_exec 转 TSF 侧 ShellExecuteW）路径使用。
-#[cfg(not(ext_presenter))]
+/// Encode argv for ShellExecuteW / CommandLineToArgvW; the executable itself
+/// is passed separately. A run of slashes is doubled only next to a quote.
 fn shell_quote_args(args: &[String]) -> String {
-    args.iter()
-        .map(|a| {
-            if a.contains(' ') || a.contains('"') {
-                format!("\"{}\"", a.replace('"', "\\\""))
+    let mut params = String::new();
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            params.push(' ');
+        }
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+            params.push_str(arg);
+            continue;
+        }
+        params.push('"');
+        let mut slashes = 0;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                slashes += 1;
             } else {
-                a.clone()
+                let count = if ch == '"' { 2 * slashes + 1 } else { slashes };
+                params.extend(std::iter::repeat_n('\\', count));
+                params.push(ch);
+                slashes = 0;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        }
+        params.extend(std::iter::repeat_n('\\', 2 * slashes));
+        params.push('"');
+    }
+    params
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn shell_quote_args_round_trip_windows_argv() {
+    use windows::Win32::{Foundation::{HLOCAL, LocalFree}, UI::Shell::CommandLineToArgvW};
+    let args = ["", "a\tb", "C:\\a b\\", "a\\\\\"b", "中文", "a\\", "a \\\"b\\\\"].map(str::to_owned);
+    let line = windows::core::HSTRING::from(format!("ignored.exe {}", shell_quote_args(&args)));
+    let mut len = 0;
+    let got = unsafe {
+        let argv = CommandLineToArgvW(&line, &mut len);
+        assert!(!argv.is_null());
+        let decoded = std::slice::from_raw_parts(argv, len as usize).iter()
+            .map(|p| p.to_string().unwrap()).collect::<Vec<_>>();
+        let _ = LocalFree(HLOCAL(argv.cast()));
+        decoded
+    };
+    assert_eq!(&got[1..], &args);
 }
 
 #[cfg(windows)]
@@ -953,22 +1027,20 @@ fn home_dir() -> Option<std::path::PathBuf> {
 }
 
 /// 打开 URL / 程序 / 文件：经 TSF 侧 ShellExecuteW 在前台应用进程中执行。
-struct CoordOpener(Weak<Coordinator>);
-
-impl UrlOpener for CoordOpener {
+impl UrlOpener for CoordProc {
     fn open(&self, target: &str) -> anyhow::Result<()> {
+        let dir = resolve_workdir("open", target, "");
+        if self.capture(target, "", &dir, "", "") { return Ok(()); }
         // macOS：进程内经 `open` CLI 拉起（无需 IPC 转 TSF）；其它平台经 push_shell_exec。
         #[cfg(ext_presenter)]
         {
-            let _ = &self.0;
             crate::handle_cmdbar_macos::open_native(target)
         }
         #[cfg(not(ext_presenter))]
         {
             // open 的 target 可能是 URL、文档或程序：同一套默认策略——是本地文件
             // 就落到它所在目录，否则主目录，总之不继承宿主应用的当前目录。
-            let dir = resolve_workdir("open", target, "");
-            match self.0.upgrade() {
+            match self.coord.upgrade() {
                 // open 不暴露 verb/show：它的语义就是"按系统默认方式打开"，
                 // 需要指定动词或窗口状态时用 proc.run。
                 Some(c) => c.push_shell_exec(target, "", &dir, "", ""),

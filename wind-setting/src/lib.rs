@@ -74,6 +74,8 @@ mod user_dir;
 mod user_hide;
 #[cfg(target_os = "windows")]
 mod voice_binding;
+#[cfg(windows)]
+mod voice_launch;
 mod weight;
 mod widgets;
 mod wizard;

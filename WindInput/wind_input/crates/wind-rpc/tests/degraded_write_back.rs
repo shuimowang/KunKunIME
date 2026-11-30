@@ -212,6 +212,19 @@ fn degraded_section_blocks_map_write_back() {
         "无降级时设置端发来的整表须落盘，实际:\n{after}"
     );
 
+    // A saved voice command is usable with no shortcut, including after a
+    // fresh config read. Removing the last legacy shortcut must not lose it.
+    let expression = r#"proc.run("D:/Voice Tools/MySpeech.exe", "--dictate")"#;
+    let out = call(&state, "config.setItems", json!({"items": [
+        {"key":"keys.voice_input","value":{"command":expression,"bindings":[]}},
+        {"key":"keys.key_actions","value":{}}
+    ]})).unwrap();
+    assert_eq!(out["applied"], 2);
+    let reloaded = wind_config::Config::load(Some(&data)).unwrap();
+    assert_eq!(reloaded.voice_command(), Some(expression));
+    assert!(reloaded.keys.voice_input.bindings.is_empty());
+    assert!(!reloaded.keys.key_actions.contains_key("rctrl"));
+
     // The second setting cannot be merged: simulate a user-stored value
     // with the wrong shape. The first update must not reach disk either.
     let invalid_leaf = "[ui.comment]\ntemplates = 1\n";

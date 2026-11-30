@@ -581,8 +581,7 @@ fn web_data_dispatch<H: WebDataRpc + ?Sized>(
                 params.as_object().is_some_and(|p| p.is_empty()),
                 "语音试说只使用已保存的运行命令，无需传入参数。"
             );
-            h.test_voice_input()?;
-            Ok(json!({ "started": true }))
+            Ok(json!({ "started": true, "shellExec": h.test_voice_input()? }))
         }
 
         // ── mailSuffix.* / urlHistory.*（补全学习数据）──
@@ -5275,6 +5274,23 @@ outside: rare
             .web_data_rpc("voice.test", &json!({"command": "anything"}))
             .unwrap_err();
         assert!(unexpected.to_string().contains("无需传入参数"));
+
+        let mut cfg = Config::default();
+        cfg.keys.voice_input.command = Some(r#"proc.run("voice-test.exe", "an argument", verb="open", show="hidden"), open("https://voice.invalid/")"#.to_string());
+        // No TSF client or real launcher exists here: a successful result has
+        // to contain the actual launch arguments, in order, for the requester.
+        let c = Coordinator::new_headless(cfg, None);
+        let reply = c.web_data_rpc("voice.test", &json!({})).unwrap();
+        let launches = reply["shellExec"].as_array().unwrap();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0]["target"], "voice-test.exe");
+        assert_eq!(launches[0]["params"], "\"an argument\"");
+        assert!(launches[0]["cwd"].is_string());
+        assert_eq!(launches[0]["verb"], "open");
+        assert_eq!(launches[0]["show"], "hidden");
+        assert_eq!(launches[1]["target"], "https://voice.invalid/");
+        assert_eq!(launches[1]["params"], "");
+        assert_eq!(c.web_data_rpc("voice.test", &json!({})).unwrap(), reply);
     }
 
     #[test]

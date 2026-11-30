@@ -196,6 +196,7 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
     let save_button = commit.clone();
     let revert = app.clone();
     let can_edit = state.schema_mgr.key_actions_loaded.clone();
+    let can_save = can_edit.clone();
     let command_row = Element::col()
         .width_match()
         .spacing(6)
@@ -210,7 +211,8 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                         .small()
                         .outline_soft()
                         .visible_when(move || {
-                            !command_error.get().is_empty() && command_text.get() != saved_command.get()
+                            !command_error.get().is_empty()
+                                && command_text.get() != saved_command.get()
                         })
                         .on_click(move |_| {
                             let value = voice_binding::command(&revert.borrow());
@@ -223,10 +225,7 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                     Element::button("保存命令")
                         .small()
                         .outline_soft()
-                        .enabled_when(move || {
-                            command_text.get() != saved_command.get()
-                                || !command_error.get().is_empty()
-                        })
+                        .enabled_when(move || can_save.get())
                         .on_click(move |_| {
                             let _ = save_button();
                         }),
@@ -251,6 +250,8 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
         );
 
     let sample = signal(String::new());
+    let tasks = state.net.clone();
+    let window = Rc::downgrade(app);
     let practice = Element::col()
         .width_match()
         .spacing(8)
@@ -262,11 +263,23 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                 .multiline()
                 .wrap(true)
                 .height(84)
-                .on_focus(move |ctx| {
+                .on_focus(move |_| {
                     if commit().is_ok() {
-                        if let Err(message) = crate::rpc::run_voice_test() {
-                            ctx.toast_err(message);
-                        }
+                        let window = window.clone();
+                        tasks.spawn(
+                            |_| crate::rpc::run_voice_test(),
+                            move |result| {
+                                let Some(app) = window.upgrade() else { return };
+                                let state = app.borrow();
+                                if !state.main_window_closed.get() {
+                                    if let Err(error) =
+                                        result.unwrap_or_else(|| Err("执行语音命令失败。".into()))
+                                    {
+                                        state.notify_err(error);
+                                    }
+                                }
+                            },
+                        );
                     }
                 }),
         )

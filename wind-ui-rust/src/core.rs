@@ -4832,6 +4832,28 @@ impl Tree {
         // 让同一次分发里的菜单构建读到正确值。
         crate::event::set_pointer_mods(ev.mods);
 
+        // A blur handler can disable the button which just captured the pointer.
+        // That button will never receive Up through the normal enabled-node filter.
+        // Cancel the gesture without passing its release to some other control.
+        if ev.kind == PointerKind::Up && ev.button == MouseButton::Left {
+            if let Some(id) = *capture {
+                let available = self.ancestor_chain(id).iter().all(|&p| {
+                    self.get(p).is_some_and(|n| n.own_enabled() && n.effective_visible())
+                });
+                if !available {
+                    if let Some(n) = self.get_mut(id) {
+                        n.widget.reset_interaction();
+                    }
+                    *capture = None;
+                    *hover = None;
+                    res.repaint = true;
+                    res.damage = DamageReq::Full;
+                    res.consumed = true;
+                    return res;
+                }
+            }
+        }
+
         // 轻量关闭：浮层外按下即收起。**在主事件之前**做，这样同一次按下里「关掉旧
         // 浮层」与「命中新控件」都能发生（点 A 的面板外的 B 按钮，面板收起且 B 被按到）。
         // 关闭改变显隐 → 无法局部化，直接升整窗。
