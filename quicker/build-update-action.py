@@ -1,4 +1,4 @@
-"""Embed the Windows update code into an exported KunKunIME Quicker action."""
+"""Build the Windows launcher and voice entry in an exported KunKunIME Quicker action."""
 
 import argparse
 import json
@@ -9,6 +9,7 @@ DIRECTORY = Path(__file__).resolve().parent
 SHARED_ID = "97a34a52-d2fd-4505-ab9b-0961e7718c53"
 SUBPROGRAM = "定位或准备困困输入法"
 CHECK_NOTE = "检查 Windows 正式版"
+VOICE_CONDITION = '{quicker_in_param} == "voice"'
 
 
 def variable(key, *, is_input=False, is_output=False):
@@ -32,6 +33,51 @@ def branch(note, expression, steps):
     node = step("simpleIf", note, {"condition": "$=" + expression})
     node["IfSteps"] = steps
     return node
+
+
+def ensure_voice_input(action):
+    payload = action["OperationPayload"]
+    steps = payload["Steps"]
+    voice_entries = [i for i, item in enumerate(steps)
+                     if item.get("InputParams", {}).get("condition", {}).get("Value") == "$=" + VOICE_CONDITION]
+    if voice_entries and voice_entries != [0]:
+        raise ValueError("The voice branch must occur once, before checking for an installation.")
+    if not voice_entries:
+        fields = [("voiceText", "识别原文", 0), ("voiceStartWindow", "开始录音时的前台窗口", 1),
+                  ("voiceEndWindow", "填入文字前的前台窗口", 1)]
+        existing = {v["Key"] for v in payload["Variables"]}
+        for key, label, kind in fields:
+            if key in existing:
+                raise ValueError(f"The existing variable {key} is not part of the voice branch.")
+            payload["Variables"].append(dict(variable(key), Desc=label, Type=kind,
+                                             DefaultValue="0" if kind else ""))
+
+        def foreground(note, output):
+            return step("getWindowTitle", note, {"which": "foreground", "stopIfFail": "1"}, {"handle": output})
+
+        paste = step("outputText", "将识别原文填入当前输入框", {
+            "content": "$={voiceText}", "method": "paste", "appendReturn": "0", "stopIfFail": "1",
+            "delayBeforePaste": "0", "delayAfterPaste": "10"})
+        target = step("if", "只向开始录音的窗口填入文字", {
+            "condition": "$={voiceStartWindow} != 0 && {voiceStartWindow} == {voiceEndWindow}"})
+        target["IfSteps"] = [paste]
+        target["ElseSteps"] = [step("notify", "窗口已切换时提示用户", {
+            "type": "Info", "title": "困困输入法", "msg": "录音期间切换了窗口，本次语音已取消。"})]
+        output = branch("有识别文字时再填入", "!string.IsNullOrWhiteSpace({voiceText})",
+                        [foreground("确认文字的目标窗口", "voiceEndWindow"), target])
+        output["ElseSteps"] = []
+        voice = branch("语音输入", VOICE_CONDITION, [
+            foreground("记下开始录音的窗口", "voiceStartWindow"),
+            step("recordSound", "说完停顿 1.5 秒后识别", {
+                "operation": "asr_auto", "asrSilenceSeconds": "1.5", "stopIfFail": "1"}, {"speechContent": "voiceText"}),
+            output, step("stop", "语音输入完成", {"method": "default"})])
+        voice["ElseSteps"] = []
+        steps.insert(0, voice)
+
+    options = action["Options"]
+    current = tuple(map(int, (options.get("MinQuickerVersion") or "0").split(".")))
+    if current < (2, 3, 51):
+        options["MinQuickerVersion"] = "2.3.51"
 
 
 def call(note, operation, inputs, outputs):
@@ -62,7 +108,10 @@ def build(action):
     runner, = sub["Steps"]
     if runner["StepRunnerKey"] != "sys:csscript":
         raise ValueError("Unexpected launcher implementation")
-    runner["InputParams"]["script"] = {"Value": source()}
+    embedded = runner["InputParams"].setdefault("script", {})
+    launcher = source()
+    if (embedded.get("Value") or "").replace("\r\n", "\n") != launcher:
+        embedded["Value"] = launcher
     for name in ("currentVersion", "newVersion", "updateUrl", "updateSha", "updateSize", "upgradeError", "componentMessage"):
         if not any(v["Key"] == name for v in payload["Variables"]):
             payload["Variables"].append(variable(name))
@@ -71,7 +120,9 @@ def build(action):
             sub["Variables"].append(variable(name, is_input=name in ("newVersion", "updateSha", "updateSize"),
                                              is_output=name != "newVersion"))
 
-    welcome = payload["Steps"][2]["IfSteps"]
+    welcome_gate, = (s for s in payload["Steps"] if s["StepRunnerKey"] == "sys:simpleIf"
+                     and s["InputParams"].get("condition", {}).get("Value") == "$=string.IsNullOrEmpty({programPath})")
+    welcome = welcome_gate["IfSteps"]
     welcome[0]["InputParams"]["note"] = {"Value": "未找到可用的困困输入法。可下载 Windows x64 正式版，也可选择已经解压的 KunKunIME.exe。"}
     first_install = welcome[2]["IfSteps"]
     fetch = next(s for s in first_install if s["StepRunnerKey"] == "sys:download")
@@ -130,6 +181,7 @@ def build(action):
     ready["IfSteps"] = [check, branch("仅在有新版时提示", "!string.IsNullOrEmpty({newVersion})", [prompt, do_upgrade]), launch]
     action["Options"]["LimitSingleInstance"] = True
     payload["LimitSingleInstance"] = True
+    ensure_voice_input(action)
     return action
 
 
