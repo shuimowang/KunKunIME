@@ -487,7 +487,7 @@ pub fn build_wizard_dialog(app: &Rc<RefCell<AppState>>) -> Element {
     let rev = app.borrow().wizard_rev;
     let syncer = reactive_effect(move || rev.version(), move || sync(&app_s, &c));
     // ESC 关对话框只置 `wizard_visible = false`，不经 `close`：补走一次关闭语义
-    // （按勾选落 `wizard_dismissed`、清会话）。
+    // （记住跳过向导的选择、清会话）。
     let app_e = app.clone();
     let esc_watch = reactive_effect(
         move || visible.version(),
@@ -556,7 +556,7 @@ fn back_of(p: WizardPhase) -> Option<WizardPhase> {
     }
 }
 
-/// 「开始」/「下一步」的去处：欢迎页进第 1 步，第 1–3 步进下一步。
+/// 欢迎页进第 1 步；「下一步」让第 1–3 步前进一页。
 fn forward_of(p: WizardPhase) -> Option<WizardPhase> {
     match p {
         WizardPhase::Welcome => Some(WizardPhase::Step(1)),
@@ -681,58 +681,19 @@ fn item_row(label: &str, desc: &str, control: Element) -> Element {
         .child(control)
 }
 
-/// 欢迎页的设置步骤。
-fn point(n: usize, text: &str) -> Element {
-    let num = Element::stack()
-        .size(20, 20)
-        .corner(10.0)
-        .bg_role_alpha(Role::Accent, 0.12)
-        .child(
-            Element::label(n.to_string())
-                .font_size(11.5)
-                .font_weight(600)
-                .fg_role(Role::Accent)
-                .align(Align::Center),
-        );
-    Element::row()
-        .width_match()
-        .cross(Align::Center)
-        .spacing(10)
-        .child(num)
-        .child(
-            Element::label(text)
-                .font_size(13.0)
-                .fg_role(Role::Text)
-                .weight(1.0)
-                .max_lines(1),
-        )
-}
-
 fn welcome_body(_app: &Rc<RefCell<AppState>>) -> Element {
-    let welcome = body()
-        .child(page_head(
-            "欢迎使用困困输入法",
-            "花一分钟，按你的打字习惯配好最常用的设置。",
-        ))
-        .child(
-            Element::col()
-                .width_match()
-                .spacing(8)
-                .padding_xy(2, 0)
-                .child(point(1, "选择默认输入方案和需要启用的其他方案"))
-                .child(point(2, "调整几项最常用的输入习惯与功能"))
-                .child(point(3, "最后一步确认后才会生效，中途随时可以关闭")),
-        )
-        .child(
-            Element::label("以后可随时从左侧导航最下方的「设置向导」再次打开。")
-                .font_size(12.0)
-                .fg_role(Role::TextMuted)
-                .width_match()
-                .max_lines(1),
-        );
+    let welcome = body().child(page_head(
+        "欢迎使用困困输入法",
+        "按自己的习惯选择输入方案、快捷键和候选词显示方式。",
+    ));
     #[cfg(windows)]
-    let welcome = welcome.child(_app.borrow().dict_mgr.registration.button().width(120));
-    welcome
+    let welcome = welcome.child(_app.borrow().dict_mgr.registration.default_row(true));
+    welcome.child(
+        Element::label("以后可从设置左下角的「设置向导」重新配置。")
+            .font_size(12.0)
+            .fg_role(Role::TextMuted)
+            .width_match(),
+    )
 }
 
 /// 第 1 步的一张类别选项卡片：整卡可点，选中时强调色描边 + 淡底；该类别没有可选的
@@ -1113,7 +1074,6 @@ fn result_body(text: Signal<String>) -> Element {
 
 fn footer(app: &Rc<RefCell<AppState>>, phase: Signal<WizardPhase>, c: Controls) -> Element {
     let is = move |p: WizardPhase| move || phase.get() == p;
-    let dont = app.borrow().wizard_dont_show;
     let blockers = c.blockers;
     let step = move || match phase.get() {
         WizardPhase::Step(n) => n,
@@ -1129,6 +1089,7 @@ fn footer(app: &Rc<RefCell<AppState>>, phase: Signal<WizardPhase>, c: Controls) 
 
     let done_app = app.clone();
     let ok_app = app.clone();
+    let skip_app = app.clone();
     let close_app = app.clone();
 
     Element::row()
@@ -1137,14 +1098,16 @@ fn footer(app: &Rc<RefCell<AppState>>, phase: Signal<WizardPhase>, c: Controls) 
         .padding_xy(16, 12)
         .spacing(8)
         .child(
-            Element::checkbox("下次不再弹出", dont)
-                .font_size(12.0)
-                .visible_when(move || phase.get() != WizardPhase::Result),
+            Element::button("跳过向导")
+                .small()
+                .outline_soft()
+                .on_click(move |_| close(&skip_app))
+                .visible_when(is(WizardPhase::Welcome)),
         )
         .child(Element::leaf().weight(1.0))
         // 欢迎页
         .child(
-            Element::button("开始")
+            Element::button("配置输入习惯")
                 .small()
                 .on_click(go(forward_of))
                 .visible_when(is(WizardPhase::Welcome)),

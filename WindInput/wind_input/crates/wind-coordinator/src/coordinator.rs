@@ -3435,6 +3435,19 @@ impl Coordinator {
                             wind_keys::capslock_hook::HookEvent::Alt(ev) => {
                                 c.handle_comment_alt_hook(ev)
                             }
+                            #[cfg(windows)]
+                            wind_keys::capslock_hook::HookEvent::Voice(origin) => {
+                                let active = {
+                                    let s = c.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    s.ime_active && s.has_edit_context && !s.focus_no_edit_ctx
+                                };
+                                if active && c.push_server.active_token() == origin.token
+                                    && wind_keys::capslock_hook::voice_focus_current(origin)
+                                    && let Some(command) = c.rt().config.ctrl_win_voice_command()
+                                {
+                                    c.run_bound_command(command);
+                                }
+                            }
                         }
                     }
                     debug!("CapsLock 钩子事件通道已关闭");
@@ -4029,6 +4042,12 @@ impl Coordinator {
         // 它知道（见 `reason_from_report`）。reason 只管展示与提示语，**不参与**下面的抑制决策
         // ——抑制仍只看 mask，两种来源行为一致，避免「双重来源」歧义。
         let reason = crate::input_diag::reason_from_report(disabled, reason_byte, mask);
+        #[cfg(windows)]
+        if pid != 0 && (self.push_server.active_token() >> 32) as u32 == pid
+            && (disabled || crate::input_diag::is_password_scope(mask))
+        {
+            wind_keys::capslock_hook::set_voice_focus(0);
+        }
         let name = if pid != 0 {
             self.cached_proc_name((pid as u64) << 32)
         } else {
@@ -8758,6 +8777,7 @@ impl Coordinator {
         }
         let new_hover = if target == wind_ui_types::HOVER_PAGE_PREV
             || target == wind_ui_types::HOVER_PAGE_NEXT
+            || target == wind_ui_types::CANDIDATE_SETTINGS
         {
             target // 翻页器悬停
         } else if target >= 0 {
@@ -9605,8 +9625,14 @@ impl Coordinator {
         use std::sync::atomic::Ordering::Relaxed;
         let caps = self.capslock_bound() || self.capslock_is_toggle_key();
         let alt = self.comment_alt_gate_mask();
-        let want = caps || alt != 0;
+        let voice = cfg!(windows) && self.rt().config.ctrl_win_voice_command().is_some();
+        #[cfg(windows)]
+        wind_keys::capslock_hook::invalidate_voice_gesture();
+        let want = caps || alt != 0 || voice;
         let mut slot = self.capslock_hook.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|h| h.voice_requested != voice) {
+            *slot = None;
+        }
         let installed = if want == slot.is_some() {
             // ★ 「没配所以没装」此前是**完全静默**的：装成功打 INFO、卸载打 INFO，唯独这条
             // 最常见的路径一行都没有。排障时日志里搜不到任何 CapsLock 字样，无从区分
@@ -9630,7 +9656,7 @@ impl Coordinator {
             let tx = self.capslock_press_tx.clone();
             match wind_keys::capslock_hook::CapsLockHook::install(Box::new(move |ev| {
                 let _ = tx.send(ev);
-            })) {
+            }), voice) {
                 Ok(h) => {
                     *slot = Some(h);
                     info!("全局键盘钩子：CapsLock 要: {caps}，注释切换键 Alt 闸门: {alt:#x}");

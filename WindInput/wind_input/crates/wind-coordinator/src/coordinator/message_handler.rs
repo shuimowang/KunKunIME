@@ -502,6 +502,8 @@ impl MessageHandler for Coordinator {
     /// 点击翻页的 `mouse_page` 路径（翻页后经 notify_ui_update 重推帧）。
     fn handle_candidate_select(&self, page_local_index: i32) {
         match page_local_index {
+            #[cfg(windows)]
+            wind_ui_types::CANDIDATE_SETTINGS => self.open_settings(None),
             -1 => self.mouse_page(-1),
             -2 => self.mouse_page(1),
             v if v >= 0 => self.mouse_select(v as usize),
@@ -2969,6 +2971,10 @@ impl MessageHandler for Coordinator {
             // 消费点在 handle_focus_lost 的 WARN。
             self.push_server.note_focus_gained(data.client_token);
         }
+        #[cfg(windows)]
+        wind_keys::capslock_hook::set_voice_focus(if !data.disabled && !crate::input_diag::is_password_scope(data.input_scope_mask) {
+            data.client_token
+        } else { 0 });
         // 空闲吃 CapsLock 的闸门按活动客户端的 pid 下发，故在 set_active_token 之后同步。
         {
             let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3100,6 +3106,8 @@ impl MessageHandler for Coordinator {
         if self.is_stale_focus_event(client_token, "handle_focus_lost") {
             return;
         }
+        #[cfg(windows)]
+        wind_keys::capslock_hook::set_voice_focus(0);
         // ★ 探针：放行了一条「从未上报过 focus_gained 的 token」的失焦。
         //
         // `is_stale_focus_event` 挡不住它——`active_token` 有两个来源，`ime_activated`
@@ -3401,6 +3409,8 @@ impl MessageHandler for Coordinator {
         // 对齐 Go SetIMEActivated(false)（隐藏工具栏 + hideUI），根治“切走仍残留显示”。
         // 宿主接管候选绘制的记账随之清掉（DLL 重新激活时会再报，见 ActivateEx）。
         self.clear_uielement_host_pid((client_token >> 32) as u32);
+        #[cfg(windows)]
+        wind_keys::capslock_hook::set_voice_focus(0);
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.ime_active = false;

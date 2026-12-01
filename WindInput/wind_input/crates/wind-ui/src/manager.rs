@@ -117,6 +117,8 @@ impl UiManager {
             }
         };
 
+        candidate_window.enable_settings_button();
+
         // 状态提示气泡（best-effort，失败不影响候选窗口）
         let mut status_tip = match crate::status_tip::StatusTip::new(event_tx.clone()) {
             Ok(t) => Some(t),

@@ -6,7 +6,8 @@ use std::hash::{Hash, Hasher};
 use crate::{config::Config, dialogs::key_binding, state::AppState};
 use wind_config::config::VoiceInputConfig;
 use wind_config::hotkey::{
-    Compiler, KeyActionRoute, compile_modifier_key_up_hash, parse_hotkey, route_of_key_action,
+    Compiler, KeyActionRoute, VOICE_CTRL_WIN, compile_modifier_key_up_hash, is_voice_ctrl_win,
+    parse_hotkey, route_of_key_action,
 };
 
 const MAP: &str = "keys.key_actions";
@@ -138,7 +139,46 @@ fn normalize_expression(input: &str) -> Result<String, String> {
 }
 
 fn check_key(cfg: &Config, actions: &BTreeMap<String, String>, key: &str) -> Result<(), String> {
-    let hash = parse_hotkey(key).ok_or("请输入有效的快捷键，例如 Ctrl+Shift+Y。")?;
+    let parsed = parse_hotkey(key);
+    let uses_win = match parsed {
+        Some(hash) => {
+            hash >> 16 & wind_ipc::protocol::MOD_WIN != 0 || matches!(hash & 0xffff, 0x5b | 0x5c)
+        }
+        // With only generic modifiers (Ctrl+Win), the engine has no main key to parse.
+        None => key.split('+').any(|part| {
+            let part = part.trim();
+            part.eq_ignore_ascii_case("win") || part.eq_ignore_ascii_case("super")
+        }),
+    };
+    if uses_win && !is_voice_ctrl_win(key) {
+        return Err("语音输入可选「左 Ctrl + Win」。其他 Win 组合可能由 Windows 使用，请换一个快捷键。".into());
+    }
+    const MISSING_KEY: &str =
+        "组合键需要一个普通键，例如 Ctrl+Shift+Y。也可以选择「轻点右 Ctrl」。";
+    let hash = parsed.ok_or(MISSING_KEY)?;
+    let occupied = |owner: &str| {
+        Err(format!(
+            "{} 已用于{owner}，请选择其他按键。",
+            key_binding::key_display(key)
+        ))
+    };
+    // Catch a pre-existing binding even when it uses a different spelling.
+    if actions
+        .iter()
+        .any(|(name, verb)| parse_hotkey(name) == Some(hash) && verb != "none")
+    {
+        return occupied("其他自定义按键");
+    }
+    if is_voice_ctrl_win(key) {
+        // The service recognizes the chord on release. Keep the TSF client's
+        // independent left-Ctrl tap free, even when the shell consumes Win.
+        return check_key(cfg, actions, "lctrl");
+    }
+    // A modifier tap is dispatched on release. Putting a modifier in the main-key
+    // slot of a key-down chord would instead consume the start of other shortcuts.
+    if hash >> 16 != 0 && matches!(hash & 0xffff, 0x10..=0x12 | 0xa0..=0xa5) {
+        return Err(MISSING_KEY.into());
+    }
     let route = route_of_key_action(key);
     if !matches!(
         route,
@@ -150,20 +190,6 @@ fn check_key(cfg: &Config, actions: &BTreeMap<String, String>, key: &str) -> Res
         key_binding::system_reserved_combo_notice(key)
     {
         return Err(msg);
-    }
-    let occupied = |owner: &str| {
-        Err(format!(
-            "{} 已用于{owner}，请选择其他按键。",
-            key_binding::key_display(key)
-        ))
-    };
-    // Keep even unknown user-defined verbs. Reassigning a previously unrecognized
-    // command would destroy it; aliases such as rcontrol mean the same physical key.
-    if actions
-        .iter()
-        .any(|(name, verb)| parse_hotkey(name) == Some(hash) && verb != "none")
-    {
-        return occupied("其他自定义按键");
     }
     use crate::key_conflict::{
         HOTKEY_FIELDS, MODE_HOTKEY_FIELDS, QUICK_SELECT_FIELD, expand_hotkey,
@@ -245,6 +271,7 @@ pub(crate) fn set_key(state: &AppState, key: Option<&str>) -> Result<(), String>
         if expr.is_empty() {
             return Err("请先填写并保存运行命令。".into());
         }
+        let key = if is_voice_ctrl_win(key) { VOICE_CTRL_WIN } else { key };
         check_key(&cfg, &actions, key)?;
         actions.insert(key.to_owned(), format!("command:{expr}"));
         bindings.push(key.to_owned());
@@ -351,7 +378,14 @@ mod tests {
         assert_eq!(keys(&state), ["RCtrl"]);
         assert!(set_key(&state, Some("f5")).is_err());
         assert!(set_key(&state, Some("rshift")).is_err());
+        assert!(set_key(&state, Some("super+rctrl")).is_err());
         assert_eq!(keys(&state), ["RCtrl"]);
+        set_key(&state, Some("Win + LControl")).unwrap();
+        assert_eq!(keys(&state), [VOICE_CTRL_WIN]);
+        assert_eq!(
+            state.draft_config().get_str("keys.key_actions.lctrl+win"),
+            Some(installed.as_str())
+        );
         set_key(&state, Some("ctrl+shift+y")).unwrap();
         assert_eq!(keys(&state), ["ctrl+shift+y"]);
         assert_eq!(
@@ -405,10 +439,49 @@ mod tests {
             "toggle_mode_keys": [], "select_key_groups":["lrctrl"], "open_settings":"ctrl+shift+i"
         }}));
         assert!(check_key(&cfg, &BTreeMap::new(), "rctrl").is_err());
+        assert!(check_key(&cfg, &BTreeMap::new(), VOICE_CTRL_WIN).is_err());
         assert!(check_key(&cfg, &BTreeMap::new(), "shift+ctrl+i").is_err());
         cfg.set_path("keys.select_key_groups", json!([]));
         assert!(check_key(&cfg, &BTreeMap::new(), "rctrl").is_ok());
+        assert!(check_key(&cfg, &BTreeMap::new(), VOICE_CTRL_WIN).is_ok());
+        for existing in ["lcontrol", "super+lctrl"] {
+            let actions = BTreeMap::from([(existing.into(), "command:other()".into())]);
+            assert!(check_key(&cfg, &actions, VOICE_CTRL_WIN).is_err(), "{existing}");
+        }
         let actions = BTreeMap::from([("rcontrol".into(), "unknown:keep".into())]);
         assert!(check_key(&cfg, &actions, "rctrl").is_err());
+    }
+
+    #[test]
+    fn voice_reserves_other_windows_and_modifier_only_chords() {
+        let cfg =
+            Config::from_value(json!({"keys":{"toggle_mode_keys":[],"select_key_groups":[]}}));
+        let actions = BTreeMap::new();
+        for key in [
+            "ctrl+win",
+            "rctrl+win",
+            "lctrl+shift+win",
+            "ctrl+win+d",
+            "ctrl+0x5c",
+            "super+y",
+        ] {
+            assert!(
+                check_key(&cfg, &actions, key)
+                    .unwrap_err()
+                    .contains("Win 组合"),
+                "{key}"
+            );
+        }
+        for key in ["ctrl+shift", "ctrl+rshift", "alt+0x11", "shift+0xa2"] {
+            assert!(
+                check_key(&cfg, &actions, key)
+                    .unwrap_err()
+                    .contains("普通键"),
+                "{key}"
+            );
+        }
+        for key in ["rctrl", "lctrl", "lshift", "rshift", "ctrl+shift+y", VOICE_CTRL_WIN] {
+            assert!(check_key(&cfg, &actions, key).is_ok(), "{key}");
+        }
     }
 }

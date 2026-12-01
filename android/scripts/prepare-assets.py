@@ -88,7 +88,7 @@ def prepare() -> None:
             raise FileNotFoundError(f"Missing shared input schema: {schema}")
     if OUTPUT.exists():
         shutil.rmtree(OUTPUT)
-    shutil.copytree(SHARED, OUTPUT)
+    shutil.copytree(SHARED, OUTPUT, ignore=shutil.ignore_patterns("wanxiang-desktop.gram"))
     # Android packages a single data directory. Apply the same product phrase
     # list that the Windows loader resolves from data_custom.
     shutil.copyfile(REPO / "WindInput/data_custom/system.phrases.toml", OUTPUT / "system.phrases.toml")

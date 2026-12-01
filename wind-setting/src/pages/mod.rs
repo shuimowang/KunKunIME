@@ -131,7 +131,7 @@ fn manifest_sections(state: &AppState, group: &str, nav: &SubNav) -> Vec<Element
             #[cfg(windows)]
             let rows = if group == "general" && sec == "默认状态" {
                 let row = crate::search::anchor::wrap(
-                    state.dict_mgr.registration.default_row(),
+                    state.dict_mgr.registration.default_row(false),
                     "input:windows-default-ime",
                     state.jump,
                 );

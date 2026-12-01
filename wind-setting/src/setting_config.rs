@@ -96,7 +96,7 @@ pub struct UiStateConfig {
     /// 方案页「显示特殊方案」。
     #[serde(default)]
     pub show_hidden_schemas: bool,
-    /// 设置向导「下次不再弹出」/ 已完成。缺省 false ⇒ 所有用户（含升级上来的）弹一次。
+    /// 用户已完成或关闭首次设置；此后可以从侧栏重新打开。
     #[serde(default)]
     pub wizard_dismissed: bool,
     /// 首次打开扩展程序总开关时，已勾选同意隐私风险提示。之后再开不再提示。

@@ -157,7 +157,9 @@ impl Registration {
         }
     }
 
-    pub fn default_row(&self) -> Element {
+    /// The wizard is modal, so its registration action must be inside the row.
+    /// The regular settings window already offers registration in the sidebar.
+    pub fn default_row(&self, register_here: bool) -> Element {
         let last = self.default;
         let busy = self.busy;
         let summary = last.map(|v| match v {
@@ -182,9 +184,11 @@ impl Registration {
                 .on_click(move |_| this.request(command))
         };
         let this = self.clone();
-        let buttons = Element::row()
-            .spacing(8)
-            .cross(Align::Center)
+        let mut buttons = Element::row().spacing(8).cross(Align::Center);
+        if register_here {
+            buttons = buttons.child(self.button().width(100));
+        }
+        let buttons = buttons
             .child(action("设为默认输入法", DefaultCommand::Set))
             .child(action("恢复自动选择", DefaultCommand::Reset))
             .child(
@@ -332,7 +336,7 @@ impl DefaultStatus {
         if self.mode == DefaultMode::Kunkun && !self.registered {
             s.push_str("。当前程序目录尚未注册；若安装过多份，可从已注册的目录打开。");
         } else if !(self.registered && self.enabled) {
-            s.push_str("。要使用困困输入法，请先点击左下角的「注册输入法」。");
+            s.push_str("。要使用困困输入法，请先点击「注册输入法」。");
         }
         s
     }
@@ -394,7 +398,7 @@ mod tests {
         let reg = Registration::new();
         reg.refresh();
         let mut tree = Tree::new();
-        let root = reg.default_row().build(&mut tree);
+        let root = reg.default_row(false).build(&mut tree);
         tree.root = Some(root);
         let layout = |tree: &mut Tree| {
             tree.layout_root(Size::new(402, 200), &mut windui::text::NullTextEngine)
@@ -434,6 +438,38 @@ mod tests {
         assert_eq!(reg.default.get().unwrap().unwrap().mode, DefaultMode::Auto);
         assert!(visible(&tree, 0) && !visible(&tree, 1));
         unsafe { std::env::remove_var("WIND_RPC_MOCK") };
+    }
+
+    #[test]
+    fn windows_default_ime_wizard_offers_registration_before_setting_the_default() {
+        use windui::core::Tree;
+        use windui::geometry::Size;
+
+        let registration = Registration::new();
+        let mut tree = Tree::new();
+        let root = registration.default_row(true).build(&mut tree);
+        tree.root = Some(root);
+        let bar = *tree.get(root).unwrap().children.last().unwrap();
+        let buttons = tree.get(bar).unwrap().children.clone();
+        // Layout reads the same state as the input rules page. Do not invoke any OS operation.
+        for (registered, enabled, mode, expected) in [
+            (false, false, DefaultMode::Auto, [true, false, false]),
+            (true, false, DefaultMode::Other, [true, false, false]),
+            (true, true, DefaultMode::Auto, [false, true, false]),
+            (true, true, DefaultMode::Other, [false, true, false]),
+            (true, true, DefaultMode::Kunkun, [false, false, true]),
+        ] {
+            let reply = Reply::Default(
+                DefaultCommand::Read,
+                Ok(DefaultStatus { registered, enabled, mode, name: None, input_tip: None }),
+                None,
+            );
+            assert!(registration.on_reply(reply).is_none());
+            tree.layout_root(Size::new(470, 200), &mut windui::text::NullTextEngine);
+            for (&id, visible) in buttons.iter().zip(expected) {
+                assert_eq!(tree.get(id).unwrap().effective_visible(), visible);
+            }
+        }
     }
 
     #[test]

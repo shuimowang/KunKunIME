@@ -403,3 +403,5 @@ pub struct GlobalHotkeyEntry {
 /// 翻页器命中/悬停 tag（远高于候选下标，避免冲突）
 pub const HOVER_PAGE_PREV: i32 = 100_000;
 pub const HOVER_PAGE_NEXT: i32 = 100_001;
+/// Kept positive so existing Windows host DLLs forward it unchanged over the click/hover channel.
+pub const CANDIDATE_SETTINGS: i32 = 100_002;

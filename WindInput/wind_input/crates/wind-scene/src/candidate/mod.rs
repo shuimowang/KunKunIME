@@ -212,6 +212,8 @@ impl NodeKey {
 /// 低频配置：随配置重载才变，与每帧内容分开存。
 #[derive(Default)]
 pub struct CandidateSceneOptions {
+    /// The presenting host supplies this only when it implements the settings action.
+    pub settings_icon: Option<&'static str>,
     /// 候选窗在光标上方时反转候选顺序（仅竖排生效，见 [`CandidateScene::above_layout`]）。
     /// 来自 ui.candidate.flip_when_above。
     pub flip_when_above: bool,
@@ -1682,8 +1684,11 @@ impl CandidateScene {
             })
             .unzip();
         // 整行可用宽度（已扣窗口与候选区内边距）。
+        let settings_icon = inp.opts.settings_icon.filter(|_| !inp.candidates.is_empty());
+        let settings_width = 27.0 * s;
+        let accessory_width = if settings_icon.is_some() && !inp.rotated { settings_width } else { 0.0 };
         let row_budget =
-            (content_budget_px - window_pad.l - window_pad.r - list_pad.l - list_pad.r).max(0.0);
+            (content_budget_px - window_pad.l - window_pad.r - list_pad.l - list_pad.r - accessory_width).max(0.0);
         // 横排下内联编码也在同一行里跟候选抢宽度，故作为分配参与者一并纳入；竖排它自成一行，
         // 走独立预算不参与竞争。
         let preedit_competes =
@@ -2823,6 +2828,67 @@ impl CandidateScene {
         // 那一帧真会显示（`render_frame` 在 mode_label 非空时就显示窗口）。
         let list = if list_vertical && inp.rotated {
             View::rotated_cw(list)
+        } else {
+            list
+        };
+        let list = if let Some(svg) = settings_icon {
+            let mut list = list;
+            // Water filling shortens long words but deliberately keeps a readable
+            // minimum. If the page's labels, padding and minimum words alone
+            // exceed the screen, wrap whole items instead of clipping a word or
+            // the trailing settings button. Ordinary desktop rows stay unchanged.
+            let minimum_row: f32 = cand_metrics.iter().map(|(fixed, natural)| fixed + natural.min(min_text_w)).sum();
+            let mut wrapped = false;
+            if !list_vertical && grid.is_none()
+                && minimum_row + preedit_fixed + mode_label_row_w + pager_row_w
+                    + if preedit_competes { preedit_natural.min(min_text_w) } else { 0.0 } > row_budget
+            {
+                let gap = list.gap;
+                let mut row = View::container(Layout::Row).cross(list.cross_align).gap(gap);
+                let mut width = 0.0;
+                let mut rows = Vec::new();
+                for mut node in std::mem::take(&mut list.children) {
+                    node.layout(0.0, 0.0, inp.text_renderer);
+                    let item_width = node.measured_size().0 + node.margin.l + node.margin.r;
+                    if !row.children.is_empty() && width + gap + item_width > row_budget {
+                        rows.push(row);
+                        row = View::container(Layout::Row).cross(list.cross_align).gap(gap);
+                        width = 0.0;
+                    }
+                    if !row.children.is_empty() { width += gap; }
+                    width += item_width;
+                    row = row.child(node);
+                }
+                if rows.is_empty() {
+                    list.children = row.children;
+                } else {
+                    rows.push(row);
+                    list.children = rows;
+                    list.layout = Layout::Column;
+                    list.cross_align = Align::Start;
+                    list.gap = 0.0;
+                    wrapped = true;
+                }
+            }
+            let muted = t.color("text_dim", [132, 132, 140, 255]);
+            let hovered = inp.hover == wind_ui_types::CANDIDATE_SETTINGS;
+            let ink = if hovered { t.color("text", muted) } else { muted };
+            let mut button = View::container(Layout::Row)
+                .fixed_w(settings_width)
+                .fixed_h(24.0 * s)
+                .cross(Align::Center)
+                .tag(wind_ui_types::CANDIDATE_SETTINGS);
+            button.svg_icon = Some((svg, 14.0 * s, ink));
+            if hovered {
+                button = button.bg([ink[0], ink[1], ink[2], 24]).radius(4.0 * s);
+            }
+            let divider = View::container(Layout::Column)
+                .fixed_w(s.max(1.0)).fixed_h(12.0 * s)
+                .bg([muted[0], muted[1], muted[2], 70]);
+            View::container(Layout::Row)
+                .fill_cross()
+                .cross(if list_vertical { Align::Start } else if wrapped { Align::End } else { Align::Center })
+                .child(list.grow()).child(button.child(divider))
         } else {
             list
         };

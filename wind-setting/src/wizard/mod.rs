@@ -72,18 +72,11 @@ fn opened_for_specific_task(argv: &[String]) -> bool {
         || cli::parse_import_file(argv).is_some()
 }
 
-/// 关闭：不碰 core，只按勾选落 `wizard_dismissed`。
+/// 关闭或跳过向导；保留原有的输入设置并记住本次选择。
 pub fn close(app: &Rc<RefCell<AppState>>) {
-    let dont = app.borrow().wizard_dont_show.get();
-    end(app, dont);
-}
-
-/// 收尾：落标志、藏对话框、清会话。会话先清再藏——ESC 关窗的兜底监视以「可见为假而会话还在」
-/// 判定为一次关闭，顺序反过来会让它再关一遍。
-fn end(app: &Rc<RefCell<AppState>>, dismissed: bool) {
     let mut st = app.borrow_mut();
-    st.save_wizard_dismissed(dismissed);
-    st.wizard_dont_show.set(dismissed);
+    st.save_wizard_dismissed();
+    // Clear the session before hiding it so Esc's close watcher won't close twice.
     *st.wizard.borrow_mut() = None;
     st.wizard_visible.set(false);
 }
@@ -96,7 +89,7 @@ pub fn complete(app: &Rc<RefCell<AppState>>) {
         s.as_ref().is_none_or(|s| summary_of(&st, s).is_empty())
     };
     if empty {
-        end(app, true);
+        close(app);
     } else {
         app.borrow().wizard_phase.set(WizardPhase::Confirm);
     }
@@ -134,7 +127,7 @@ pub(crate) fn finish_with(
         if let Some(id) = &plan.active {
             app.borrow().schema_mgr.set_active_from_core(id);
         }
-        end(app, true);
+        close(app);
         app.borrow()
             .feedback
             .set(Some((ToastKind::Success, "设置向导：已应用".into())));
@@ -286,18 +279,21 @@ mod tests {
     }
 
     #[test]
-    fn close_does_not_call_core_and_respects_checkbox() {
+    fn dismissed_wizard_stays_closed_on_reconnect_and_can_be_opened_manually() {
         with_mock(|| {
             let app = mock_app();
             open_wizard(&app);
             crate::rpc::take_mock_calls();
-            app.borrow().wizard_dont_show.set(true);
             close(&app);
             let calls = crate::rpc::take_mock_calls();
             assert!(calls.is_empty(), "关闭不该调 core：{calls:?}");
             assert!(!app.borrow().wizard_visible.get());
             assert!(app.borrow().wizard.borrow().is_none());
             assert!(app.borrow().setting_config.ui.wizard_dismissed);
+            maybe_auto_open(&app, true);
+            assert!(!app.borrow().wizard_visible.get());
+            open_wizard(&app);
+            assert!(app.borrow().wizard_visible.get());
         });
     }
 

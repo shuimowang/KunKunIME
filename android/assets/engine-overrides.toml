@@ -6,6 +6,9 @@ active = "pinyin"
 available = ["pinyin", "shuangpin", "english"]
 dict_cache_policy = "preload"
 
+[schema.pinyin.grammar]
+model = "wanxiang-mini.gram"
+
 # The touch layer owns the phone's automatic space and punctuation replacement.
 # The desktop engine must not add another trailing space before that layer runs.
 [schema.english]

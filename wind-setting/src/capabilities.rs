@@ -489,8 +489,7 @@ mod tests {
         "input.association.bigram",
         "input.association.prefix",
         "input.association.punct",
-        // ⑲ 拼音语法模型的 weight / model 两个裸键：模型现在随包（wanxiang-mini.gram，
-        //    5.3 MB），出厂 weight / model 已备好，设置页只暴露总开关
+        // ⑲ 拼音语法模型的 weight / model 两个裸键由出厂配置提供，设置页只暴露总开关
         //    `schema.pinyin.grammar.enabled`（见清单「候选行为」）。weight 是调参用的浮点，
         //    model 是个要填文件名的输入框，拧了要么没感觉要么指向一个不存在的文件——
         //    与 ⑧、⑱ 同一判据，要调的人改 config.toml。

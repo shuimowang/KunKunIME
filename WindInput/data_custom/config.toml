@@ -11,6 +11,7 @@ min_syllables = 2
 
 [schema.pinyin.grammar]
 enabled = true
+model = "wanxiang-desktop.gram"
 
 [input.association]
 kind = "smart"

@@ -1,0 +1,40 @@
+{
+  "tatoeba": {
+    "name": "Tatoeba Mandarin sentences, 2026-11-28 weekly snapshot",
+    "credit": "Tatoeba contributors",
+    "terms": "https://tatoeba.org/en/downloads",
+    "url": "https://downloads.tatoeba.org/exports/per_language/cmn/cmn_sentences.tsv.bz2",
+    "archive": "tatoeba.bz2",
+    "archiveBytes": 1261543,
+    "archiveSha256": "d1958be6b049cd0984d3a37d17463573f27f4f7dabfcd6a56a961edb4a0e0ad0",
+    "format": "tatoeba-tsv-bz2",
+    "sentences": 89368,
+    "textSha256": "aed78190d29b862c9bb08218fea3d2d61de328d893a55ff9e5c5291fa067532f"
+  },
+  "web": {
+    "name": "Leipzig Corpora Collection, zho-cn_web_2015_100K",
+    "credit": "Universität Leipzig, Sächsische Akademie der Wissenschaften zu Leipzig, InfAI",
+    "terms": "https://wortschatz.uni-leipzig.de/en/usage",
+    "url": "https://downloads.wortschatz-leipzig.de/corpora/zho-cn_web_2015_100K.tar.gz",
+    "archive": "web.tar.gz",
+    "archiveBytes": 41967803,
+    "archiveSha256": "87b00c1465abc9b4cbb7be91aa3719b4484081f82c93fbd0727f51034f55ff00",
+    "format": "leipzig-tar",
+    "member": "zho-cn_web_2015_100K/zho-cn_web_2015_100K-sentences.txt",
+    "sentences": 100000,
+    "textSha256": "2bbd77f03c00d757db4fdcaef450a161b94502490c45d0069bd84322c1461578"
+  },
+  "news": {
+    "name": "Leipzig Corpora Collection, zho_news_2007-2009_100K",
+    "credit": "Universität Leipzig, Sächsische Akademie der Wissenschaften zu Leipzig, InfAI",
+    "terms": "https://wortschatz.uni-leipzig.de/en/usage",
+    "url": "https://downloads.wortschatz-leipzig.de/corpora/zho_news_2007-2009_100K.tar.gz",
+    "archive": "news.tar.gz",
+    "archiveBytes": 28777765,
+    "archiveSha256": "451dce25bbcc15c82dc63787c2acc0fffdf5d31064db7053f618bca4c11f3d30",
+    "format": "leipzig-tar",
+    "member": "zho_news_2007-2009_100K-sentences.txt",
+    "sentences": 100000,
+    "textSha256": "b5ae46cc4e182c3f413f404f4f347cb52ba895b8ce2a0cfe3d77b21532d378b7"
+  }
+}

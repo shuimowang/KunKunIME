@@ -170,6 +170,7 @@ impl CandidateWindow {
             (r.family, r.weight)
         });
         let draft_opts = a.map(|a| scene::CandidateSceneOptions {
+            settings_icon: self.scene_opts.settings_icon,
             flip_when_above: self.scene_opts.flip_when_above,
             swap_preedit_when_above: self.scene_opts.swap_preedit_when_above,
             pager_in_preedit: a.pager_in_preedit,

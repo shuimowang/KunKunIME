@@ -127,6 +127,19 @@ pub enum KeyActionRoute {
     LeadingKey,
 }
 
+/// Release gesture, handled separately from TSF key-down shortcuts.
+pub const VOICE_CTRL_WIN: &str = "lctrl+win";
+
+pub fn is_voice_ctrl_win(key: &str) -> bool {
+    let Some((a, b)) = key.split_once('+') else {
+        return false;
+    };
+    let left = |s: &str| s.eq_ignore_ascii_case("lctrl") || s.eq_ignore_ascii_case("lcontrol");
+    let win = |s: &str| s.eq_ignore_ascii_case("win") || s.eq_ignore_ascii_case("super");
+    let (a, b) = (a.trim(), b.trim());
+    (left(a) && win(b)) || (win(a) && left(b))
+}
+
 /// 按键名判定通路。无法解析的键名返回 `None`（调用方 warn 后忽略）。
 pub fn route_of_key_action(key: &str) -> Option<KeyActionRoute> {
     let raw = parse_hotkey(key)?;
@@ -590,6 +603,9 @@ impl Compiler {
         // BTreeMap 遍历即有序，无需像 schema_hotkeys 那样显式排序：撞键时的胜者顺序
         // 在任何进程里都一致。
         for (key, action) in &h.key_actions {
+            if cfg!(windows) && is_voice_ctrl_win(key) {
+                continue;
+            }
             let action = action.trim();
             if key.is_empty() || action.is_empty() {
                 continue;
@@ -1702,6 +1718,40 @@ mod tests {
             0,
             "往返热键不得带 CHINESE_ONLY，否则从英文方案回不来"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn voice_ctrl_win_is_owned_and_never_compiles_as_an_ordinary_tsf_shortcut() {
+        let mut cfg = Config::default();
+        cfg.keys.toggle_mode_keys.clear();
+        cfg.keys.select_key_groups.clear();
+        let baseline = Compiler::new(cfg.clone()).compile();
+        let expr = "proc.run(\"test.exe\")";
+        for (name, expected) in [
+            ("lctrl+win", true),
+            (" Super + LControl ", true),
+            ("ctrl+win", false),
+            ("rctrl+win", false),
+            ("ctrl+win+d", false),
+            ("lctrl+win+shift", false),
+        ] {
+            assert_eq!(is_voice_ctrl_win(name), expected);
+        }
+        cfg.keys
+            .key_actions
+            .insert(VOICE_CTRL_WIN.into(), format!("command:{expr}"));
+        assert_eq!(cfg.ctrl_win_voice_command(), None);
+        cfg.keys.voice_input.command = Some(expr.into());
+        cfg.keys.voice_input.bindings = vec![VOICE_CTRL_WIN.into()];
+        assert_eq!(cfg.ctrl_win_voice_command(), Some(expr));
+        let compiled = Compiler::new(cfg.clone()).compile();
+        assert_eq!(compiled.key_down.len(), baseline.key_down.len());
+        assert_eq!(compiled.key_up.len(), baseline.key_up.len());
+        cfg.keys
+            .key_actions
+            .insert(VOICE_CTRL_WIN.into(), "command:other()".into());
+        assert_eq!(cfg.ctrl_win_voice_command(), None);
     }
 
     /// 不支持的动词与解析不了的键都被丢弃，不进热键表。

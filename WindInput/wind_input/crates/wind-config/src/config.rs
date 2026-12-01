@@ -5881,6 +5881,15 @@ impl Config {
     pub fn voice_command(&self) -> Option<&str> {
         self.keys.voice_input.expression(&self.keys.key_actions)
     }
+
+    pub fn ctrl_win_voice_command(&self) -> Option<&str> {
+        let v = &self.keys.voice_input;
+        v.command.as_ref()?;
+        self.keys.key_actions.iter().find_map(|(key, verb)| {
+            (crate::hotkey::is_voice_ctrl_win(key) && v.owns(key, verb))
+                .then(|| VoiceInputConfig::bound_expression(verb)).flatten()
+        })
+    }
 }
 
 /// 全部按键绑定（[keys]，扁平）：原 hotkeys.* + 散在 input 的选择/导航键 + overflow。

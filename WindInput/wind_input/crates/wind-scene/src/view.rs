@@ -660,6 +660,8 @@ pub struct View {
     pub left_bar: Option<LeftBar>,
     /// 圆形背景色：在节点中心画真圆（直径=min(w,h)）；序号圆圈用，替代圆角矩形药丸近似。
     pub circle_bg: Option<[u8; 4]>,
+    /// Centered, tinted vector artwork inside a control's independently sized hit area.
+    pub svg_icon: Option<(&'static str, f32, [u8; 4])>,
     /// 背景填充图（叠在底色之上，裁到圆角内）。
     pub bg_image: Option<ViewImage>,
     /// 背景渐变（叠在底色之上、背景图之下，裁到圆角内）。
@@ -750,6 +752,7 @@ impl Default for View {
             text_align: Align::Start,
             left_bar: None,
             circle_bg: None,
+            svg_icon: None,
             bg_image: None,
             bg_gradient: None,
             layers: Vec::new(),
@@ -1442,6 +1445,11 @@ impl View {
                 self.corner_radius,
                 bw,
             );
+        }
+        if let Some((svg, size, color)) = self.svg_icon {
+            let size = size.min(r.w).min(r.h);
+            draw_svg_icon(buf, buf_w, buf_h, svg, r.x + (r.w - size) / 2.0,
+                r.y + (r.h - size) / 2.0, size, color);
         }
         // 文本
         if let Some(t) = &self.text {

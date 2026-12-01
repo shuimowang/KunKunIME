@@ -788,6 +788,11 @@ impl CandidateWindow {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn enable_settings_button(&mut self) {
+        self.scene_opts.settings_icon = Some(crate::toolbar::SETTING_SVG);
+    }
+
     /// 下一次装饰换帧的时刻：场景给的是距动画时间轴起点的时长，起点在窗口侧。
     fn anim_next_at(&self) -> Option<Instant> {
         let at = self.scene.next_anim_at().map(|d| self.anim_start + d)?;
@@ -1949,28 +1954,34 @@ impl CandidateWindow {
         }
     }
 
+    fn hover_tip(&self, hover: i32) -> Option<(std::sync::Arc<wind_ui_types::TooltipDoc>, Rect)> {
+        use std::sync::{Arc, LazyLock};
+        use wind_ui_types::{CANDIDATE_SETTINGS, TooltipDoc, TooltipLine, TooltipSection};
+        static SETTINGS_TIP: LazyLock<Arc<TooltipDoc>> = LazyLock::new(|| Arc::new(TooltipDoc {
+            sections: vec![TooltipSection {
+                title: None,
+                inline: false,
+                lines: vec![TooltipLine { text: "打开困困输入法设置".into(), raw: 0 }],
+            }],
+        }));
+        let doc = if hover == CANDIDATE_SETTINGS {
+            SETTINGS_TIP.clone()
+        } else {
+            self.candidates.get(usize::try_from(hover).ok()?)?.tooltip.clone()
+        };
+        if doc.is_empty() {
+            return None;
+        }
+        self.hit_rects.iter().find(|(tag, _)| *tag == hover).map(|(_, r)| (doc, *r))
+    }
+
     /// 悬停时在该候选下方显示其编码（反查）；无悬停或无编码则隐藏。
     /// `(wx, wy)` 为候选窗口屏幕原点（命中矩形坐标的基准）。
     /// 横排：tooltip 在候选行下方（不足时上翻）。
     /// 竖排：tooltip 在候选窗右侧（不足时左侧），纵向对齐悬停候选行，避免遮挡下方候选。
     fn update_tooltip(&mut self, wx: i32, wy: i32) {
         let hover = self.tooltip_hover();
-        // 仅候选项（非翻页器 tag）显示反查提示
-        let info = if (0..TAG_PAGE_PREV).contains(&hover) {
-            let code = self
-                .candidates
-                .get(hover as usize)
-                .map(|c| c.tooltip.clone())
-                .unwrap_or_default();
-            self.hit_rects
-                .iter()
-                .find(|(t, _)| *t == hover)
-                .map(|(_, r)| *r)
-                .filter(|_| !code.is_empty())
-                .map(|r| (code, r))
-        } else {
-            None
-        };
+        let info = self.hover_tip(hover);
         // 锚点先算好：下面要可变借用气泡，`tip_anchor` 读的是窗口自身的状态。
         let anchor = info.as_ref().map(|(_, r)| self.tip_anchor(r));
         if let Some(tip) = self.tooltip.as_mut() {
@@ -2024,21 +2035,7 @@ impl CandidateWindow {
     #[cfg(any(windows, ext_presenter))]
     fn tooltip_target(&mut self) -> Option<(std::sync::Arc<wind_ui_types::TooltipDoc>, Rect, i32)> {
         let hover = self.tooltip_hover();
-        let info = if (0..TAG_PAGE_PREV).contains(&hover) {
-            let code = self
-                .candidates
-                .get(hover as usize)
-                .map(|c| c.tooltip.clone())
-                .unwrap_or_default();
-            self.hit_rects
-                .iter()
-                .find(|(t, _)| *t == hover)
-                .map(|(_, r)| *r)
-                .filter(|_| !code.is_empty())
-                .map(|r| (code, r, hover))
-        } else {
-            None
-        };
+        let info = self.hover_tip(hover).map(|(doc, r)| (doc, r, hover));
         self.tip_for.set(if info.is_some() { hover } else { -1 });
         info
     }
@@ -3038,7 +3035,7 @@ impl CandidateMouse {
     fn right_click(&mut self, x: f32, y: f32, (sx, sy): (i32, i32)) {
         let i = self.hit(x, y);
         self.hold_tooltip(Instant::now());
-        if i >= 0 {
+        if i >= 0 && i != wind_ui_types::CANDIDATE_SETTINGS {
             let _ = self.events.send(UiEvent::RequestCandidateMenu {
                 page_local: i as usize,
                 x: sx,
@@ -3167,6 +3164,15 @@ fn click_on_release(pressed: Option<i32>, hit: i32) -> Option<i32> {
     pressed.filter(|&p| p == hit)
 }
 
+fn candidate_click_event(tag: i32) -> UiEvent {
+    match tag {
+        wind_ui_types::CANDIDATE_SETTINGS => UiEvent::Toolbar(wind_ui_types::ToolbarAction::OpenSettings),
+        TAG_PAGE_PREV => UiEvent::Page(-1),
+        TAG_PAGE_NEXT => UiEvent::Page(1),
+        index => UiEvent::CandidateSelect(index as usize),
+    }
+}
+
 /// 从 lParam 解出 client 坐标（低/高 16 位有符号）
 fn mouse_pos(lparam: LPARAM) -> (f32, f32) {
     let v = lparam.0 as u32;
@@ -3275,12 +3281,7 @@ impl WindowMouse for CandidateMouse {
                     let (x, y) = mouse_pos(lparam);
                     self.release_decor(x, y, cursor_pos());
                     if let Some(p) = click_on_release(self.pressed.take(), self.hit(x, y)) {
-                        let ev = match p {
-                            TAG_PAGE_PREV => UiEvent::Page(-1),
-                            TAG_PAGE_NEXT => UiEvent::Page(1),
-                            i => UiEvent::CandidateSelect(i as usize),
-                        };
-                        let _ = self.events.send(ev);
+                        let _ = self.events.send(candidate_click_event(p));
                     }
                 }
                 Some(LRESULT(0))
@@ -7987,6 +7988,69 @@ mod render_golden;
 /// 场景已迁入 wind-scene；保留 `scene::` 这个路径名给本模块与子模块用。
 use wind_scene::candidate as scene;
 mod preview;
+
+#[cfg(all(test, windows))]
+mod settings_button_tests {
+    use super::*;
+    use wind_ui_types::{CANDIDATE_SETTINGS, ToolbarAction};
+
+    #[test]
+    fn settings_button_uses_its_own_right_edge_hit_at_each_scale() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut win = CandidateWindow::new(CandidateWindowConfig::default(), tx).unwrap();
+        win.enable_settings_button();
+        let words = ["这", "着", "者", "折", "哲", "遮", "浙"];
+        let items = words.iter().enumerate().map(|(i, word)| CandidateItem {
+            text_styled: Default::default(), text: (*word).into(), label: (i + 1).to_string(),
+            code: String::new(), tooltip: Default::default(), comment: Default::default(),
+            comment_above: Default::default(), no_index: false,
+        }).collect();
+        win.update("zhe", 3, "", items, 0, -1, 1, 3);
+        for (scale, dp_width, vertical) in [
+            (1.0, 980, false), (1.25, 400, false), (1.5, 320, false), (1.5, 980, true), (2.0, 320, true),
+        ] {
+            win.vertical = vertical;
+            win.scale = scale;
+            win.screen_extent = Some(((dp_width as f32 * scale) as u32, 900));
+            let (frame, pixels) = win.with_scene(|scene, input| {
+                let clock = scene::AnimClock { t: Duration::ZERO, showing: true, allowed: false };
+                let frame = scene.layout(input, clock, false);
+                let (w, h) = frame.size();
+                let mut pixels = vec![0; (w * h * 4) as usize];
+                scene.paint(&frame, &mut pixels, input.text_renderer, false);
+                (frame, pixels)
+            });
+            win.sync_hits(&frame);
+            let area = win.hit_rects.iter().find(|(tag, _)| *tag == CANDIDATE_SETTINGS).unwrap().1;
+            let (w, h) = frame.size();
+            assert!(area.x >= 0.0 && area.y >= 0.0 && area.x + area.w <= w as f32 + 0.5
+                && area.y + area.h <= h as f32 + 0.5, "settings {area:?} outside {w}×{h} at {scale}");
+            assert!(area.w >= 24.0 * scale && area.h >= 22.0 * scale);
+            for (tag, r) in &win.hit_rects {
+                if *tag != CANDIDATE_SETTINGS {
+                    assert!(r.intersect(&area).is_none(), "overlap with {tag}: {r:?}");
+                    assert!(r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w as f32 + 0.5 && r.y + r.h <= h as f32 + 0.5,
+                        "{tag}: {r:?} outside {w}×{h} at {scale}");
+                    if (0..words.len() as i32).contains(tag) {
+                        assert!(r.x + r.w <= area.x + 0.5);
+                    }
+                }
+            }
+            assert_eq!(win.hit_rects.iter().filter(|(tag,_)| (0..words.len() as i32).contains(tag)).count(), words.len());
+            let tag = win.mouse.borrow().hit(area.x + area.w / 2.0, area.y + area.h / 2.0);
+            assert_eq!(tag, CANDIDATE_SETTINGS);
+            assert!(matches!(candidate_click_event(click_on_release(Some(tag), tag).unwrap()), UiEvent::Toolbar(ToolbarAction::OpenSettings)));
+            assert!(click_on_release(Some(tag), 0).is_none());
+            assert!(click_on_release(Some(0), tag).is_none());
+            assert_eq!(win.hover_tip(tag).unwrap().0.to_plain_text(), "打开困困输入法设置");
+            if let Some(output) = std::env::var_os("KUNKUN_CANDIDATE_RENDER_DIR") {
+                let path = std::path::PathBuf::from(output).join(format!("candidate-{vertical}-{dp_width}.png"));
+                let rgba = scene::premultiplied_bgra_to_rgba(pixels);
+                image::save_buffer(path, &rgba, w, h, image::ColorType::Rgba8).unwrap();
+            }
+        }
+    }
+}
 pub use preview::PreviewQueue;
 mod skin_frame;
 

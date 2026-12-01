@@ -2,6 +2,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use wind_config::hotkey::{VOICE_CTRL_WIN, is_voice_ctrl_win};
 use windui::prelude::*;
 
 use crate::pages::dict::reactive::reactive_effect;
@@ -10,6 +11,9 @@ use crate::voice_binding;
 use crate::widgets::{page, section, setting_row_desc_signal};
 
 fn key_label(key: &str) -> String {
+    if is_voice_ctrl_win(key) {
+        return "左 Ctrl + Win".into();
+    }
     match key.trim().to_ascii_lowercase().as_str() {
         "rctrl" | "rcontrol" => "轻点右 Ctrl".into(),
         "lctrl" | "lcontrol" => "轻点左 Ctrl".into(),
@@ -17,6 +21,19 @@ fn key_label(key: &str) -> String {
         "lshift" => "轻点左 Shift".into(),
         key => crate::manifest::format_hotkey(key),
     }
+}
+
+fn custom_key(input: &str) -> String {
+    input
+        .trim()
+        .to_ascii_lowercase()
+        .split(['+', '＋'])
+        .map(|part| match part.trim() {
+            "左 ctrl" | "左ctrl" => "lctrl",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 fn summary(st: &AppState) -> String {
@@ -27,10 +44,15 @@ fn summary(st: &AppState) -> String {
     if keys.is_empty() {
         "已关闭".into()
     } else {
-        keys.iter()
+        let shortcuts = keys.iter()
             .map(|key| key_label(key))
             .collect::<Vec<_>>()
-            .join("、")
+            .join("、");
+        if keys.iter().any(|key| is_voice_ctrl_win(key)) {
+            format!("{shortcuts} · 使用困困输入法时，轻按两键并在半秒内松开。若 Chatterfly 也用这组全局键，请在其中一处换键。")
+        } else {
+            format!("{shortcuts} · 使用困困输入法时生效")
+        }
     }
 }
 
@@ -114,7 +136,7 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
         .on_click(move |ctx| {
             let current = voice_binding::keys(&menu_app.borrow());
             let mut items = Vec::new();
-            for key in ["rctrl", "lctrl", "ctrl+shift+y"] {
+            for key in ["rctrl", VOICE_CTRL_WIN, "lctrl", "ctrl+shift+y"] {
                 let app = menu_app.clone();
                 items.push(MenuItem::run(
                     key_label(key),
@@ -126,8 +148,12 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                         }
                     },
                     current.iter().any(|k| {
-                        wind_config::hotkey::parse_hotkey(k)
-                            == wind_config::hotkey::parse_hotkey(key)
+                        if key == VOICE_CTRL_WIN {
+                            is_voice_ctrl_win(k)
+                        } else {
+                            wind_config::hotkey::parse_hotkey(k)
+                                == wind_config::hotkey::parse_hotkey(key)
+                        }
                     }),
                 ));
             }
@@ -168,9 +194,9 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
         .child(
             Element::button("应用")
                 .small()
-                .enabled_when(move || draft.with(|v| v.contains('+')))
+                .enabled_when(move || draft.with(|v| v.contains(['+', '＋'])))
                 .on_click(move |ctx| {
-                    let key = draft.get().trim().to_ascii_lowercase();
+                    let key = custom_key(&draft.get());
                     match voice_binding::set_key(&apply.borrow(), Some(&key)) {
                         Ok(()) => editing.set(false),
                         Err(message) => ctx.toast_err(message),
@@ -250,13 +276,14 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
         );
 
     let sample = signal(String::new());
+    let test_hint = signal("点入输入框会执行上面的命令一次。".to_owned());
+    let test_attempt = signal(0u64);
     let tasks = state.net.clone();
-    let window = Rc::downgrade(app);
     let practice = Element::col()
         .width_match()
         .spacing(8)
         .padding_xy(0, 8)
-        .child(note("焦点进入输入框时，会执行上面的命令一次。"))
+        .child(Element::label_signal(test_hint).width_match().font_size(12.5).fg_role(Role::TextMuted))
         .child(
             Element::text_input(sample, "点这里开始试说…")
                 .width_match()
@@ -264,23 +291,31 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                 .wrap(true)
                 .height(84)
                 .on_focus(move |_| {
-                    if commit().is_ok() {
-                        let window = window.clone();
-                        tasks.spawn(
-                            |_| crate::rpc::run_voice_test(),
-                            move |result| {
-                                let Some(app) = window.upgrade() else { return };
-                                let state = app.borrow();
-                                if !state.main_window_closed.get() {
-                                    if let Err(error) =
-                                        result.unwrap_or_else(|| Err("执行语音命令失败。".into()))
-                                    {
-                                        state.notify_err(error);
-                                    }
-                                }
-                            },
-                        );
+                    let attempt = test_attempt.get().wrapping_add(1);
+                    test_attempt.set(attempt);
+                    if let Err(error) = commit() {
+                        test_hint.set(error);
+                        return;
                     }
+                    if saved_command.get().is_empty() {
+                        test_hint.set("请先在上方填写运行命令，再点这里试说。".into());
+                        return;
+                    }
+                    test_hint.set("正在启动语音命令…".into());
+                    tasks.spawn(
+                        |_| crate::rpc::run_voice_test(),
+                        move |result| {
+                            // A late reply belongs to the field that started it.
+                            if test_attempt.try_get() == Some(attempt) {
+                                let message = match result {
+                                    Some(Ok(())) => "已执行语音命令，听写结果会由所选程序填入。".to_owned(),
+                                    Some(Err(error)) => error,
+                                    None => "未能执行语音命令。".to_owned(),
+                                };
+                                test_hint.try_set(message);
+                            }
+                        },
+                    );
                 }),
         )
         .child(
@@ -307,16 +342,17 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
     )
 }
 
-fn note(text: &str) -> Element {
-    Element::label(text)
-        .width_match()
-        .font_size(12.5)
-        .fg_role(Role::TextMuted)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn left_ctrl_win_label_and_custom_input_match_the_service_key() {
+        assert_eq!(custom_key("左 Ctrl＋Win"), VOICE_CTRL_WIN);
+        assert!(is_voice_ctrl_win(&custom_key("Win + 左 Ctrl")));
+        assert_eq!(key_label(VOICE_CTRL_WIN), "左 Ctrl + Win");
+        assert_eq!(custom_key("Ctrl + Shift + Y"), "ctrl+shift+y");
+    }
 
     #[test]
     fn closing_with_a_focused_command_stages_the_edit_and_keeps_invalid_drafts_open() {

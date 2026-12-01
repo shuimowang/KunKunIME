@@ -45,7 +45,7 @@ const WIDTH_FULL_SVG: &str = include_str!("../res/icons/width_full.svg");
 /// 半角宽度：月牙（弯月）。
 const WIDTH_HALF_SVG: &str = include_str!("../res/icons/width_half.svg");
 /// 设置齿轮图标。
-const SETTING_SVG: &str = include_str!("../res/icons/setting.svg");
+pub(crate) const SETTING_SVG: &str = include_str!("../res/icons/setting.svg");
 /// 软键盘图标。**只有一张**：开关态由格底高亮表达（同 `Mode` 格的做法），而不像
 /// 标点 / 全半角那样两态两张图——那两格切换的是**输出形态**，两个状态各有自己的样子；
 /// 软键盘格切换的是**面板开合**，图标始终代表同一个东西。

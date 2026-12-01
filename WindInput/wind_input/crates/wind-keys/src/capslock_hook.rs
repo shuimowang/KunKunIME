@@ -51,6 +51,31 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use crate::alt_tap::AltEvent;
+#[cfg(windows)]
+pub use crate::voice_chord::VoiceFocus;
+
+#[cfg(windows)]
+static VOICE_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static VOICE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A real editable TSF context was gained or lost. Any change invalidates
+/// gestures already in flight, even when focus returns to the same process.
+#[cfg(windows)]
+pub fn set_voice_focus(token: u64) {
+    VOICE_TOKEN.store(token, Ordering::SeqCst);
+    VOICE_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+pub fn invalidate_voice_gesture() {
+    VOICE_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+pub fn voice_focus_current(origin: VoiceFocus) -> bool {
+    imp::voice_focus() == Some(origin)
+}
 
 /// 钩子此刻是否应当吃掉 CapsLock。
 ///
@@ -81,6 +106,8 @@ pub enum CapsEvent {
 pub enum HookEvent {
     Caps(CapsEvent),
     Alt(AltEvent),
+    #[cfg(windows)]
+    Voice(VoiceFocus),
 }
 
 /// Alt 闸门：`alt_tap::GATE_*` 位，0 = 不接管 Alt。由协调器随候选窗显隐更新。
@@ -167,7 +194,8 @@ pub(crate) fn decide_eat(is_down: bool, should_eat: bool, eaten_down: bool) -> (
 mod imp {
     use super::{ALT_GATE, ALT_PID, CALLBACK, CapsEvent, HookEvent, IDLE_PID, SHOULD_EAT};
     use crate::alt_tap::{AltPress, Origin, decide_alt};
-    use crate::key_inject::{INJECT_MARK, send_alt_release_masked};
+    use crate::key_inject::{INJECT_MARK, send_modifier_release_masked};
+    use crate::voice_chord::{Chord, LEFT_CTRL, LEFT_WIN, RIGHT_WIN, VoiceFocus};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc;
@@ -179,7 +207,8 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
         KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PostThreadMessageW,
-        SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+        SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
+        WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN,
     };
 
     const VK_CAPITAL: u32 = 0x14;
@@ -265,7 +294,7 @@ mod imp {
             return false;
         }
         !v.mask
-            || send_alt_release_masked(
+            || send_modifier_release_masked(
                 info.vkCode,
                 info.scanCode,
                 (info.flags & LLKHF_EXTENDED).0 != 0,
@@ -306,10 +335,120 @@ mod imp {
         fg_pid == pid
     }
 
+    thread_local! {
+        static VOICE_PRESS: Cell<Chord> = Cell::new(Chord::default());
+        static WATCH_VOICE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn voice_focus() -> Option<VoiceFocus> {
+        let generation = super::VOICE_GENERATION.load(Ordering::SeqCst);
+        let token = super::VOICE_TOKEN.load(Ordering::SeqCst);
+        if token == 0 {
+            return None;
+        }
+        let window = unsafe { GetForegroundWindow() };
+        if window.0.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(window, Some(&mut pid));
+        }
+        (pid != 0
+            && pid == (token >> 32) as u32
+            && generation == super::VOICE_GENERATION.load(Ordering::SeqCst))
+        .then_some(VoiceFocus {
+            token,
+            generation,
+            window: window.0 as usize,
+        })
+    }
+
+    fn cancel_voice() {
+        VOICE_PRESS.with(|s| {
+            let mut chord = s.get();
+            chord.interrupt();
+            s.set(chord);
+        });
+    }
+
+    unsafe extern "system" fn voice_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        // Buttons and wheel use only the message kind. Never inspect mouse positions.
+        if code == HC_ACTION
+            && w.0 as u32 != WM_MOUSEMOVE
+            && VOICE_PRESS.with(|s| s.get().pending())
+        {
+            cancel_voice();
+        }
+        unsafe { CallNextHookEx(None, code, w, l) }
+    }
+
+    fn handle_voice(info: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
+        let bit = match info.vkCode {
+            0xA2 => LEFT_CTRL,
+            0x11 if (info.flags & LLKHF_EXTENDED).0 == 0 => LEFT_CTRL,
+            0x5B => LEFT_WIN,
+            0x5C => RIGHT_WIN,
+            _ => {
+                if VOICE_PRESS.with(|s| s.get().pending()) {
+                    cancel_voice();
+                }
+                return false;
+            }
+        };
+        if (info.flags & LLKHF_INJECTED).0 != 0 {
+            cancel_voice();
+            return false;
+        }
+        let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let mut chord = VOICE_PRESS.get();
+        let mut focus = voice_focus();
+        let held = |vk: i32| unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 };
+        if down && focus.is_some() && chord.accepting_partner(bit) {
+            // An ordinary key or mouse button already held before Ctrl/Win
+            // may never have sent another event during this attempt. Check
+            // only for the presence of such a key, once as the pair forms.
+            if (1..=254).any(|vk| !matches!(vk, 0x11 | 0xA2 | 0x5B | 0x5C) && held(vk)) {
+                chord.interrupt();
+            }
+        }
+        if focus.is_some() && down && !chord.pending() {
+            // Do not adopt a gesture that began before this context became active.
+            if [0x01, 0x02, 0x04, 0x05, 0x06, 0x10, 0x12, 0xA3]
+                .into_iter()
+                .any(held)
+                || (bit != LEFT_CTRL && held(0xA2))
+                || (bit != LEFT_WIN && held(0x5B))
+                || (bit != RIGHT_WIN && held(0x5C))
+            {
+                focus = None;
+            }
+        }
+        let outcome = chord.key(bit, down, info.time, focus);
+        VOICE_PRESS.set(chord);
+        if outcome.mask_win_release
+            && !send_modifier_release_masked(
+                info.vkCode,
+                info.scanCode,
+                (info.flags & LLKHF_EXTENDED).0 != 0,
+            )
+        {
+            cancel_voice();
+            return false; // Never leave a modifier stuck if Windows rejects injection.
+        }
+        if let Some(origin) = outcome.trigger
+            && let Some(cb) = CALLBACK.get()
+        {
+            cb(HookEvent::Voice(origin));
+        }
+        outcome.mask_win_release
+    }
+
     /// 已安装的钩子。Drop 即卸载（停消息泵 → 线程内 `UnhookWindowsHookEx` → join）。
     pub struct CapsLockHook {
         thread_id: u32,
         join: Option<std::thread::JoinHandle<()>>,
+        pub voice_requested: bool,
     }
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -321,11 +460,19 @@ mod imp {
             || IDLE_PID.load(Ordering::Relaxed) != 0
             || EATEN_DOWN.load(Ordering::Relaxed);
         let alt_active = ALT_GATE.load(Ordering::Relaxed) != 0 || ALT_OWED.load(Ordering::Relaxed);
+        let voice_active = WATCH_VOICE.get()
+            && (super::VOICE_TOKEN.load(Ordering::Relaxed) != 0 || VOICE_PRESS.get().pending());
         // SAFETY: 文档保证 nCode == HC_ACTION 时 lParam 指向有效的 KBDLLHOOKSTRUCT。
-        let info = (code == HC_ACTION && (caps_active || alt_active))
+        let info = (code == HC_ACTION && (caps_active || alt_active || voice_active))
             .then(|| unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) })
             // 我们自己补发的事件一律放行，两侧状态都不碰。
             .filter(|info| info.dwExtraInfo != INJECT_MARK);
+        if let Some(info) = info
+            && voice_active
+            && handle_voice(info, wparam.0 as u32)
+        {
+            return LRESULT(1);
+        }
         if let Some(info) = info
             && alt_active
             && handle_alt(info, wparam.0 as u32)
@@ -384,7 +531,7 @@ mod imp {
         /// 安装钩子。`on_press` 在钩子线程执行，**必须只做非阻塞投递**（见模块文档约束 1）。
         ///
         /// 回调只能设置一次（`OnceLock`）——钩子的装卸可以反复，回调本身是进程级常量。
-        pub fn install(on_press: super::PressCallback) -> anyhow::Result<Self> {
+        pub fn install(on_press: super::PressCallback, voice: bool) -> anyhow::Result<Self> {
             let _ = CALLBACK.set(on_press);
             // 装卸之间若卡着一次未配对的 down（卸载恰好发生在用户按住 CapsLock 时），
             // 重装后第一个 keyup 会被误吃 ⇒ 用户在别的应用里 CapsLock 按不动。清零。
@@ -402,6 +549,20 @@ mod imp {
                             return;
                         }
                     };
+                    let mouse = if voice {
+                        match SetWindowsHookExW(WH_MOUSE_LL, Some(voice_mouse), None, 0) {
+                            Ok(mouse) => {
+                                WATCH_VOICE.set(true);
+                                Some(mouse)
+                            }
+                            Err(e) => {
+                                error!("语音快捷键无法检查鼠标组合，已禁用本次手势：{e}");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let tid = windows::Win32::System::Threading::GetCurrentThreadId();
                     let _ = tx.send(Ok(tid));
 
@@ -410,6 +571,9 @@ mod imp {
                     let mut msg = MSG::default();
                     while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
 
+                    if let Some(mouse) = mouse {
+                        let _ = UnhookWindowsHookEx(mouse);
+                    }
                     if let Err(e) = UnhookWindowsHookEx(hook) {
                         error!("全局键盘钩子卸载失败: {e}");
                     } else {
@@ -423,6 +587,7 @@ mod imp {
                     Ok(Self {
                         thread_id,
                         join: Some(join),
+                        voice_requested: voice,
                     })
                 }
                 Ok(Err(e)) => anyhow::bail!("{e}"),
@@ -453,10 +618,12 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     /// 非 Windows 平台的空壳：安装恒失败，调用方按「功能不可用」降级。
-    pub struct CapsLockHook;
+    pub struct CapsLockHook {
+        pub voice_requested: bool,
+    }
 
     impl CapsLockHook {
-        pub fn install(_on_press: super::PressCallback) -> anyhow::Result<Self> {
+        pub fn install(_on_press: super::PressCallback, _voice: bool) -> anyhow::Result<Self> {
             anyhow::bail!("低级键盘钩子仅 Windows 可用")
         }
     }

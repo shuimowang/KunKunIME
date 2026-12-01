@@ -899,8 +899,6 @@ pub struct AppState {
     pub update_dialog_visible: Signal<bool>,
     /// 设置向导可见标志。
     pub wizard_visible: Signal<bool>,
-    /// 向导「下次不再弹出」勾选态，初值取自 `[ui] wizard_dismissed`。
-    pub wizard_dont_show: Signal<bool>,
     pub wizard_phase: Signal<WizardPhase>,
     /// 当前向导会话；`None` = 向导没开。
     pub wizard: Rc<RefCell<Option<WizardSession>>>,
@@ -1164,7 +1162,6 @@ impl AppState {
         let setting_load = setting_config::load();
         // 先取出，下面 setting_load.config 会被移动进结构体
         let setting_load_update_auto_check = setting_load.config.update.auto_check;
-        let setting_load_wizard_dismissed = setting_load.config.ui.wizard_dismissed;
         // 定制版隐藏的设置项（`[settings] hide`）与用户自己的精简清单。页面与搜索索引必须用
         // 同一份清单：各折各的，就会搜到一项、点过去却什么都没有。
         let manifest_show_all = setting_load.config.ui.show_custom_hidden_settings;
@@ -1306,7 +1303,6 @@ impl AppState {
 
             update_dialog_visible: signal(false),
             wizard_visible: signal(false),
-            wizard_dont_show: signal(setting_load_wizard_dismissed),
             wizard_phase: signal(WizardPhase::Welcome),
             wizard: Rc::new(RefCell::new(None)),
             wizard_rev: signal(0),
@@ -1726,14 +1722,17 @@ impl AppState {
         self.manifest_user_hide_key = user_key;
     }
 
-    /// 持久化设置向导「下次不再弹出」。
-    pub fn save_wizard_dismissed(&mut self, on: bool) {
-        // 单测不落盘：`wind_setting.toml` 的路径没有测试覆盖口，落盘就写进开发机的真实用户目录。
-        if cfg!(test) {
-            self.setting_config.ui.wizard_dismissed = on;
+    /// 记住首次设置已完成或已跳过；手动打开向导始终可用。
+    pub fn save_wizard_dismissed(&mut self) {
+        if self.setting_config.ui.wizard_dismissed {
             return;
         }
-        self.save_ui_state(|ui| ui.wizard_dismissed = on);
+        // 单测不落盘：`wind_setting.toml` 的路径没有测试覆盖口，落盘就写进开发机的真实用户目录。
+        if cfg!(test) {
+            self.setting_config.ui.wizard_dismissed = true;
+            return;
+        }
+        self.save_ui_state(|ui| ui.wizard_dismissed = true);
     }
 
     /// 持久化扩展程序隐私提示「已同意」。
