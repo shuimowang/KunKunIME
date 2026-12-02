@@ -265,7 +265,8 @@ impl VoiceExclusions {
 }
 
 /// Current effective selection shared by the dictionary manager and voice input.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct VoiceDictionarySelection {
     pub main: bool,
     pub libraries: Vec<String>,
