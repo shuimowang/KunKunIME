@@ -1,8 +1,8 @@
 [custom]
 id = "kunkun-pinyin"
 name = "困困拼音"
-version = "0.1.17"
-base_version = "0.1.17"
+version = "0.1.18"
+base_version = "0.1.18"
 
 [schemas]
 hide = ["wubi86", "wubi86_pinyin"]
