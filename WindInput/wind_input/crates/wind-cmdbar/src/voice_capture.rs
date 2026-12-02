@@ -182,6 +182,12 @@ fn decode(bytes: &[u8], quicker_action: bool) -> Result<String> {
         .unwrap_or(bytes);
     let text = if quicker_action {
         // Encode in the action, before the launcher's console can lose Unicode characters.
+        if record
+            .get(..6)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(b"error:"))
+        {
+            bail!("Quicker 未完成听写，可能是动作运行失败或等待超时。请在 Quicker 中检查后重试。");
+        }
         let payload = record.strip_prefix(QUICKER_PREFIX).ok_or_else(|| {
             anyhow!("Quicker 未返回配套动作的听写结果，请检查 Quicker 的运行状态和「困困输入法」动作版本。")
         })?;
@@ -254,6 +260,21 @@ mod tests {
                 .contains("Quicker")
         );
         assert_eq!(decode(b"KKVOICE/2:T0s=", false).unwrap(), "KKVOICE/2:T0s=");
+    }
+
+    #[test]
+    fn voice_capture_quicker_timeout_is_not_an_encoding_error() {
+        for error in [
+            b"Error:\xb3\xac\xca\xb1\xce\xb4\xca\xd5\xb5\xbd\xcf\xec\xd3\xa6\r\n".as_slice(),
+            "Error:超时未收到响应\r\n".as_bytes(),
+        ] {
+            assert!(
+                decode(error, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("超时")
+            );
+        }
     }
 
     #[test]
