@@ -95,7 +95,7 @@ try {
         $rel = $file.Replace('/', [IO.Path]::DirectorySeparatorChar)
         Assert-Condition ($before[$rel] -eq $after[$rel]) "Personal file changed: $file"
     }
-    if ("$oldVersion/$newVersion" -in '0.1.13/0.1.14', '0.1.14/0.1.15', '0.1.15/0.1.16', '0.1.16/0.1.17') {
+    if ("$oldVersion/$newVersion" -in '0.1.13/0.1.14', '0.1.14/0.1.15', '0.1.15/0.1.16', '0.1.16/0.1.17', '0.1.17/0.1.18') {
         Assert-Condition ([KunkunTsfStatus]::SameComponent($priorDll, $dll)) 'Version-only DLL changes should not prompt for system registration.'
     }
     $bytes = [IO.File]::ReadAllBytes($dll)
