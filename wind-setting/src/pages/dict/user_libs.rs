@@ -1500,26 +1500,27 @@ mod tests {
             st.schemas.borrow_mut()[0].kind = "pinyin".into();
             st.refresh_user_libs();
             assert!(st.libs.voice_available.get());
+            assert!(st.libs.voice_checked.get());
             st.toggle_voice_dictionary();
             assert_eq!(
                 calls_of("userDicts.setVoiceEnabled"),
-                vec![json!({"schemaId":"wb","enabled":true})]
+                vec![json!({"schemaId":"wb","enabled":false})]
             );
-            assert!(st.libs.voice_checked.get());
-            select(&st, Some("成语"));
             assert!(!st.libs.voice_checked.get());
+            select(&st, Some("成语"));
+            assert!(st.libs.voice_checked.get());
             st.toggle_voice_dictionary();
             assert_eq!(
                 calls_of("userDicts.setVoiceEnabled"),
-                vec![json!({"schemaId":"wb","name":"成语","enabled":true})]
+                vec![json!({"schemaId":"wb","name":"成语","enabled":false})]
             );
-            assert!(st.libs.voice_checked.get());
+            assert!(!st.libs.voice_checked.get());
             crate::rpc::force_mock_error("userDicts.setVoiceEnabled", Some("只读"));
             st.toggle_voice_dictionary();
             crate::rpc::force_mock_error("userDicts.setVoiceEnabled", None);
-            assert!(st.libs.voice_checked.get());
+            assert!(!st.libs.voice_checked.get());
             select(&st, None);
-            assert!(st.libs.voice_checked.get());
+            assert!(!st.libs.voice_checked.get());
         });
     }
 

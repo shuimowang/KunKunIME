@@ -3,6 +3,23 @@ use crate::{Expr, Phrase, ast::StringPart};
 use anyhow::{Result, anyhow, bail, ensure};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(windows, test))]
+const MAX_TEXT_BYTES: usize = 64 * 1024;
+#[cfg(any(windows, test))]
+const QUICKER_PREFIX: &[u8] = b"KKVOICE/2:";
+#[cfg(any(windows, test))]
+const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
+
+#[cfg(any(windows, test))]
+fn max_stdout_bytes(quicker: bool) -> usize {
+    let payload = if quicker {
+        QUICKER_PREFIX.len() + MAX_TEXT_BYTES.div_ceil(3) * 4
+    } else {
+        MAX_TEXT_BYTES
+    };
+    payload + UTF8_BOM.len() + 2 // optional stdout BOM and terminal CRLF
+}
+
 #[derive(Debug, PartialEq)]
 pub struct VoiceCommand {
     program: PathBuf,
@@ -83,8 +100,9 @@ impl VoiceCommand {
             System::Pipes::PeekNamedPipe,
         };
 
-        const LIMIT: usize = 65536 + 16; // allow room for the provider's status header
-        if self.quicker_action() {
+        let quicker = self.quicker_action();
+        let limit = max_stdout_bytes(quicker);
+        if quicker {
             ensure!(
                 self.args.iter().any(|a| a
                     .strip_prefix("-c")
@@ -130,7 +148,7 @@ impl VoiceCommand {
                 }
                 if available > 0 {
                     ensure!(
-                        bytes.len() + available as usize <= LIMIT,
+                        available as usize <= limit - bytes.len(),
                         "语音识别返回的文本超过 64 KiB。"
                     );
                     let mut chunk = [0u8; 8192];
@@ -141,7 +159,7 @@ impl VoiceCommand {
                 }
                 if let Some(status) = exit {
                     ensure!(status.success(), "语音识别程序退出异常（{status}）。");
-                    return decode(&bytes, self.quicker_action());
+                    return decode(&bytes, quicker);
                 }
                 std::thread::sleep(Duration::from_millis(30));
             }
@@ -156,24 +174,36 @@ impl VoiceCommand {
 
 #[cfg(any(windows, test))]
 fn decode(bytes: &[u8], quicker_action: bool) -> Result<String> {
-    let s = std::str::from_utf8(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes))
-        .map_err(|_| anyhow!("语音识别命令需要以 UTF-8 返回文本。"))?;
-    ensure!(!s.contains('\0'), "语音识别返回了无效文本。");
-    // A console program typically terminates its result with WriteLine.
-    let s = if quicker_action {
-        s.strip_prefix("KKVOICE/1\r\n")
-            .or_else(|| s.strip_prefix("KKVOICE/1\n"))
-            .ok_or_else(|| anyhow!("Quicker 动作没有返回听写结果，请检查动作版本和运行状态。"))?
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let bytes = bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes);
+    let record = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(bytes);
+    let text = if quicker_action {
+        // Encode in the action, before the launcher's console can lose Unicode characters.
+        let payload = record.strip_prefix(QUICKER_PREFIX).ok_or_else(|| {
+            anyhow!("Quicker 未返回配套动作的听写结果，请检查 Quicker 的运行状态和「困困输入法」动作版本。")
+        })?;
+        let decoded = STANDARD
+            .decode(payload)
+            .map_err(|_| anyhow!("Quicker 返回的听写数据不完整，请重试。"))?;
+        String::from_utf8(decoded)
+            .map_err(|_| anyhow!("Quicker 动作返回了无效听写文本，请更新配套动作。"))?
     } else {
-        s.strip_suffix("\r\n")
-            .or_else(|| s.strip_suffix('\n'))
-            .unwrap_or(s)
+        std::str::from_utf8(record)
+            .map_err(|_| anyhow!("自定义语音命令需要以 UTF-8 返回文本。"))?
+            .to_owned()
     };
-    ensure!(s.len() <= 65536, "语音识别返回的文本超过 64 KiB。");
-    Ok(if s.trim().is_empty() {
+    ensure!(
+        text.len() <= MAX_TEXT_BYTES,
+        "语音识别返回的文本超过 64 KiB。"
+    );
+    ensure!(!text.contains('\0'), "语音识别返回了无效文本。");
+    Ok(if text.trim().is_empty() {
         String::new()
     } else {
-        s.to_owned()
+        text
     })
 }
 
@@ -196,8 +226,46 @@ mod tests {
         );
         assert_eq!(decode(b"\r\n", false).unwrap(), "");
         assert!(decode(b"bad\xff", false).is_err());
-        assert_eq!(decode(b"KKVOICE/1\nOK", true).unwrap(), "OK");
-        assert_eq!(decode(b"KKVOICE/1\r\n", true).unwrap(), "");
+        assert_eq!(decode(b"KKVOICE/2:T0s=", true).unwrap(), "OK");
+        assert_eq!(decode(b"KKVOICE/2:", true).unwrap(), "");
         assert!(decode(b"OK", true).is_err());
+    }
+
+    #[test]
+    fn voice_capture_quicker_transports_unicode_independently_of_the_console() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        // Identical bytes captured from QuickerStarter under CP936 and CP65001.
+        assert_eq!(
+            decode(b"KKVOICE/2:5rKI56Ca8KCut/CfkqwgQUJD77yM56ys5LqM6KGM", true).unwrap(),
+            "沈砚𠮷💬 ABC，第二行"
+        );
+        let text = "沈砚与𠮷🙂\r\n第二行\n";
+        let record = format!("KKVOICE/2:{}\r\n", STANDARD.encode(text));
+        assert!(record.is_ascii());
+        assert_eq!(decode(record.as_bytes(), true).unwrap(), text);
+        assert!(decode(b"KKVOICE/2:////", true).is_err());
+        assert!(decode(b"KKVOICE/2:bad!", true).is_err());
+        assert!(decode(b"KKVOICE/2:AA==", true).is_err());
+        // An unframed error in the system code page must not be treated as speech.
+        assert!(
+            decode(b"\xb4\xed\xce\xf3", true)
+                .unwrap_err()
+                .to_string()
+                .contains("Quicker")
+        );
+        assert_eq!(decode(b"KKVOICE/2:T0s=", false).unwrap(), "KKVOICE/2:T0s=");
+    }
+
+    #[test]
+    fn voice_capture_bounds_apply_to_the_decoded_transcript() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        for n in [MAX_TEXT_BYTES, MAX_TEXT_BYTES + 1] {
+            let payload = STANDARD.encode("x".repeat(n));
+            let record = [UTF8_BOM, QUICKER_PREFIX, payload.as_bytes(), b"\r\n"].concat();
+            if n == MAX_TEXT_BYTES {
+                assert_eq!(record.len(), max_stdout_bytes(true));
+            }
+            assert_eq!(decode(&record, true).is_ok(), n == MAX_TEXT_BYTES);
+        }
     }
 }

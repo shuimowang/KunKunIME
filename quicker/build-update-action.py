@@ -10,9 +10,10 @@ SHARED_ID = "97a34a52-d2fd-4505-ab9b-0961e7718c53"
 SUBPROGRAM = "定位或准备困困输入法"
 CHECK_NOTE = "检查 Windows 正式版"
 VOICE_CONDITION = '{quicker_in_param} == "voice"'
-# QuickerStarter writes "OK" for an empty action return. Frame even an empty
-# recognition result, so cancellation and the dictated word "OK" stay distinct.
-VOICE_RETURN = '$="KKVOICE/1\\n" + {voiceText}'
+# QuickerStarter may encode stdout using the Windows console code page.
+# ASCII framing keeps every UTF-8 byte intact even there, including on cancel.
+OLD_VOICE_RETURN = '$="KKVOICE/1\\n" + {voiceText}'
+VOICE_RETURN = '$="KKVOICE/2:" + {voiceText}'
 
 
 def variable(key, *, is_input=False, is_output=False):
@@ -45,6 +46,9 @@ def ensure_voice_input(action):
                      if item.get("InputParams", {}).get("condition", {}).get("Value") == "$=" + VOICE_CONDITION]
     if voice_entries and voice_entries != [0]:
         raise ValueError("The voice branch must occur once, before checking for an installation.")
+    encode = step("stringProcess", "将识别原文编码为 UTF-8 Base64", {
+        "data": '$={voiceText} ?? ""', "method": "base64Encode", "srcEncoding": "utf-8",
+        "stopIfFail": "1"}, {"output": "voiceText"})
     return_text = step("stop", "返回识别文本给困困", {"method": "default", "return": VOICE_RETURN})
     if not voice_entries:
         if any(v["Key"] == "voiceText" for v in payload["Variables"]):
@@ -52,7 +56,7 @@ def ensure_voice_input(action):
         payload["Variables"].append(dict(variable("voiceText"), Desc="识别原文"))
         record = step("recordSound", "说完停顿 1.5 秒后识别", {
             "operation": "asr_auto", "asrSilenceSeconds": "1.5", "stopIfFail": "0"}, {"speechContent": "voiceText"})
-        voice = branch("语音输入", VOICE_CONDITION, [record, return_text])
+        voice = branch("语音输入", VOICE_CONDITION, [record, encode, return_text])
         voice["ElseSteps"] = []
         steps.insert(0, voice)
     else:
@@ -66,12 +70,22 @@ def ensure_voice_input(action):
                     or voice[2].get("Note") != "有识别文字时再填入"):
                 raise ValueError("Unexpected customized voice steps.")
             voice[1]["InputParams"]["stopIfFail"] = {"Value": "0"}
-            steps[0]["IfSteps"] = [voice[1], return_text]
+            steps[0]["IfSteps"] = [voice[1], encode, return_text]
             other_steps = json.dumps(steps + payload["SubPrograms"], ensure_ascii=False)
             payload["Variables"] = [v for v in payload["Variables"]
                                     if v["Key"] not in {"voiceStartWindow", "voiceEndWindow"}
                                     or v["Key"] in other_steps]
-        elif shape != ["sys:recordSound", "sys:stop"] or voice[-1]["InputParams"].get("return", {}).get("Value") != VOICE_RETURN:
+        elif (shape == ["sys:recordSound", "sys:stop"]
+              and voice[0]["OutputParams"].get("speechContent") == "voiceText"
+              and voice[-1]["InputParams"].get("return", {}).get("Value") == OLD_VOICE_RETURN):
+            steps[0]["IfSteps"] = [voice[0], encode, return_text]
+        elif (shape != ["sys:recordSound", "sys:stringProcess", "sys:stop"]
+              or voice[0]["OutputParams"].get("speechContent") != "voiceText"
+              or voice[1]["InputParams"].get("method", {}).get("Value") != "base64Encode"
+              or voice[1]["InputParams"].get("srcEncoding", {}).get("Value") != "utf-8"
+              or voice[1]["InputParams"].get("data", {}).get("Value") != '$={voiceText} ?? ""'
+              or voice[1]["OutputParams"].get("output") != "voiceText"
+              or voice[-1]["InputParams"].get("return", {}).get("Value") != VOICE_RETURN):
             raise ValueError("Cannot identify the existing voice return branch.")
 
     options = action["Options"]

@@ -2796,7 +2796,7 @@ pub(crate) fn mock_reply(method: &str, params: &Value) -> Value {
             "ok": true, "imported": 2, "skipped": 0, "format": "rime", "rejected": 0
         }),
         "userDicts.setEnabled" => json!({ "ok": true, "live": true }),
-        "userDicts.voiceSelection" => json!({ "main":false, "libraries":[] }),
+        "userDicts.voiceSelection" => json!({ "main":true, "libraries":["成语", "hangye"] }),
         "userDicts.setVoiceEnabled" => json!({ "ok": true }),
         "stats.summary" => mock_stats_summary(),
         "stats.clear" => json!({ "ok": true }),

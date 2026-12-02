@@ -328,16 +328,14 @@ mod tests {
                 .add_user_dict_entry("pinyin", "小说", "shen yan", "沈彦", 0, Some(3))
                 .unwrap();
             let test = || core.voice_suggestions("沈燕来了").unwrap();
-            assert!(test().is_empty());
-            store
-                .set_voice_dictionary_enabled(Some("小说"), true)
-                .unwrap();
-            assert_eq!(test()[0].alternatives, ["沈彦"]);
-            store.set_voice_dictionary_enabled(None, true).unwrap();
             assert_eq!(test()[0].alternatives, ["沈砚", "沈彦"]);
+            store.set_voice_dictionary_enabled(None, false).unwrap();
+            assert_eq!(test()[0].alternatives, ["沈彦"]);
             store
                 .set_voice_dictionary_enabled(Some("小说"), false)
                 .unwrap();
+            assert!(test().is_empty());
+            store.set_voice_dictionary_enabled(None, true).unwrap();
             assert_eq!(test()[0].alternatives, ["沈砚"]);
             store.remove_user_word("pinyin", "shenyan", "沈砚").unwrap();
             assert!(test().is_empty());

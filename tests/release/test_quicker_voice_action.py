@@ -44,14 +44,31 @@ class QuickerVoiceActionTests(unittest.TestCase):
         self.assertEqual(ordinary[-1]["IfSteps"][0]["InputParams"]["var:operation"]["Value"], "check")
         self.assertEqual(action["Options"]["MinQuickerVersion"], "2.3.51")
         self.assertEqual(voice["InputParams"]["condition"]["Value"], '$={quicker_in_param} == "voice"')
-        record, stop = voice["IfSteps"]
+        record, encode, stop = voice["IfSteps"]
         self.assertEqual(record["StepRunnerKey"], "sys:recordSound")
         self.assertEqual(record["InputParams"]["operation"]["Value"], "asr_auto")
         self.assertEqual(record["InputParams"]["asrSilenceSeconds"]["Value"], "1.5")
         self.assertEqual(record["InputParams"]["stopIfFail"]["Value"], "0")
         self.assertEqual(record["OutputParams"], {"speechContent": "voiceText"})
+        self.assertEqual(encode["StepRunnerKey"], "sys:stringProcess")
+        self.assertEqual(encode["InputParams"]["method"]["Value"], "base64Encode")
+        self.assertEqual(encode["InputParams"]["srcEncoding"]["Value"], "utf-8")
+        self.assertEqual(encode["OutputParams"], {"output": "voiceText"})
         self.assertEqual(stop["StepRunnerKey"], "sys:stop")
-        self.assertEqual(stop["InputParams"]["return"]["Value"], '$="KKVOICE/1\\n" + {voiceText}')
+        self.assertEqual(stop["InputParams"]["return"]["Value"], '$="KKVOICE/2:" + {voiceText}')
+
+    def test_upgrade_previous_text_return_preserves_recorder_and_normal_steps(self):
+        action = BUILDER["build"](launcher_export())
+        steps = action["OperationPayload"]["Steps"]
+        voice = steps[0]["IfSteps"]
+        record = deepcopy(voice[0])
+        original_normal_steps = deepcopy(steps[1:])
+        voice.pop(1)
+        voice[-1]["InputParams"]["return"]["Value"] = '$="KKVOICE/1\\n" + {voiceText}'
+        BUILDER["ensure_voice_input"](action)
+        self.assertEqual(steps[0]["IfSteps"][0], record)
+        self.assertEqual(steps[0]["IfSteps"][1]["InputParams"]["method"]["Value"], "base64Encode")
+        self.assertEqual(steps[1:], original_normal_steps)
 
     def test_rebuilding_preserves_a_customized_voice_branch_and_higher_host_version(self):
         action = BUILDER["build"](launcher_export())
@@ -73,7 +90,7 @@ class QuickerVoiceActionTests(unittest.TestCase):
                                  for key in ["voiceStartWindow", "voiceEndWindow"]]
         original_launcher = deepcopy(payload["Steps"][1:])
         BUILDER["ensure_voice_input"](action)
-        self.assertEqual([s["StepRunnerKey"] for s in voice["IfSteps"]], ["sys:recordSound", "sys:stop"])
+        self.assertEqual([s["StepRunnerKey"] for s in voice["IfSteps"]], ["sys:recordSound", "sys:stringProcess", "sys:stop"])
         self.assertEqual(voice["IfSteps"][0]["InputParams"]["asrSilenceSeconds"]["Value"], "2.0")
         self.assertEqual(payload["Steps"][1:], original_launcher)
         self.assertFalse(any(v["Key"] in ("voiceStartWindow", "voiceEndWindow") for v in payload["Variables"]))
