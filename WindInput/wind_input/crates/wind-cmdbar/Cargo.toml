@@ -17,5 +17,8 @@ wind-config = { path = "../wind-config" }
 # 农历换算与中文数字读法：`date()` 的记号与短语 `$变量` 同源（纯逻辑，无平台依赖）。
 wind-quick-input = { path = "../wind-quick-input" }
 
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Pipes"] }
+
 [lints]
 workspace = true

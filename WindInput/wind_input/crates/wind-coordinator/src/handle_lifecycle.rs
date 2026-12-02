@@ -938,6 +938,11 @@ impl Coordinator {
             BoundAction::SwitchSchema(id) => self.run_switch_schema_action(id, trigger_vk),
             BoundAction::Action(a) => self.run_dispatch_action(a),
             BoundAction::Command(expr) => {
+                #[cfg(windows)]
+                if self.rt().config.voice_command() == Some(expr.as_str()) {
+                    self.start_voice_command(expr, wind_keys::capslock_hook::current_voice_focus());
+                    return Some(KeyAction::Consumed);
+                }
                 self.run_bound_command(expr);
                 Some(KeyAction::Consumed)
             }

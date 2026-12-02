@@ -6181,6 +6181,13 @@ impl Coordinator {
         origin: crate::session_exit::ActionOrigin,
     ) -> Option<KeyAction> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(windows)]
+        if state.voice_review.is_some() {
+            self.voice_pick(&mut state, idx);
+            drop(state);
+            self.push_hotkey_session_if_changed();
+            return Some(KeyAction::Consumed);
+        }
         // 联想候选就住在 `candidates` 里，故本函数**原样适用**——鼠标点选联想词与点选
         // 普通候选走的是同一条 `commit_selected`，无需分支。移动端的候选栏全靠这条通路。
         if idx >= state.candidates.len() {

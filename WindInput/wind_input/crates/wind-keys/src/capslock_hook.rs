@@ -77,6 +77,11 @@ pub fn voice_focus_current(origin: VoiceFocus) -> bool {
     imp::voice_focus() == Some(origin)
 }
 
+#[cfg(windows)]
+pub fn current_voice_focus() -> Option<VoiceFocus> {
+    imp::voice_focus()
+}
+
 /// 钩子此刻是否应当吃掉 CapsLock。
 ///
 /// 由协调器随「有没有输入会话」实时更新。★ 它为 true 的时间窗必须尽量短：钩子是**全局**的，
@@ -351,16 +356,22 @@ mod imp {
             return None;
         }
         let mut pid = 0;
-        unsafe {
-            GetWindowThreadProcessId(window, Some(&mut pid));
-        }
+        let tid = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let control = if tid != 0 && unsafe { GetGUIThreadInfo(tid, &mut gui) }.is_ok() {
+            gui.hwndFocus
+        } else { Default::default() };
+        let mut edit_pid = 0;
+        if !control.0.is_null() { unsafe { GetWindowThreadProcessId(control, Some(&mut edit_pid)); } }
         (pid != 0
-            && pid == (token >> 32) as u32
+            && (pid == (token >> 32) as u32 || edit_pid == (token >> 32) as u32)
             && generation == super::VOICE_GENERATION.load(Ordering::SeqCst))
         .then_some(VoiceFocus {
             token,
             generation,
             window: window.0 as usize,
+            control: control.0 as usize,
         })
     }
 

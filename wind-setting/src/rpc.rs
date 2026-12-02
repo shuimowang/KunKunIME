@@ -227,9 +227,11 @@ pub fn call_core(method: &str, params: &Value) -> Result<Value, String> {
 }
 
 #[cfg(windows)]
-pub(crate) fn run_voice_test() -> Result<(), String> {
+pub(crate) fn run_voice_test(
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<crate::voice_launch::PracticeResult, String> {
     let reply = call_core("voice.test", &json!({}))?;
-    crate::voice_launch::complete(reply)
+    crate::voice_launch::complete(reply, cancelled)
 }
 
 /// 同 [`call_core`]，但由调用方给超时。用于建窗前那类「拿不到就先用默认值」的调用：
@@ -2794,6 +2796,8 @@ pub(crate) fn mock_reply(method: &str, params: &Value) -> Value {
             "ok": true, "imported": 2, "skipped": 0, "format": "rime", "rejected": 0
         }),
         "userDicts.setEnabled" => json!({ "ok": true, "live": true }),
+        "userDicts.voiceSelection" => json!({ "main":false, "libraries":[] }),
+        "userDicts.setVoiceEnabled" => json!({ "ok": true }),
         "stats.summary" => mock_stats_summary(),
         "stats.clear" => json!({ "ok": true }),
         "stats.pruneBefore" => json!({ "count": 0, "before": "" }),
@@ -2927,7 +2931,7 @@ pub(crate) fn mock_reply(method: &str, params: &Value) -> Value {
             "keptShared": [],
             "schemaIds": ["demo"]
         }),
-        "voice.test" => json!({ "started": true, "shellExec": [] }),
+        "voice.test" => json!({ "started": false }),
         // 配置片段导入（core 契约：previewPatch 只读逐条校验，current 缺席=未设置；
         // applyPatch 全部合法才落盘，逐键错误时整体为 RPC error）。
         // Map 键（key_actions）刻意给一条：预览逐**条目**报告、显示键为

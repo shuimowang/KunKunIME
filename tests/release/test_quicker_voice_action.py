@@ -44,30 +44,39 @@ class QuickerVoiceActionTests(unittest.TestCase):
         self.assertEqual(ordinary[-1]["IfSteps"][0]["InputParams"]["var:operation"]["Value"], "check")
         self.assertEqual(action["Options"]["MinQuickerVersion"], "2.3.51")
         self.assertEqual(voice["InputParams"]["condition"]["Value"], '$={quicker_in_param} == "voice"')
-        first, record, output, stop = voice["IfSteps"]
-        self.assertEqual(first["OutputParams"], {"handle": "voiceStartWindow"})
+        record, stop = voice["IfSteps"]
         self.assertEqual(record["StepRunnerKey"], "sys:recordSound")
         self.assertEqual(record["InputParams"]["operation"]["Value"], "asr_auto")
         self.assertEqual(record["InputParams"]["asrSilenceSeconds"]["Value"], "1.5")
+        self.assertEqual(record["InputParams"]["stopIfFail"]["Value"], "0")
         self.assertEqual(record["OutputParams"], {"speechContent": "voiceText"})
-        self.assertEqual(output["InputParams"]["condition"]["Value"], "$=!string.IsNullOrWhiteSpace({voiceText})")
-        last, target = output["IfSteps"]
-        self.assertEqual(last["OutputParams"], {"handle": "voiceEndWindow"})
-        self.assertEqual(target["InputParams"]["condition"]["Value"],
-                         "$={voiceStartWindow} != 0 && {voiceStartWindow} == {voiceEndWindow}")
-        paste, = target["IfSteps"]
-        self.assertEqual(paste["StepRunnerKey"], "sys:outputText")
-        self.assertEqual(paste["InputParams"]["method"]["Value"], "paste")
-        self.assertEqual(paste["InputParams"]["content"]["Value"], "$={voiceText}")
-        self.assertEqual(paste["InputParams"]["appendReturn"]["Value"], "0")
-        self.assertEqual([s["StepRunnerKey"] for s in target["ElseSteps"]], ["sys:notify"])
         self.assertEqual(stop["StepRunnerKey"], "sys:stop")
+        self.assertEqual(stop["InputParams"]["return"]["Value"], '$="KKVOICE/1\\n" + {voiceText}')
 
     def test_rebuilding_preserves_a_customized_voice_branch_and_higher_host_version(self):
         action = BUILDER["build"](launcher_export())
-        action["OperationPayload"]["Steps"][0]["IfSteps"][1]["InputParams"]["asrSilenceSeconds"]["Value"] = "2.0"
+        action["OperationPayload"]["Steps"][0]["IfSteps"][0]["InputParams"]["asrSilenceSeconds"]["Value"] = "2.0"
         action["Options"]["MinQuickerVersion"] = "2.4.0"
         self.assertEqual(BUILDER["build"](deepcopy(action)), action)
+
+    def test_migrate_voice_paste_and_keep_existing_recognition_options(self):
+        action = BUILDER["build"](launcher_export())
+        payload = action["OperationPayload"]
+        voice = payload["Steps"][0]
+        record = voice["IfSteps"][0]
+        record["InputParams"]["asrSilenceSeconds"]["Value"] = "2.0"
+        step = BUILDER["step"]
+        voice["IfSteps"] = [
+            step("getWindowTitle", "", {}, {"handle": "voiceStartWindow"}), record,
+            step("simpleIf", "有识别文字时再填入", {}), step("stop", "", {"method": "default"})]
+        payload["Variables"] += [dict(BUILDER["variable"](key), Type=1)
+                                 for key in ["voiceStartWindow", "voiceEndWindow"]]
+        original_launcher = deepcopy(payload["Steps"][1:])
+        BUILDER["ensure_voice_input"](action)
+        self.assertEqual([s["StepRunnerKey"] for s in voice["IfSteps"]], ["sys:recordSound", "sys:stop"])
+        self.assertEqual(voice["IfSteps"][0]["InputParams"]["asrSilenceSeconds"]["Value"], "2.0")
+        self.assertEqual(payload["Steps"][1:], original_launcher)
+        self.assertFalse(any(v["Key"] in ("voiceStartWindow", "voiceEndWindow") for v in payload["Variables"]))
 
 
 if __name__ == "__main__":

@@ -433,6 +433,27 @@ impl PushServer {
             .collect()
     }
 
+    /// Commit only to the original editor. A missing or stalled peer must not redirect speech.
+    pub fn push_commit_to_token(&self, token: u64, data: &[u8]) -> bool {
+        let mut clients = self.clients.lock().unwrap();
+        let Some(i) = clients.iter().position(|c| token != 0 && c.token == token) else { return false };
+        Self::enqueue_commit(&mut clients, i, data)
+    }
+
+    fn enqueue_commit(clients: &mut Vec<PushClient>, i: usize, data: &[u8]) -> bool {
+        let token = clients[i].token;
+        match clients[i].tx.try_send(data.to_vec()) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                // 这一帧没入队，对端重连后的全量同步也补不回上屏这类副作用帧。
+                warn!("push_commit: 活动客户端 0x{token:016X} 卡死，本条上屏帧丢弃");
+                drop_stalled(clients, &[token]);
+                false
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    }
+
     /// 仅向活动客户端投递（用于 commit 等带副作用的消息，避免广播导致多次上屏）。
     /// 优先按活动 token 匹配；无匹配且仅一个客户端时兜底发它；否则跳过。
     /// 返回是否已投入某客户端的发送队列（false = 无客户端/无匹配/通道已断，
@@ -455,17 +476,7 @@ impl PushServer {
             None
         };
         if let Some(i) = target {
-            let token = clients[i].token;
-            return match clients[i].tx.try_send(data.to_vec()) {
-                Ok(()) => true,
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    // 这一帧没入队，对端重连后的全量同步也补不回上屏这类副作用帧。
-                    warn!("push_commit: 活动客户端 0x{token:016X} 卡死，本条上屏帧丢弃");
-                    drop_stalled(&mut clients, &[token]);
-                    false
-                }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
-            };
+            return Self::enqueue_commit(&mut clients, i, data);
         }
         warn!(
             "push_commit: 无匹配活动客户端 (active=0x{:016X}, clients={})，跳过以防多发",

@@ -18,6 +18,7 @@ pub mod parser;
 pub mod phrase;
 pub mod registry;
 pub mod services;
+pub mod voice_capture;
 
 pub use action::{ActionKind, ResolvedAction};
 pub use ast::{ArrayPhrase, CommandPhrase, Expr, ModValue, Modifiers, OnError, Phrase};

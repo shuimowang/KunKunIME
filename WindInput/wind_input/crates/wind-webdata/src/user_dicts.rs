@@ -335,6 +335,33 @@ pub(super) fn set_enabled<H: WebDataRpc + ?Sized>(h: &H, params: &Value) -> anyh
     h.web_schema_set_dict_enabled(&p)
 }
 
+pub(super) fn voice_selection<H: WebDataRpc + ?Sized>(
+    h: &H,
+    params: &Value,
+) -> anyhow::Result<Value> {
+    let (_, ds, store) = target(h, params)?;
+    anyhow::ensure!(ds == "pinyin", "语音校对使用拼音词库");
+    Ok(serde_json::to_value(store.voice_dictionary_selection()?)?)
+}
+
+pub(super) fn set_voice_enabled<H: WebDataRpc + ?Sized>(
+    h: &H,
+    params: &Value,
+) -> anyhow::Result<Value> {
+    let (_, ds, store) = writable(h, params)?;
+    anyhow::ensure!(ds == "pinyin", "语音校对使用拼音词库");
+    let enabled = params
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| anyhow::anyhow!("enabled 须为布尔值"))?;
+    let name = params
+        .get("name")
+        .map(|_| str_param(params, "name"))
+        .transpose()?;
+    store.set_voice_dictionary_enabled(name, enabled)?;
+    Ok(json!({ "ok": true }))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::WebDataRpc;

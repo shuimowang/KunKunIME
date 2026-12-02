@@ -245,6 +245,22 @@ fn quoted(name: &str) -> String {
 struct Meta {
     #[serde(default)]
     schemas: BTreeMap<String, Switches>,
+    #[serde(default, skip_serializing_if = "VoiceDictionarySelection::is_empty")]
+    voice: VoiceDictionarySelection,
+}
+
+/// Personal Pinyin dictionaries whose words may be suggested after dictation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct VoiceDictionarySelection {
+    pub main: bool,
+    pub libraries: Vec<String>,
+}
+
+impl VoiceDictionarySelection {
+    fn is_empty(&self) -> bool {
+        !self.main && self.libraries.is_empty()
+    }
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -270,6 +286,41 @@ pub struct LibInfo {
 }
 
 impl Store {
+    pub fn voice_dictionary_selection(&self) -> anyhow::Result<VoiceDictionarySelection> {
+        let (meta, _) = load_meta(&meta_path(self.user_text_dir(), PINYIN_DS))?;
+        Ok(meta
+            .ok_or_else(|| anyhow::anyhow!("无法读取拼音词库设置"))?
+            .voice)
+    }
+
+    pub fn set_voice_dictionary_enabled(
+        &self,
+        name: Option<&str>,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        self.ensure_writable()?;
+        let _guard = self.lock_user_dict_writes();
+        if let Some(name) = name {
+            self.existing_lib(PINYIN_DS, name)?;
+        }
+        self.modify_meta(PINYIN_DS, |m| {
+            if let Some(name) = name {
+                if m.voice.libraries.iter().any(|n| n == name) == enabled {
+                    return false;
+                }
+                if enabled {
+                    m.voice.libraries.push(name.to_owned());
+                    m.voice.libraries.sort();
+                } else {
+                    m.voice.libraries.retain(|n| n != name);
+                }
+                true
+            } else {
+                std::mem::replace(&mut m.voice.main, enabled) != enabled
+            }
+        })
+    }
+
     fn lock_user_dict_writes(&self) -> std::sync::MutexGuard<'_, ()> {
         self.user_dict_io.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -411,6 +462,15 @@ impl Store {
         self.ensure_writable()?;
         let _guard = self.lock_user_dict_writes();
         let p = self.new_lib(ds, name)?;
+        // The user may have removed the previous file outside the manager.
+        // A newly created dictionary always gets an explicit opt-in of its own.
+        if ds == PINYIN_DS {
+            self.modify_meta(ds, |m| {
+                let old = m.voice.libraries.len();
+                m.voice.libraries.retain(|n| n != name);
+                old != m.voice.libraries.len()
+            })?;
+        }
         let text = wind_userdata::text::render_with(
             banner::USER_DICT_LIB,
             &quoted(name),
@@ -520,6 +580,10 @@ impl Store {
                     changed = true;
                 }
             }
+            for n in m.voice.libraries.iter_mut().filter(|n| *n == name) {
+                *n = new_name.to_owned();
+                changed = true;
+            }
             changed
         })
     }
@@ -541,6 +605,9 @@ impl Store {
                 sw.off.retain(|n| n != name);
                 changed |= sw.off.len() != before;
             }
+            let before = m.voice.libraries.len();
+            m.voice.libraries.retain(|n| n != name);
+            changed |= before != m.voice.libraries.len();
             changed
         })
     }
@@ -882,6 +949,43 @@ mod tests {
             count: 0,
             boundary: None,
         }
+    }
+
+    #[test]
+    fn voice_dictionary_selection_survives_reload_and_follows_library_lifecycle() {
+        let s = store("voice_selection");
+        s.create_user_dict("pinyin", "主词库").unwrap();
+        s.create_user_dict("pinyin", "小说").unwrap();
+        assert!(s.voice_dictionary_selection().unwrap().is_empty());
+        assert!(
+            s.set_voice_dictionary_enabled(Some("不存在"), true)
+                .is_err()
+        );
+        s.set_voice_dictionary_enabled(None, true).unwrap();
+        s.set_voice_dictionary_enabled(Some("小说"), true).unwrap();
+        s.set_user_dict_enabled("pinyin", "pinyin", "小说", false)
+            .unwrap();
+        assert_eq!(
+            s.voice_dictionary_selection().unwrap(),
+            VoiceDictionarySelection {
+                main: true,
+                libraries: vec!["小说".into()],
+            }
+        );
+        s.rename_user_dict("pinyin", "小说", "人物").unwrap();
+        assert_eq!(s.voice_dictionary_selection().unwrap().libraries, ["人物"]);
+        s.delete_user_dict("pinyin", "人物").unwrap();
+        s.create_user_dict("pinyin", "人物").unwrap();
+        s.set_voice_dictionary_enabled(Some("人物"), true).unwrap();
+        std::fs::remove_file(lib_path(s.user_text_dir(), "pinyin", "人物")).unwrap();
+        s.create_user_dict("pinyin", "人物").unwrap();
+        let meta = load_meta(&meta_path(s.user_text_dir(), "pinyin"))
+            .unwrap()
+            .0
+            .unwrap();
+        assert!(meta.voice.main && meta.voice.libraries.is_empty());
+        s.set_voice_dictionary_enabled(None, false).unwrap();
+        assert!(s.voice_dictionary_selection().unwrap().is_empty());
     }
 
     #[test]

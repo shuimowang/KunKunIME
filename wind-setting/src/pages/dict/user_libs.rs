@@ -19,6 +19,12 @@ use super::spec::LogicalTab;
 use super::state::DictManagerState;
 use crate::rpc;
 
+#[derive(Clone, Default, serde::Deserialize)]
+struct VoiceSelection {
+    main: bool,
+    libraries: Vec<String>,
+}
+
 /// 一个用户分库（`userDicts.list` 的一项）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserLib {
@@ -202,6 +208,9 @@ pub struct UserLibsState {
     pub current: Signal<Option<String>>,
     /// 主词库的条目数（中栏显示；取不到为 `None`）。
     pub main_count: Signal<Option<u64>>,
+    voice_selection: Rc<RefCell<Option<VoiceSelection>>>,
+    pub(super) voice_available: Signal<bool>,
+    pub(super) voice_checked: Signal<bool>,
     /// 选中分库的解析问题提示；空 = 不显示。
     pub notice: Signal<String>,
     /// 各方案选中的分库（方案 id → 分库名；没有 = 主词库）。会话内记忆。
@@ -232,6 +241,9 @@ impl UserLibsState {
             available: signal(false),
             current: signal(None),
             main_count: signal(None),
+            voice_selection: Rc::new(RefCell::new(None)),
+            voice_available: signal(false),
+            voice_checked: signal(false),
             notice: signal(String::new()),
             memory: Rc::new(RefCell::new(HashMap::new())),
             loaded_for: Rc::new(RefCell::new(None)),
@@ -292,6 +304,18 @@ impl DictManagerState {
     /// 重取分库列表并同步中栏；记着的分库已不存在就回到主词库。
     pub fn refresh_user_libs(&self) {
         let scope = self.lib_scope();
+        if self.domain_kind() == super::state::DomainKind::Pinyin {
+            let selection = scope.as_ref().and_then(|id| {
+                rpc::call_core("userDicts.voiceSelection", &json!({ "schemaId": id }))
+                    .ok()
+                    .and_then(|value| serde_json::from_value(value).ok())
+            });
+            self.libs.voice_available.set(selection.is_some());
+            *self.libs.voice_selection.borrow_mut() = selection;
+        } else {
+            self.libs.voice_available.set(false);
+            self.libs.voice_selection.borrow_mut().take();
+        }
         *self.libs.loaded_for.borrow_mut() = scope.clone();
         let (libs, ok) = match scope.as_ref().map(|_| self.lib_switch_schema()) {
             Some(Some(id)) => match rpc::call_core("userDicts.list", &json!({ "schemaId": id })) {
@@ -364,11 +388,55 @@ impl DictManagerState {
             self.libs.current.set(remembered);
         }
         let sel = self.selected_lib();
+        self.libs.voice_checked.set(
+            self.libs
+                .voice_selection
+                .borrow()
+                .as_ref()
+                .is_some_and(|v| match &sel {
+                    Some(name) => v.libraries.contains(name),
+                    None => v.main,
+                }),
+        );
         let notice = sel
             .and_then(|n| libs.iter().find(|l| l.name == n).map(notice_text))
             .unwrap_or_default();
         if self.libs.notice.get() != notice {
             self.libs.notice.set(notice);
+        }
+    }
+
+    pub(super) fn toggle_voice_dictionary(&self) {
+        if !self.libs.voice_available.get()
+            || self.domain_kind() != super::state::DomainKind::Pinyin
+            || !matches!(
+                self.current_category(),
+                super::spec::WordCategory::UserDict | super::spec::WordCategory::UserLib
+            )
+        {
+            return;
+        }
+        let Some(id) = self.current_schema_id() else {
+            return;
+        };
+        let enabled = !self.libs.voice_checked.get();
+        let mut params = json!({ "schemaId": id, "enabled": enabled });
+        let name = self.selected_lib();
+        if let Some(name) = &name {
+            params["name"] = json!(name);
+        }
+        match rpc::call_core("userDicts.setVoiceEnabled", &params) {
+            Ok(_) => {
+                if let Some(value) = self.libs.voice_selection.borrow_mut().as_mut() {
+                    match name {
+                        None => value.main = enabled,
+                        Some(name) if enabled => value.libraries.push(name),
+                        Some(name) => value.libraries.retain(|n| n != &name),
+                    }
+                }
+                self.libs.voice_checked.set(enabled);
+            }
+            Err(error) => self.notify_err(&format!("保存语音词库设置失败：{error}")),
         }
     }
 
@@ -1420,6 +1488,38 @@ mod tests {
             assert_eq!(st.selected_lib().as_deref(), Some("hangye"));
             assert_eq!(st.libs.current.get().as_deref(), Some("hangye"));
             assert_eq!(st.current_category(), WordCategory::UserLib);
+        });
+    }
+
+    #[test]
+    fn voice_selection_targets_main_or_named_pinyin_library() {
+        with_mock(|| {
+            let st = state();
+            st.toggle_voice_dictionary();
+            assert!(calls_of("userDicts.setVoiceEnabled").is_empty());
+            st.schemas.borrow_mut()[0].kind = "pinyin".into();
+            st.refresh_user_libs();
+            assert!(st.libs.voice_available.get());
+            st.toggle_voice_dictionary();
+            assert_eq!(
+                calls_of("userDicts.setVoiceEnabled"),
+                vec![json!({"schemaId":"wb","enabled":true})]
+            );
+            assert!(st.libs.voice_checked.get());
+            select(&st, Some("成语"));
+            assert!(!st.libs.voice_checked.get());
+            st.toggle_voice_dictionary();
+            assert_eq!(
+                calls_of("userDicts.setVoiceEnabled"),
+                vec![json!({"schemaId":"wb","name":"成语","enabled":true})]
+            );
+            assert!(st.libs.voice_checked.get());
+            crate::rpc::force_mock_error("userDicts.setVoiceEnabled", Some("只读"));
+            st.toggle_voice_dictionary();
+            crate::rpc::force_mock_error("userDicts.setVoiceEnabled", None);
+            assert!(st.libs.voice_checked.get());
+            select(&st, None);
+            assert!(st.libs.voice_checked.get());
         });
     }
 

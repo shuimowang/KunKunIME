@@ -452,6 +452,8 @@ pub(crate) struct AltTrack {
 /// 「中文模式关着、工具栏不显示」的状态，且完全不报错。
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct State {
+    #[cfg(windows)]
+    pub(crate) voice_review: Option<crate::voice_input::Review>,
     pub(crate) chinese_mode: bool,
     pub(crate) full_width: bool,
     pub(crate) chinese_punct: bool,
@@ -1467,6 +1469,8 @@ impl CapsCancelSwitch {
 
 /// 中央协调器
 pub struct Coordinator {
+    #[cfg(windows)]
+    pub(crate) voice_busy: std::sync::atomic::AtomicBool,
     pub(crate) state: Mutex<State>,
     pub(crate) push_server: Arc<PushServer>,
     /// 配置 + 轻量派生缓存快照（RwLock<Arc<>> 原子替换支持热重载）。
@@ -3127,6 +3131,8 @@ impl Coordinator {
         let coordinator = Arc::new(Self {
             state: Mutex::new(State {
                 chinese_mode: init_chinese,
+                #[cfg(windows)]
+                voice_review: None,
                 full_width: init_full,
                 chinese_punct: init_punct,
                 spacing_prev: wind_punct::spacing::CharClass::Other,
@@ -3372,6 +3378,8 @@ impl Coordinator {
             cmdbar_services: std::sync::OnceLock::new(),
             host_services: std::sync::OnceLock::new(),
             self_weak: std::sync::OnceLock::new(),
+            #[cfg(windows)]
+            voice_busy: std::sync::atomic::AtomicBool::new(false),
             recent_commits: Mutex::new(std::collections::VecDeque::new()),
             next_word_prev: Mutex::new(None),
             preceding_text: Mutex::new(String::new()),
@@ -3445,7 +3453,7 @@ impl Coordinator {
                                     && wind_keys::capslock_hook::voice_focus_current(origin)
                                     && let Some(command) = c.rt().config.ctrl_win_voice_command()
                                 {
-                                    c.run_bound_command(command);
+                                    c.start_voice_command(command, Some(origin));
                                 }
                             }
                         }
@@ -7324,6 +7332,8 @@ impl Coordinator {
     }
 
     pub(crate) fn reset_pinyin_composition(&self, state: &mut State) {
+        #[cfg(windows)]
+        { state.voice_review = None; }
         state.committed_text.clear();
         state.committed_segs.clear();
         state.input_buffer.clear();
@@ -8877,6 +8887,8 @@ impl Coordinator {
             return true;
         }
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(windows)]
+        if s.voice_review.is_some() { return true; }
         s.add_word_active
             || matches!(
                 s.active,

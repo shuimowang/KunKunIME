@@ -130,12 +130,34 @@ fn normalize_expression(input: &str) -> Result<String, String> {
     if command.contains('\0') {
         return Err("运行命令中不能含有空字符。".into());
     }
-    let phrase = wind_cmdbar::parse(&wind_cmdbar::command_source(&command))
+    wind_cmdbar::voice_capture::VoiceCommand::parse(&command)
         .map_err(|e| format!("命令格式有误：{e}"))?;
-    if !matches!(phrase, wind_cmdbar::Phrase::Command(c) if !c.actions.is_empty()) {
-        return Err("请输入要执行的命令。".into());
-    }
     Ok(command)
+}
+
+pub(crate) fn quicker_command(current: &str) -> String {
+    let existing = normalize_expression(current)
+        .ok()
+        .and_then(|expr| wind_cmdbar::voice_capture::VoiceCommand::parse(&expr).ok())
+        .map(|command| command.program().to_owned())
+        .filter(|path| {
+            path.is_absolute()
+                && path
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("QuickerStarter.exe"))
+        });
+    let program = existing.unwrap_or_else(|| {
+        std::path::PathBuf::from(
+            std::env::var_os("ProgramW6432")
+                .or_else(|| std::env::var_os("ProgramFiles"))
+                .unwrap_or_else(|| r"C:\Program Files".into()),
+        )
+        .join(r"Quicker\QuickerStarter.exe")
+    });
+    format!(
+        r#""{}" -c120 "runaction:97a34a52-d2fd-4505-ab9b-0961e7718c53?voice""#,
+        program.display()
+    )
 }
 
 fn check_key(cfg: &Config, actions: &BTreeMap<String, String>, key: &str) -> Result<(), String> {
@@ -335,6 +357,11 @@ mod tests {
         let example = r#"proc.run("D:/My Tools/Dictate.exe","--trigger")"#;
         assert_eq!(normalize_expression(example).unwrap(), example);
         assert!(normalize_expression("proc.run(\"unfinished\"").is_err());
+        assert!(normalize_expression("open(\"https://example.com\")").is_err());
+        let old = r#"proc.run("D:/Tools/QuickerStarter.exe", "runaction:example?voice")"#;
+        let new = quicker_command(old);
+        assert!(new.contains("D:/Tools/QuickerStarter.exe"));
+        assert!(normalize_expression(&new).unwrap().contains("\"-c120\""));
     }
 
     #[test]
@@ -414,12 +441,13 @@ mod tests {
             .key_actions
             .borrow_mut()
             .insert("rctrl".into(), other.into());
-        set_command(&state, "open(\"other:\")").unwrap();
+        let other_command = "proc.run(\"D:/voice/other.exe\")";
+        set_command(&state, other_command).unwrap();
         assert!(keys(&state).is_empty());
-        assert_eq!(command(&state), "open(\"other:\")");
+        assert_eq!(command(&state), other_command);
         assert_eq!(
             state.draft_config().get_str("keys.voice_input.command"),
-            Some("open(\"other:\")")
+            Some(other_command)
         );
 
         assert_eq!(

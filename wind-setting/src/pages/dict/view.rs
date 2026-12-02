@@ -217,7 +217,23 @@ pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Vec<Element
     if crate::widgets::PAGE_HEADER_ENABLED {
         main_col = main_col.child(crate::widgets::page_header("词库", "管理词库与自定义词条"));
     }
-    main_col = main_col.child(title_row).child(help);
+    let voice_toggle = mgr.clone();
+    let voice_visible = mgr.clone();
+    let voice_available = mgr.libs.voice_available;
+    main_col = main_col.child(title_row).child(help).child(
+        Element::checkbox("用于语音输入", mgr.libs.voice_checked)
+            .small()
+            .tooltip("听写结束后，用当前词库的人名和词语提供同音校对建议。")
+            .enabled_when(move || voice_available.get())
+            .visible_when(move || {
+                voice_visible.domain_kind() == DomainKind::Pinyin
+                    && matches!(
+                        voice_visible.current_category(),
+                        WordCategory::UserDict | WordCategory::UserLib
+                    )
+            })
+            .on_toggle(move |_| voice_toggle.toggle_voice_dictionary()),
+    );
     for panel in controls {
         main_col = main_col.child(panel);
     }

@@ -559,6 +559,8 @@ fn web_data_dispatch<H: WebDataRpc + ?Sized>(
         "userDicts.revision" => user_dicts::revision(h, params),
         "userDicts.appendImport" => user_dicts::append_import(h, params),
         "userDicts.setEnabled" => user_dicts::set_enabled(h, params),
+        "userDicts.voiceSelection" => user_dicts::voice_selection(h, params),
+        "userDicts.setVoiceEnabled" => user_dicts::set_voice_enabled(h, params),
         // 删除一个方案的全部用户数据（数据方案目录、它的备份、方案覆盖）；共用数据的拒绝。
         "userdata.purgeSchema" => h.web_userdata_purge_schema(params),
 
@@ -576,12 +578,15 @@ fn web_data_dispatch<H: WebDataRpc + ?Sized>(
         "freq.delete" => h.web_freq_delete(params),
         "freq.clear" => h.web_freq_clear(params),
 
+        "voice.suggest" => Ok(json!({
+            "corrections": h.voice_suggestions(str_param(params, "text")?)?
+        })),
         "voice.test" => {
             anyhow::ensure!(
                 params.as_object().is_some_and(|p| p.is_empty()),
                 "语音试说只使用已保存的运行命令，无需传入参数。"
             );
-            Ok(json!({ "started": true, "shellExec": h.test_voice_input()? }))
+            Ok(json!({ "started": true, "command": h.test_voice_input()? }))
         }
 
         // ── mailSuffix.* / urlHistory.*（补全学习数据）──
@@ -5276,21 +5281,11 @@ outside: rare
         assert!(unexpected.to_string().contains("无需传入参数"));
 
         let mut cfg = Config::default();
-        cfg.keys.voice_input.command = Some(r#"proc.run("voice-test.exe", "an argument", verb="open", show="hidden"), open("https://voice.invalid/")"#.to_string());
-        // No TSF client or real launcher exists here: a successful result has
-        // to contain the actual launch arguments, in order, for the requester.
+        let expression = r#"proc.run("voice-test.exe", "an argument")"#;
+        cfg.keys.voice_input.command = Some(expression.to_owned());
         let c = Coordinator::new_headless(cfg, None);
         let reply = c.web_data_rpc("voice.test", &json!({})).unwrap();
-        let launches = reply["shellExec"].as_array().unwrap();
-        assert_eq!(launches.len(), 2);
-        assert_eq!(launches[0]["target"], "voice-test.exe");
-        assert_eq!(launches[0]["params"], "\"an argument\"");
-        assert!(launches[0]["cwd"].is_string());
-        assert_eq!(launches[0]["verb"], "open");
-        assert_eq!(launches[0]["show"], "hidden");
-        assert_eq!(launches[1]["target"], "https://voice.invalid/");
-        assert_eq!(launches[1]["params"], "");
-        assert_eq!(c.web_data_rpc("voice.test", &json!({})).unwrap(), reply);
+        assert_eq!(reply, json!({"started": true, "command": expression}));
     }
 
     #[test]

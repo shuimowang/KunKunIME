@@ -29,9 +29,13 @@ pub trait WebDataHost {
     fn engine_mgr(&self) -> &EngineManager;
     fn user_store(&self) -> Option<&Arc<Store>>;
     fn email_suffix_presets(&self) -> Vec<String>;
-    fn test_voice_input(&self) -> anyhow::Result<Vec<wind_ipc::ShellExecRequest>>;
+    fn test_voice_input(&self) -> anyhow::Result<String>;
     fn stat_collector(&self) -> Option<&StatCollector>;
     fn reverse_lookup(&self) -> &RwLock<ReverseLookup>;
+    fn voice_suggestions(
+        &self,
+        text: &str,
+    ) -> anyhow::Result<Vec<crate::voice_dictionary::VoiceCorrection>>;
     // 曾有 `themes_dir() -> Option<&Path>`（安装目录的 themes 根），已删：它只有一个
     // 用途——让 wind-webdata 自己拼一份「用户目录 + 安装目录」的搜索链，而那正是
     // `theme_search_dirs()` 的第二份实现。加 data_custom 层时两份各改各的就会分叉。
@@ -280,6 +284,12 @@ impl WebDataHost for Coordinator {
     fn engine_mgr(&self) -> &EngineManager {
         &self.engine_mgr
     }
+    fn voice_suggestions(
+        &self,
+        text: &str,
+    ) -> anyhow::Result<Vec<crate::voice_dictionary::VoiceCorrection>> {
+        Coordinator::voice_suggestions(self, text)
+    }
     fn user_store(&self) -> Option<&Arc<Store>> {
         self.store.as_ref()
     }
@@ -292,8 +302,11 @@ impl WebDataHost for Coordinator {
     fn email_suffix_presets(&self) -> Vec<String> {
         self.rt().config.input.email.suffixes.clone()
     }
-    fn test_voice_input(&self) -> anyhow::Result<Vec<wind_ipc::ShellExecRequest>> {
-        self.run_saved_voice_command()
+    fn test_voice_input(&self) -> anyhow::Result<String> {
+        let rt = self.rt();
+        let expr = rt.config.voice_command().ok_or_else(|| anyhow::anyhow!("请先填写并保存语音运行命令。"))?;
+        wind_cmdbar::voice_capture::VoiceCommand::parse(expr)?;
+        Ok(expr.to_owned())
     }
     fn add_word_context(&self) -> crate::handle_addword::AddWordContext {
         Coordinator::add_word_context(self)

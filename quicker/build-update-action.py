@@ -10,6 +10,9 @@ SHARED_ID = "97a34a52-d2fd-4505-ab9b-0961e7718c53"
 SUBPROGRAM = "定位或准备困困输入法"
 CHECK_NOTE = "检查 Windows 正式版"
 VOICE_CONDITION = '{quicker_in_param} == "voice"'
+# QuickerStarter writes "OK" for an empty action return. Frame even an empty
+# recognition result, so cancellation and the dictated word "OK" stay distinct.
+VOICE_RETURN = '$="KKVOICE/1\\n" + {voiceText}'
 
 
 def variable(key, *, is_input=False, is_output=False):
@@ -42,37 +45,34 @@ def ensure_voice_input(action):
                      if item.get("InputParams", {}).get("condition", {}).get("Value") == "$=" + VOICE_CONDITION]
     if voice_entries and voice_entries != [0]:
         raise ValueError("The voice branch must occur once, before checking for an installation.")
+    return_text = step("stop", "返回识别文本给困困", {"method": "default", "return": VOICE_RETURN})
     if not voice_entries:
-        fields = [("voiceText", "识别原文", 0), ("voiceStartWindow", "开始录音时的前台窗口", 1),
-                  ("voiceEndWindow", "填入文字前的前台窗口", 1)]
-        existing = {v["Key"] for v in payload["Variables"]}
-        for key, label, kind in fields:
-            if key in existing:
-                raise ValueError(f"The existing variable {key} is not part of the voice branch.")
-            payload["Variables"].append(dict(variable(key), Desc=label, Type=kind,
-                                             DefaultValue="0" if kind else ""))
-
-        def foreground(note, output):
-            return step("getWindowTitle", note, {"which": "foreground", "stopIfFail": "1"}, {"handle": output})
-
-        paste = step("outputText", "将识别原文填入当前输入框", {
-            "content": "$={voiceText}", "method": "paste", "appendReturn": "0", "stopIfFail": "1",
-            "delayBeforePaste": "0", "delayAfterPaste": "10"})
-        target = step("if", "只向开始录音的窗口填入文字", {
-            "condition": "$={voiceStartWindow} != 0 && {voiceStartWindow} == {voiceEndWindow}"})
-        target["IfSteps"] = [paste]
-        target["ElseSteps"] = [step("notify", "窗口已切换时提示用户", {
-            "type": "Info", "title": "困困输入法", "msg": "录音期间切换了窗口，本次语音已取消。"})]
-        output = branch("有识别文字时再填入", "!string.IsNullOrWhiteSpace({voiceText})",
-                        [foreground("确认文字的目标窗口", "voiceEndWindow"), target])
-        output["ElseSteps"] = []
-        voice = branch("语音输入", VOICE_CONDITION, [
-            foreground("记下开始录音的窗口", "voiceStartWindow"),
-            step("recordSound", "说完停顿 1.5 秒后识别", {
-                "operation": "asr_auto", "asrSilenceSeconds": "1.5", "stopIfFail": "1"}, {"speechContent": "voiceText"}),
-            output, step("stop", "语音输入完成", {"method": "default"})])
+        if any(v["Key"] == "voiceText" for v in payload["Variables"]):
+            raise ValueError("The existing variable voiceText is not part of the voice branch.")
+        payload["Variables"].append(dict(variable("voiceText"), Desc="识别原文"))
+        record = step("recordSound", "说完停顿 1.5 秒后识别", {
+            "operation": "asr_auto", "asrSilenceSeconds": "1.5", "stopIfFail": "0"}, {"speechContent": "voiceText"})
+        voice = branch("语音输入", VOICE_CONDITION, [record, return_text])
         voice["ElseSteps"] = []
         steps.insert(0, voice)
+    else:
+        voice = steps[0]["IfSteps"]
+        shape = [s["StepRunnerKey"] for s in voice]
+        if shape == ["sys:getWindowTitle", "sys:recordSound", "sys:simpleIf", "sys:stop"]:
+            # Previous releases pasted their own result. The IME now owns focus
+            # checks, correction and commit. Keep the user's recognition settings.
+            if (voice[0]["OutputParams"].get("handle") != "voiceStartWindow"
+                    or voice[1]["OutputParams"].get("speechContent") != "voiceText"
+                    or voice[2].get("Note") != "有识别文字时再填入"):
+                raise ValueError("Unexpected customized voice steps.")
+            voice[1]["InputParams"]["stopIfFail"] = {"Value": "0"}
+            steps[0]["IfSteps"] = [voice[1], return_text]
+            other_steps = json.dumps(steps + payload["SubPrograms"], ensure_ascii=False)
+            payload["Variables"] = [v for v in payload["Variables"]
+                                    if v["Key"] not in {"voiceStartWindow", "voiceEndWindow"}
+                                    or v["Key"] in other_steps]
+        elif shape != ["sys:recordSound", "sys:stop"] or voice[-1]["InputParams"].get("return", {}).get("Value") != VOICE_RETURN:
+            raise ValueError("Cannot identify the existing voice return branch.")
 
     options = action["Options"]
     current = tuple(map(int, (options.get("MinQuickerVersion") or "0").split(".")))

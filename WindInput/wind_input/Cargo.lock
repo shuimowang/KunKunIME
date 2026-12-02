@@ -4132,6 +4132,7 @@ dependencies = [
  "uuid",
  "wind-config",
  "wind-quick-input",
+ "windows 0.58.0",
 ]
 
 [[package]]

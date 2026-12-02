@@ -1352,6 +1352,20 @@ impl ReverseLookup {
         let n = if max == 0 { readings.len() } else { max };
         readings.iter().take(n).collect::<Vec<_>>().join(sep)
     }
+
+    /// All distinct input spellings of one character, most common first.
+    pub fn pinyin_spellings(&self, c: char) -> Vec<String> {
+        let mut spellings = Vec::new();
+        if let Some(readings) = self.pinyin.readings(c) {
+            for reading in readings.iter() {
+                let spelling = strip_tone(reading);
+                if !spellings.contains(&spelling) {
+                    spellings.push(spelling);
+                }
+            }
+        }
+        spellings
+    }
 }
 
 /// 去声调：带调号韵母 → 基本字母（ü→v，符合拼音输入习惯）。

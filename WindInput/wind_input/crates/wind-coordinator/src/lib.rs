@@ -39,6 +39,8 @@ pub mod handle_aux_code;
 pub mod handle_candidate;
 pub mod handle_charset;
 pub mod handle_cmdbar;
+#[cfg(windows)]
+mod voice_input;
 #[cfg(ext_presenter)]
 pub mod handle_cmdbar_macos;
 pub mod handle_common_chars;
@@ -99,6 +101,7 @@ pub mod tsf_profile_name;
 pub mod ui_sender;
 /// 用户词管理的存储域逻辑（桌面设置页 RPC 与移动端门面共用），见模块文档。
 pub mod user_words_api;
+pub mod voice_dictionary;
 pub mod watchdog;
 pub mod web_host;
 pub(crate) mod wildcard;

@@ -12,6 +12,7 @@ pub struct VoiceFocus {
     pub token: u64,
     pub generation: u64,
     pub window: usize,
+    pub control: usize,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -88,6 +89,7 @@ mod tests {
         token: 9,
         generation: 43,
         window: 67,
+        control: 68,
     });
 
     #[test]

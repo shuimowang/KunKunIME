@@ -1076,6 +1076,8 @@ impl MessageHandler for Coordinator {
     }
 
     fn handle_key_event(&self, data: &KeyEventData) -> KeyAction {
+        #[cfg(windows)]
+        if let Some(action) = self.voice_review_key(data) { return action; }
         // 〔K1 修饰键原始上报〕
         // 候选显示时如实上报的 Ctrl 按下 / 松开：服务端判单击，判出来再以原样的松开重进本函数
         // （所以排在一切之前，也不经下面的统计 / 打字节奏 / 软键盘推送）。
@@ -2975,6 +2977,8 @@ impl MessageHandler for Coordinator {
         wind_keys::capslock_hook::set_voice_focus(if !data.disabled && !crate::input_diag::is_password_scope(data.input_scope_mask) {
             data.client_token
         } else { 0 });
+        #[cfg(windows)]
+        self.cancel_voice_review_on_focus_change();
         // 空闲吃 CapsLock 的闸门按活动客户端的 pid 下发，故在 set_active_token 之后同步。
         {
             let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3108,6 +3112,8 @@ impl MessageHandler for Coordinator {
         }
         #[cfg(windows)]
         wind_keys::capslock_hook::set_voice_focus(0);
+        #[cfg(windows)]
+        self.cancel_voice_review_on_focus_change();
         // ★ 探针：放行了一条「从未上报过 focus_gained 的 token」的失焦。
         //
         // `is_stale_focus_event` 挡不住它——`active_token` 有两个来源，`ime_activated`
@@ -3411,6 +3417,8 @@ impl MessageHandler for Coordinator {
         self.clear_uielement_host_pid((client_token >> 32) as u32);
         #[cfg(windows)]
         wind_keys::capslock_hook::set_voice_focus(0);
+        #[cfg(windows)]
+        self.cancel_voice_review_on_focus_change();
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.ime_active = false;

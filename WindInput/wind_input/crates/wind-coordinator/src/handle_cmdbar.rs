@@ -17,7 +17,7 @@
 use crate::coordinator::Coordinator;
 use chrono::{DateTime, Local};
 use std::process::Command;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use tracing::warn;
 use wind_cmdbar::{
     CliSpawn, ClipboardService, ConfigService, DictService, EvalContext, ImeController,
@@ -46,7 +46,6 @@ impl Coordinator {
         // 无需 coordinator 回调的能力：进程启动、打开 URL/文件、写剪贴板（纯平台/std）。
         let launcher = Arc::new(CoordProc {
             coord: weak.clone(),
-            foreground_requests: None,
         });
         svc.proc = Some(launcher.clone());
         svc.open = Some(launcher);
@@ -85,39 +84,6 @@ impl Coordinator {
         if let Err(error) = self.run_command_with_services(src, input, services) {
             self.show_command_error(&error);
         }
-    }
-
-    pub(crate) fn run_saved_voice_command(
-        &self,
-    ) -> anyhow::Result<Vec<wind_ipc::ShellExecRequest>> {
-        let expression = self
-            .rt()
-            .config
-            .voice_command()
-            .map(wind_cmdbar::command_source)
-            .ok_or_else(|| anyhow::anyhow!("请先填写并保存语音运行命令。"))?;
-        let mut services = self
-            .cmdbar_services
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("输入服务未准备好。"))?
-            .clone();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let launcher = Arc::new(CoordProc {
-            coord: self.self_weak.get().cloned().unwrap_or_default(),
-            foreground_requests: Some(requests.clone()),
-        });
-        services.proc = Some(launcher.clone());
-        services.open = Some(launcher);
-        let result = self.run_command_with_services(&expression, "", &services);
-        let requests = std::mem::take(&mut *requests.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Err(error) = result {
-            if requests.is_empty() {
-                anyhow::bail!("{error}");
-            }
-            // Successful launches that preceded a failed action must still be delivered.
-            self.show_command_error(&error);
-        }
-        Ok(requests)
     }
 
     fn run_command_with_services(
@@ -467,35 +433,12 @@ impl DictService for CoordDict {
 /// 进程启动：proc.run 经 TSF 侧执行（前台权限）；proc.shell 仍走本地 shell。
 struct CoordProc {
     coord: Weak<Coordinator>,
-    foreground_requests: Option<Arc<Mutex<Vec<wind_ipc::ShellExecRequest>>>>,
-}
-
-impl CoordProc {
-    fn capture(&self, target: &str, params: &str, cwd: &str, verb: &str, show: &str) -> bool {
-        let Some(requests) = &self.foreground_requests else {
-            return false;
-        };
-        requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(wind_ipc::ShellExecRequest {
-                target: target.into(),
-                params: params.into(),
-                cwd: cwd.into(),
-                verb: verb.into(),
-                show: show.into(),
-            });
-        true
-    }
 }
 
 impl ProcessRunner for CoordProc {
     fn run(&self, spec: &ProcSpawn<'_>) -> anyhow::Result<()> {
         let dir = resolve_workdir("proc.run", spec.cmd, spec.cwd);
         let params = shell_quote_args(spec.args);
-        if self.capture(spec.cmd, &params, &dir, spec.verb, spec.show) {
-            return Ok(());
-        }
         // macOS：进程内直接 spawn（无需 IPC 转 TSF）；其它平台经 push_shell_exec 借前台权限。
         #[cfg(ext_presenter)]
         {
@@ -1072,9 +1015,6 @@ fn home_dir() -> Option<std::path::PathBuf> {
 impl UrlOpener for CoordProc {
     fn open(&self, target: &str) -> anyhow::Result<()> {
         let dir = resolve_workdir("open", target, "");
-        if self.capture(target, "", &dir, "", "") {
-            return Ok(());
-        }
         // macOS：进程内经 `open` CLI 拉起（无需 IPC 转 TSF）；其它平台经 push_shell_exec。
         #[cfg(ext_presenter)]
         {

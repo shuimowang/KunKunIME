@@ -9,14 +9,3 @@ pub mod rpc;
 
 pub use codec::*;
 pub use protocol::*;
-
-/// Evaluated Windows ShellExecute arguments, returned to a settings window
-/// when it is the foreground host for an external voice command.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ShellExecRequest {
-    pub target: String,
-    pub params: String,
-    pub cwd: String,
-    pub verb: String,
-    pub show: String,
-}

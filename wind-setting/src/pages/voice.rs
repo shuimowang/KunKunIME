@@ -8,6 +8,7 @@ use windui::prelude::*;
 use crate::pages::dict::reactive::reactive_effect;
 use crate::state::AppState;
 use crate::voice_binding;
+use crate::voice_launch::PracticeResult;
 use crate::widgets::{page, section, setting_row_desc_signal};
 
 fn key_label(key: &str) -> String {
@@ -53,6 +54,42 @@ fn summary(st: &AppState) -> String {
         } else {
             format!("{shortcuts} · 使用困困输入法时生效")
         }
+    }
+}
+
+/// UTF-8 offsets refer to the untouched transcript. Re-render from it after every choice.
+#[derive(Default, Clone)]
+struct Review {
+    prefix: String,
+    result: PracticeResult,
+    selected: Vec<Option<String>>,
+}
+
+impl Review {
+    fn new(prefix: String, result: PracticeResult) -> Self {
+        let selected = vec![None; result.corrections.len()];
+        Self {
+            prefix,
+            result,
+            selected,
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut out = self.prefix.clone();
+        let original = &self.result.original;
+        let mut start = 0;
+        for (item, selected) in self.result.corrections.iter().zip(&self.selected) {
+            out.push_str(&original[start..item.start]);
+            out.push_str(
+                selected
+                    .as_deref()
+                    .unwrap_or(&original[item.start..item.end]),
+            );
+            start = item.end;
+        }
+        out.push_str(&original[start..]);
+        out
     }
 }
 
@@ -221,8 +258,10 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
     let leave_editor = commit.clone();
     let save_button = commit.clone();
     let revert = app.clone();
+    let apply_quicker = commit.clone();
     let can_edit = state.schema_mgr.key_actions_loaded.clone();
     let can_save = can_edit.clone();
+    let can_use_quicker = can_edit.clone();
     let command_row = Element::col()
         .width_match()
         .spacing(6)
@@ -232,6 +271,16 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                 .width_match()
                 .cross(Align::Center)
                 .child(Element::label("运行命令").font_size(14.0).weight(1.0))
+                .child(
+                    Element::button("使用 Quicker 动作")
+                        .small()
+                        .outline_soft()
+                        .enabled_when(move || can_use_quicker.get())
+                        .on_click(move |_| {
+                            command_text.set(voice_binding::quicker_command(&command_text.get()));
+                            let _ = apply_quicker();
+                        }),
+                )
                 .child(
                     Element::button("撤销更改")
                         .small()
@@ -257,8 +306,10 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                         }),
                 ),
         )
+        .child(Element::label("填写听写程序的 EXE 路径和参数。程序结束时把识别原文写到标准输出（UTF-8），困困用勾选的拼音词库提供校对建议。")
+            .width_match().max_lines(3).font_size(12.5).fg_role(Role::TextMuted))
         .child(
-            Element::text_input(command_text, r#"例如 proc.run("程序路径", "参数")"#)
+            Element::text_input(command_text, r#"例如 "D:\听写\听写.exe" --stdout"#)
                 .width_match()
                 .multiline()
                 .wrap(true)
@@ -279,6 +330,13 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
     let test_hint = signal("点入输入框会执行上面的命令一次。".to_owned());
     let test_attempt = signal(0u64);
     let tasks = state.net.clone();
+    let running = signal(None);
+    let review = signal(Review::default());
+    let review_revision = signal(0u64);
+    let tab = state.tab;
+    let cancel_tasks = tasks.clone();
+    let blur_tasks = tasks.clone();
+    let clear_tasks = tasks.clone();
     let practice = Element::col()
         .width_match()
         .spacing(8)
@@ -291,6 +349,11 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                 .wrap(true)
                 .height(84)
                 .on_focus(move |_| {
+                    if let Some(id) = running.get() {
+                        cancel_tasks.cancel(id);
+                    }
+                    running.set(None);
+                    review.set(Review::default());
                     let attempt = test_attempt.get().wrapping_add(1);
                     test_attempt.set(attempt);
                     if let Err(error) = commit() {
@@ -301,31 +364,116 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                         test_hint.set("请先在上方填写运行命令，再点这里试说。".into());
                         return;
                     }
-                    test_hint.set("正在启动语音命令…".into());
-                    tasks.spawn(
-                        |_| crate::rpc::run_voice_test(),
-                        move |result| {
-                            // A late reply belongs to the field that started it.
-                            if test_attempt.try_get() == Some(attempt) {
-                                let message = match result {
-                                    Some(Ok(())) => "已执行语音命令，听写结果会由所选程序填入。".to_owned(),
-                                    Some(Err(error)) => error,
-                                    None => "未能执行语音命令。".to_owned(),
-                                };
-                                test_hint.try_set(message);
+                    test_hint.set("正在等听写程序返回文字…".into());
+                    let page_version = tab.version();
+                    let sample_version = sample.version();
+                    let id = tasks.spawn(crate::rpc::run_voice_test, move |result| {
+                        if test_attempt.try_get() != Some(attempt) {
+                            return;
+                        }
+                        running.try_set(None);
+                        if tab.version() != page_version || sample.version() != sample_version {
+                            test_hint.try_set("试说已取消，输入框内容已保留。".into());
+                            return;
+                        }
+                        let message = match result {
+                            Some(Ok(result)) if result.original.is_empty() => {
+                                "本次听写没有返回文字。".into()
                             }
-                        },
-                    );
+                            Some(Ok(result)) => {
+                                let message = if let Some(error) = &result.warning {
+                                    format!("已填入原文。校对暂不可用：{error}")
+                                } else if result.corrections.is_empty() {
+                                    "已填入识别原文。".into()
+                                } else {
+                                    "已填入原文，可以从「校对建议」选择词库中的写法。".into()
+                                };
+                                let next = Review::new(sample.get(), result);
+                                sample.set(next.text());
+                                review_revision.set(sample.version());
+                                review.set(next);
+                                message
+                            }
+                            Some(Err(error)) => error,
+                            None => "未能执行语音命令。".to_owned(),
+                        };
+                        test_hint.try_set(message);
+                    });
+                    running.set(Some(id));
+                })
+                .on_blur(move |_| {
+                    if let Some(id) = running.get() {
+                        blur_tasks.cancel(id);
+                        running.set(None);
+                        test_attempt.update(|n| *n = n.wrapping_add(1));
+                        test_hint.set("试说已取消，点入输入框可以重新开始。".into());
+                    }
                 }),
         )
         .child(
-            Element::row().child(
-                Element::button("清空试打文字")
-                    .small()
-                    .outline_soft()
-                    .enabled_when(move || sample.with(|s| !s.is_empty()))
-                    .on_click(move |_| sample.set(String::new())),
-            ),
+            Element::row()
+                .spacing(8)
+                .child(
+                    Element::button("校对建议")
+                        .small()
+                        .visible_when(move || {
+                            review.with(|r| !r.result.corrections.is_empty())
+                                && sample.version() == review_revision.get()
+                        })
+                        .on_click(move |ctx| {
+                            let state = review.get();
+                            let mut items = Vec::new();
+                            for (index, item) in state.result.corrections.iter().enumerate() {
+                                let original = &state.result.original[item.start..item.end];
+                                let selected = state.selected[index].as_deref();
+                                if index > 0 {
+                                    items.push(MenuItem::separator());
+                                }
+                                for option in std::iter::once(None)
+                                    .chain(item.alternatives.iter().map(|s| Some(s.as_str())))
+                                {
+                                    let label = option.map_or_else(
+                                        || format!("保留「{original}」"),
+                                        |word| format!("{original} → {word}"),
+                                    );
+                                    let is_selected = selected == option;
+                                    let replacement = option.map(str::to_owned);
+                                    items.push(MenuItem::run(
+                                        label,
+                                        move |_| {
+                                            let mut current = review.get();
+                                            if current.text() != sample.get()
+                                                || index >= current.selected.len()
+                                            {
+                                                return;
+                                            }
+                                            current.selected[index] = replacement.clone();
+                                            sample.set(current.text());
+                                            review_revision.set(sample.version());
+                                            review.set(current);
+                                        },
+                                        is_selected,
+                                    ));
+                                }
+                            }
+                            ctx.show_dropdown_menu(ctx.bounds(), items);
+                        }),
+                )
+                .child(
+                    Element::button("清空试打文字")
+                        .small()
+                        .outline_soft()
+                        .enabled_when(move || sample.with(|s| !s.is_empty()))
+                        .on_click(move |_| {
+                            if let Some(id) = running.get() {
+                                clear_tasks.cancel(id);
+                                running.set(None);
+                            }
+                            review.set(Review::default());
+                            sample.set(String::new());
+                            test_hint.set("点入输入框会执行上面的命令一次。".into());
+                        }),
+                ),
         );
 
     page(
@@ -345,6 +493,35 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_review_applies_each_choice_to_the_original_span() {
+        let mut review = Review::new(
+            "试说：".into(),
+            PracticeResult {
+                original: "沈燕遇见沈燕".into(),
+                corrections: vec![
+                    crate::voice_launch::Correction {
+                        start: 0,
+                        end: 6,
+                        alternatives: vec!["沈砚".into()],
+                    },
+                    crate::voice_launch::Correction {
+                        start: 12,
+                        end: 18,
+                        alternatives: vec!["沈彦之".into()],
+                    },
+                ],
+                warning: None,
+            },
+        );
+        assert_eq!(review.text(), "试说：沈燕遇见沈燕");
+        review.selected[1] = Some("沈彦之".into());
+        review.selected[0] = Some("沈砚".into());
+        assert_eq!(review.text(), "试说：沈砚遇见沈彦之");
+        review.selected[0] = None;
+        assert_eq!(review.text(), "试说：沈燕遇见沈彦之");
+    }
 
     #[test]
     fn left_ctrl_win_label_and_custom_input_match_the_service_key() {
