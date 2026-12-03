@@ -2,7 +2,7 @@
 
 Android 手机键盘与 Windows 版放在同一个仓库，使用同一份 Rust 拼音、双拼、英语核心和词库。Android 界面与系统输入接口独立位于本目录，电脑版的 TSF、候选窗口和设置程序保持原来的工程边界。
 
-当前版本为 [`0.1.2`](https://github.com/shuimowang/KunKunIME/releases/tag/android-v0.1.2)，分发包使用**非调试 release 构建**。手机需要 **Android 16（API 36）** 或以上版本及 ARM64 处理器。`targetSdk` 为 36，使用 Android 37.0 SDK 编译。CI 另行构建 x86_64 包用于模拟器验证。
+当前公开正式版为 [`0.1.2`](https://github.com/shuimowang/KunKunIME/releases/tag/android-v0.1.2)，分发包使用**非调试 release 构建**。手机需要 **Android 16（API 36）** 或以上版本及 ARM64 处理器。`targetSdk` 为 36，使用 Android 37.0 SDK 编译。CI 另行构建 x86_64 包用于模拟器验证。
 
 ## 当前范围
 
@@ -18,6 +18,13 @@ Android 手机键盘与 Windows 版放在同一个仓库，使用同一份 Rust 
 个人词库的搜索结果显示匹配条数。筛选时可逐条删除，清空整个方案的入口只出现在未筛选的完整列表中。「添加词条」的草稿可在旋转屏幕后继续填写。
 
 设置首页的「试一试」可测试普通、搜索、数字与密码输入框。密码场景使用遮罩，在该场景点「完成」或切走会清空密码。重新选择普通场景可继续之前的草稿。试打台不把输入框正文写入系统日志。项目源码可从「关于 → 困困输入法 GitHub 主页」打开。
+
+### 0.1.3-preview.1 的改进
+
+- 展开候选后，短词并排显示，长句按可用宽度跨列和换行。在单手布局中也能看清只差最后几个字的两条候选。
+- 横滑候选栏后，第一次轻点可让滚动停下，接着点词即可上屏。手指滑出候选栏会取消这次选词。
+- 从右向左选中文字并删除后，可在删除键上向下滑动，恢复刚删掉的选区，包括 emoji。
+- 无痕模式和密码输入框会暂停剪贴板记录，并收起先前的粘贴建议。回到普通输入框后，新的文字可照常复制和粘贴。
 
 ### 0.1.2 的更新
 
@@ -122,11 +129,11 @@ GitHub 工作流位于 [`../.github/workflows/android.yml`](../.github/workflows
 
 | 架构 | Gradle 输出 | Actions 产物 |
 |---|---|---|
-| ARM64 手机 | `app/build/outputs/apk/release/KunKunIME-Android-0.1.2-arm64-v8a.apk` | `KunKunIME-Android-arm64-release` |
-| x86_64 模拟器 | `app/build/outputs/apk/release/KunKunIME-Android-0.1.2-x86_64.apk` | `KunKunIME-Android-x86_64-release` |
+| ARM64 手机 | `app/build/outputs/apk/release/KunKunIME-Android-<版本>-arm64-v8a.apk` | `KunKunIME-Android-arm64-release` |
+| x86_64 模拟器 | `app/build/outputs/apk/release/KunKunIME-Android-<版本>-x86_64.apk` | `KunKunIME-Android-x86_64-release` |
 | 发行元数据与 Rust 依赖源码 | `app/build/release-support/release-info.json`、`Cargo-sources.zip` | `KunKunIME-Android-release-support` |
 
-设备验证分成 debug 与 release 两轮，均使用带真实 x86_64 核心的压缩 APK 和系统输入连接。debug 轮先运行 21 项无障碍、多指触控、空格语音手势和原生编辑框用例，再短暂暂停真实核心的交接，检查早输、退格、换框取消与后续中文上屏。release 轮在专用模拟器上启动不可调试的实际发行构建，通过屏幕按键验证拼音、英语、密码、数字、收起重开和系统导航按钮避让。两轮均检查词库草稿恢复、筛选后逐条删除、常用语和更新页面。
+设备验证分成 debug 与 release 两轮，均使用带真实 x86_64 核心的压缩 APK 和系统输入连接。debug 轮先运行 26 项候选布局、触控、无障碍、空格语音手势和原生编辑框用例，再检查词库准备期间的输入、退格和换框取消。release 轮在专用模拟器上启动不可调试的实际发行构建，通过屏幕按键验证拼音、英语、密码、数字、收起重开和系统导航按钮避让。两轮均检查选区删除与恢复、剪贴板隔离、词库草稿恢复、常用语和更新页面。
 
 两轮各有一项独立的语音 IPC 流程测试：仅在测试 APK 中声明受控 `RecognitionService`，临时设为专用模拟器的识别服务，用真实长按空格、松手和上滑手势验证中间结果不上屏、最终结果进入当前输入框、语音状态栏不移动键盘，以及取消后切到密码框时迟到结果不会串入。测试服务只返回固定文字，不采集音频；生产 APK 不包含该服务。测试结束恢复识别服务、麦克风权限与临时语音偏好设置。报告分别保存在 `app/build/smoke-results/debug` 与 `release`，保留输入、语音的独立日志和截图。模拟器未提供真实麦克风音频，这些结果不代表语音识别准确率测试。
 

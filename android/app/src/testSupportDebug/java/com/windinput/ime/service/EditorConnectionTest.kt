@@ -1,6 +1,8 @@
 package com.windinput.ime.service
 
 import android.text.InputType
+import android.text.Selection
+import android.text.SpannableStringBuilder
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -47,6 +49,40 @@ class EditorConnectionTest {
         assertTrue(ic.commitText("你好", 1))
         assertEquals("甲你好后面还有正文", field.text.toString())
         assertEquals(3, field.selectionEnd)
+    }
+
+    @Test fun reversedNativeSelectionMatchesTheOrderedSnapshotOnDelayedDelete() = withEditor("") { field, _ ->
+        val text = "甲乙丙丁🙂"
+        val prefix = "甲乙丙"
+        // No TextView span watchers: this editor keeps the anchor/focus direction in its callback.
+        val editable = SpannableStringBuilder(text)
+        val connection = object : BaseInputConnection(field, true) {
+            override fun getEditable() = editable
+        }
+        Selection.setSelection(editable, text.length, prefix.length)
+        val anchor = Selection.getSelectionStart(editable)
+        val focus = Selection.getSelectionEnd(editable)
+        assertEquals(6, anchor)
+        assertEquals(3, focus)
+
+        val snapshot = requireNotNull(connection.getSurroundingText(0, 0, 0))
+        val start = snapshot.offset + snapshot.selectionStart
+        val end = snapshot.offset + snapshot.selectionEnd
+        assertEquals(3, start)
+        assertEquals(6, end)
+        val undo = DeleteUndo()
+        undo.onBackwardDelete(
+            requireNotNull(connection.getTextBeforeCursor(64, 0)).toString(),
+            requireNotNull(connection.getSelectedText(0)).toString(), start, end, start, end, nowMs = 0,
+        )
+        assertTrue(connection.commitText("", 1))
+        assertEquals(prefix, editable.toString())
+        val caret = Selection.getSelectionStart(editable)
+        undo.onSelectionUpdate(anchor, focus, caret, Selection.getSelectionEnd(editable), nowMs = 10)
+        val entry = requireNotNull(undo.take(caret, caret))
+        assertEquals("丁🙂", entry.before)
+        assertTrue(connection.commitText(entry.before, 1))
+        assertEquals(text, editable.toString())
     }
 
     @Test fun dragDeletesAWholeEmojiCluster() = withEditor("前👩‍💻后") { field, ic ->

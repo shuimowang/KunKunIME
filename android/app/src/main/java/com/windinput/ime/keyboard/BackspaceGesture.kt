@@ -153,6 +153,7 @@ class BackspaceGesture(
         fun release(v: View, x: Float, y: Float) {
             pointerId = MotionEvent.INVALID_POINTER_ID
             v.isPressed = false
+            move(x, y)
             val outside = x < -slop || y < -slop || x > v.width + slop || y > v.height + slop
             if (outside && !isEngaged) cancel() else up()
         }

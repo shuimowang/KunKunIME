@@ -52,12 +52,20 @@ class DeleteUndo {
         textBefore: String, selected: String, oldStart: Int, oldEnd: Int, newStart: Int, newEnd: Int, nowMs: Long,
     ) {
         if (suspended) return
-        if (newStart == oldStart && newEnd == oldEnd) {
-            if (pending.size == MAX_PENDING) pending.removeFirst()
-            pending.addLast(Pending(textBefore, selected, oldStart, oldEnd, nowMs))
+        // Android can report the same selection in either direction. Cursor context starts at its left edge.
+        val start = minOf(oldStart, oldEnd)
+        val end = maxOf(oldStart, oldEnd)
+        if (start < 0 || selected.length != end - start) {
+            // Some editors withhold or truncate selected text. We cannot reconstruct this deletion.
+            invalidate()
             return
         }
-        resolve(textBefore, selected, oldStart, newStart, newEnd)
+        if (minOf(newStart, newEnd) == start && maxOf(newStart, newEnd) == end) {
+            if (pending.size == MAX_PENDING) pending.removeFirst()
+            pending.addLast(Pending(textBefore, selected, start, end, nowMs))
+            return
+        }
+        resolve(textBefore, selected, start, newStart, newEnd)
     }
 
     private fun resolve(textBefore: String, selected: String, oldStart: Int, newStart: Int, newEnd: Int) {
@@ -86,8 +94,11 @@ class DeleteUndo {
 
     fun onSelectionUpdate(oldStart: Int, oldEnd: Int, newStart: Int, newEnd: Int, nowMs: Long) {
         while (pending.isNotEmpty() && nowMs - pending.first().atMs > PENDING_TTL_MS) pending.removeFirst()
-        val i = pending.indexOfFirst { it.oldStart == oldStart && it.oldEnd == oldEnd }
+        val start = minOf(oldStart, oldEnd)
+        val end = maxOf(oldStart, oldEnd)
+        val i = pending.indexOfFirst { it.oldStart == start && it.oldEnd == end }
         if (i >= 0) {
+            if (minOf(newStart, newEnd) == start && maxOf(newStart, newEnd) == end) return
             val p = pending[i]
             // 更早挂起的已不会再有回报（回报按顺序到）
             repeat(i + 1) { pending.removeFirst() }
@@ -130,7 +141,7 @@ class DeleteUndo {
          * 返回 null = 对不上（删后还有选区、光标往右了、删掉的超出读到的前文），不记。
          */
         fun deletedBefore(textBefore: String, selected: String, oldStart: Int, newStart: Int, newEnd: Int): String? {
-            if (newStart != newEnd || newStart > oldStart) return null
+            if (newStart < 0 || newStart != newEnd || newStart > oldStart) return null
             val count = oldStart - newStart
             if (count > textBefore.length) return null
             return textBefore.takeLast(count) + selected

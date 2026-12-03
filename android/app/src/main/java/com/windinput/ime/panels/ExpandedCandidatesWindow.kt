@@ -2,6 +2,9 @@ package com.windinput.ime.panels
 
 import com.windinput.ime.keyboard.setHapticClick
 import android.content.Context
+import android.text.Layout
+import android.text.TextPaint
+import android.util.SparseIntArray
 import android.view.Gravity
 import android.view.View
 import android.widget.TextView
@@ -25,7 +28,7 @@ import com.windinput.ime.keyboard.Palette
  * 相应地，视图高度只取**键盘四行**而非整体面板高，否则条区没让位、这里又按整体高
  * 铺开，IME 窗口会被顶高一条。
  *
- * 分页加载（对接核心的按页取候选）为后续能力，当前展示会话给出的全量。
+ * 短词可并排，较长的候选按显示宽度跨列，超过整行的句子换行后仍可完整选取。
  */
 class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
 
@@ -110,7 +113,27 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
     override fun onCreateView(context: Context): View {
         val lm = GridLayoutManager(context, COLUMNS)
         gridLayout = lm
-        grid = RecyclerView(context).apply {
+        val sample = adapter.candidateView(context)
+        val horizontalPadding = sample.compoundPaddingLeft + sample.compoundPaddingRight
+        lm.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+            override fun getSpanSize(position: Int): Int {
+                val available = lm.width - lm.paddingLeft - lm.paddingRight
+                val column = (available / lm.spanCount).coerceAtLeast(1)
+                val required = adapter.textWidth(position, sample.paint) + horizontalPadding
+                return ((required + column - 1) / column).coerceIn(1, lm.spanCount)
+            }
+        }
+        lm.spanSizeLookup.isSpanIndexCacheEnabled = true
+        lm.spanSizeLookup.isSpanGroupIndexCacheEnabled = true
+        grid = object : RecyclerView(context) {
+            override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                super.onSizeChanged(w, h, oldw, oldh)
+                if (w != oldw) {
+                    lm.spanSizeLookup.invalidateSpanIndexCache()
+                    lm.spanSizeLookup.invalidateSpanGroupIndexCache()
+                }
+            }
+        }.apply {
             layoutManager = lm
             adapter = this@ExpandedCandidatesWindow.adapter
             setBackgroundColor(Palette.current.surface)
@@ -145,17 +168,17 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
                 ),
             )
         }
-        val width = context.resources.displayMetrics.widthPixels
         val root = android.widget.LinearLayout(context).apply {
             orientation = android.widget.LinearLayout.HORIZONTAL
             addView(
                 readingScroll,
                 android.widget.LinearLayout.LayoutParams(
-                    (width * READING_COLUMN_RATIO).toInt(),
+                    0,
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    READING_COLUMN_RATIO,
                 ),
             )
-            addView(grid, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            addView(grid, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.MATCH_PARENT, 1f - READING_COLUMN_RATIO))
         }
         // 条区留着（keepsBar），故只占键盘四行的高度，前后总高不变、键盘不跳
         root.layoutParams = android.view.ViewGroup.LayoutParams(
@@ -179,7 +202,13 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
         list.removeAllViews()
         val show = readings.isNotEmpty()
         readingScroll?.visibility = if (show) View.VISIBLE else View.GONE
-        gridLayout?.spanCount = if (show) COLUMNS_WITH_READINGS else COLUMNS
+        gridLayout?.let { lm ->
+            val columns = if (show) COLUMNS_WITH_READINGS else COLUMNS
+            if (lm.spanCount != columns) {
+                lm.spanCount = columns
+                lm.spanSizeLookup.invalidateSpanGroupIndexCache()
+            }
+        }
         if (!show) return
         val ctx = list.context
         val density = ctx.resources.displayMetrics.density
@@ -219,12 +248,15 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
 
         /** 与 [items] 按下标对应的分段正文（正确拼音提示）；可以比它短，缺的那条按原文显示 */
         private var segments: List<List<TextSegment>> = emptyList()
+        // Width depends on the styled label, not the grid or the reading column.
+        private val measuredWidths = SparseIntArray()
 
         @Suppress("NotifyDataSetChanged")
         fun submit(newItems: List<String>, newComments: List<String>, newSegments: List<List<TextSegment>>) {
             items = newItems
             comments = newComments
             segments = newSegments
+            measuredWidths.clear()
             notifyDataSetChanged()
         }
 
@@ -243,24 +275,37 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
 
         class Holder(val view: TextView) : RecyclerView.ViewHolder(view)
 
-        override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int): Holder {
-            val density = parent.resources.displayMetrics.density
-            val tv = TextView(parent.context).apply {
+        fun candidateView(context: Context): TextView =
+            TextView(context).apply {
+                val density = resources.displayMetrics.density
                 textSize = 18f
                 gravity = Gravity.CENTER
                 setTextColor(Palette.current.text)
+                val x = (6 * density).toInt()
+                val y = (4 * density).toInt()
+                setPadding(x, y, x, y)
+                minHeight = (48 * density).toInt()
                 layoutParams = RecyclerView.LayoutParams(
                     RecyclerView.LayoutParams.MATCH_PARENT,
-                    (46 * density).toInt(),
+                    RecyclerView.LayoutParams.WRAP_CONTENT,
                 )
             }
-            return Holder(tv)
+
+        override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int): Holder =
+            Holder(candidateView(parent.context))
+
+        fun textWidth(position: Int, paint: TextPaint): Int {
+            val cached = measuredWidths.get(position, -1)
+            if (cached >= 0) return cached
+            val width = kotlin.math.ceil(Layout.getDesiredWidth(label(position), paint)).toInt()
+            measuredWidths.put(position, width)
+            return width
         }
 
-        override fun onBindViewHolder(holder: Holder, position: Int) {
+        private fun label(position: Int): CharSequence {
             val comment = comments.getOrNull(position).orEmpty()
             val segs = segments.getOrNull(position)
-            holder.view.text = if (comment.isEmpty() && segs.isNullOrEmpty()) {
+            return if (comment.isEmpty() && segs.isNullOrEmpty()) {
                 items[position]
             } else {
                 android.text.SpannableStringBuilder().apply {
@@ -287,9 +332,18 @@ class ExpandedCandidatesWindow(private val listener: Listener) : InputWindow() {
                     }
                 }
             }
-            holder.view.setHapticClick { onClick(position) }
+        }
+
+        override fun onBindViewHolder(holder: Holder, position: Int) {
+            holder.view.text = label(position)
+            holder.view.setHapticClick {
+                val index = holder.bindingAdapterPosition
+                if (index != RecyclerView.NO_POSITION) onClick(index)
+            }
             holder.view.setOnLongClickListener {
-                onLongClick(position)
+                val index = holder.bindingAdapterPosition
+                if (index == RecyclerView.NO_POSITION) return@setOnLongClickListener false
+                onLongClick(index)
                 true
             }
         }

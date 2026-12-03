@@ -910,15 +910,13 @@ class KeyboardView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 if (event.getPointerId(event.actionIndex) == activePointerId) {
-                    if (spaceVoiceGesture.consumed) spaceVoiceGesture.move(event.getY(event.actionIndex))
-                    finishPress()
+                    releasePress(event.getX(event.actionIndex), event.getY(event.actionIndex))
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                 }
             }
             MotionEvent.ACTION_UP -> {
                 if (event.getPointerId(0) == activePointerId) {
-                    if (spaceVoiceGesture.consumed) spaceVoiceGesture.move(event.y)
-                    finishPress()
+                    releasePress(event.x, event.y)
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID
             }
@@ -929,6 +927,13 @@ class KeyboardView(context: Context) : View(context) {
             }
         }
         return true
+    }
+
+    private fun releasePress(x: Float, y: Float) {
+        if (spaceVoiceGesture.consumed) spaceVoiceGesture.move(y)
+        // Android may coalesce the final movement into UP, including a threshold crossing or cancellation.
+        if (pressedKey?.action == KeyAction.Backspace) backspaceGesture.move(x, y)
+        finishPress()
     }
 
     private fun gestureInProgress(): Boolean =

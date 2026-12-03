@@ -250,7 +250,7 @@ class CandidateBarView(context: Context) : View(context) {
 
     private val a11y = object : androidx.customview.widget.ExploreByTouchHelper(this) {
         override fun getVirtualViewAt(x: Float, y: Float): Int =
-            findIndex(x).takeIf { it >= 0 } ?: INVALID_ID
+            findIndex(x, y).takeIf { it >= 0 } ?: INVALID_ID
 
         override fun getVisibleVirtualViews(ids: MutableList<Int>) {
             itemBounds.forEachIndexed { i, r ->
@@ -395,10 +395,12 @@ class CandidateBarView(context: Context) : View(context) {
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                val stoppingFling = !scroller.isFinished && scroller.currX != scroller.finalX
                 scroller.forceFinished(true)
                 downX = event.x
                 dragging = false
-                pressedIndex = findIndex(event.x)
+                // The first touch on a moving list stops it. A second tap selects a word.
+                pressedIndex = if (stoppingFling) -1 else findIndex(event.x, event.y)
                 longPressFired = false
                 if (pressedIndex >= 0) {
                     KeyHaptics.tap(this)
@@ -409,8 +411,11 @@ class CandidateBarView(context: Context) : View(context) {
                 invalidate()
             }
             MotionEvent.ACTION_MOVE -> {
-                // 手指竖着滑出候选条：不再算长按（多半是想去按键盘）
-                if (event.y < 0 || event.y > height) removeCallbacks(longPress)
+                if (pressedIndex >= 0 && findIndex(event.x, event.y) != pressedIndex) {
+                    pressedIndex = -1
+                    removeCallbacks(longPress)
+                    invalidate()
+                }
                 val dx = downX - event.x
                 if (!dragging && kotlin.math.abs(dx) > touchSlop) {
                     dragging = true
@@ -443,7 +448,7 @@ class CandidateBarView(context: Context) : View(context) {
                         )
                         postInvalidateOnAnimation()
                     }
-                } else if (index >= 0 && findIndex(event.x) == index) {
+                } else if (index >= 0 && findIndex(event.x, event.y) == index) {
                     listener?.onCandidateSelected(index)
                 }
                 releaseTracker()
@@ -471,8 +476,8 @@ class CandidateBarView(context: Context) : View(context) {
         dragging = false
     }
 
-    /** 视口 x → 候选下标（内部换算滚动量） */
-    private fun findIndex(viewX: Float): Int {
+    private fun findIndex(viewX: Float, viewY: Float): Int {
+        if (viewX < 0f || viewX >= width || viewY < 0f || viewY >= height) return -1
         val contentX = viewX + scrollX
         return itemBounds.indexOfFirst { contentX >= it.left && contentX < it.right }
     }

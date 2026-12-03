@@ -255,7 +255,8 @@ class WindInputImeService :
         session.listener = ::onUiEvent
         clipboardStore = ClipboardStore(this).also { it.start() }
         clipboardStore.onNewClip = { text ->
-            if (!directInput && clipSuggestionEnabled) barView?.showClipSuggestion(text)
+            if (text != null && !directInput && clipSuggestionEnabled) barView?.showClipSuggestion(text)
+            else barView?.hideClipSuggestion()
         }
         recentEmojiStore = RecentStore(this, "recent_emoji")
         recentSymbolStore = RecentStore(this, "recent_symbol")
@@ -676,6 +677,7 @@ class WindInputImeService :
         barView?.setIncognito(manualIncognito || fieldSuspendsLearning)
         barView?.setPinned(visiblePins())
         clipSuggestionEnabled = settings.getBoolean("ui.android.clip_suggestion", true)
+        if (!clipSuggestionEnabled || directInput) barView?.hideClipSuggestion()
         inlinePreedit = settings.getBoolean("ui.android.inline_preedit", false)
         autoCapEnabled = settings.getBoolean("ui.android.auto_cap", true)
         session.setAutoSpace(settings.getBoolean("ui.android.auto_space", true))
@@ -1942,6 +1944,7 @@ class WindInputImeService :
     private fun applyLearningSuspended() {
         val suspended = manualIncognito || fieldSuspendsLearning
         deleteUndo.suspended = suspended
+        clipboardStore.recordingPaused = suspended
         session.setLearningSuspended(suspended)
         recentEmojiStore.paused = suspended
         recentSymbolStore.paused = suspended

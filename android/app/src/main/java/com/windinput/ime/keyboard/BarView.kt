@@ -278,6 +278,7 @@ class BarView(
     /** 学习是否暂停（手动无痕或输入框要求），见 [incognitoLabel] */
     fun setIncognito(on: Boolean) {
         incognito = on
+        if (on) hideClipSuggestion()
         refreshCenterNote()
     }
 
@@ -505,7 +506,7 @@ class BarView(
 
     /** 复制新内容后的建议条（候选优先级更高，仅空闲时展示） */
     fun showClipSuggestion(text: String) {
-        if (wantsCandidateRow) return
+        if (incognito || wantsCandidateRow) return
         suggestionText.text = text
         suggestionText.setHapticClick {
             hideClipSuggestion()
@@ -516,8 +517,10 @@ class BarView(
         postDelayed(dismissSuggestion, SUGGESTION_TIMEOUT_MS)
     }
 
-    private fun hideClipSuggestion() {
+    fun hideClipSuggestion() {
         removeCallbacks(dismissSuggestion)
+        suggestionText.text = ""
+        suggestionText.setOnClickListener(null)
         if (state == State.CLIP_SUGGESTION) {
             applyState(if (wantsCandidateRow) State.CANDIDATES else State.TOOLBAR)
         }

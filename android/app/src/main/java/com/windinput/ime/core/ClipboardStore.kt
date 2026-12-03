@@ -43,11 +43,22 @@ class ClipboardStore(context: Context) : ClipboardManager.OnPrimaryClipChangedLi
     private var loaded = false
     private var dirtyBeforeLoad = false
 
+    private var clipAtResume: Long? = null
+    var recordingPaused = false
+        set(value) {
+            if (field && !value) {
+                // A notification for the last private clip can arrive after focus returns.
+                // Read only its system identity; later copies are new even if the clock moves back.
+                clipAtResume = clipboardManager.primaryClipDescription?.timestamp
+            }
+            field = value
+        }
+
     /** 历史变化通知（面板刷新用） */
     var onChanged: (() -> Unit)? = null
 
-    /** 新复制内容通知（候选条"粘贴建议"用，与 onChanged 独立） */
-    var onNewClip: ((String) -> Unit)? = null
+    /** An empty, sensitive or non-text clipboard clears the previous paste suggestion. */
+    var onNewClip: ((String?) -> Unit)? = null
 
     init {
         io.execute {
@@ -69,17 +80,22 @@ class ClipboardStore(context: Context) : ClipboardManager.OnPrimaryClipChangedLi
         entries.sortedWith(compareByDescending<Entry> { it.pinned }.thenByDescending { it.time })
 
     override fun onPrimaryClipChanged() {
-        val clip = clipboardManager.primaryClip ?: return
-        if (clip.description?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true) {
-            return // 敏感内容（密码管理器等）不入历史
+        if (recordingPaused) return
+        val clip = clipboardManager.primaryClip
+        val text = if (clip != null && clip.itemCount > 0 &&
+            clip.description.timestamp != clipAtResume &&
+            clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) != true
+        ) {
+            // A photo, file URI or Intent has no text to paste. Do not open a provider on the IME thread.
+            clip.getItemAt(0).text?.takeIf { it.length <= MAX_TEXT_LEN && it.isNotBlank() }?.toString()
+        } else {
+            null
         }
-        val text = clip.getItemAt(0)?.coerceToText(null)?.toString() ?: return
-        if (text.isBlank() || text.length > MAX_TEXT_LEN) return
-        add(text)
+        if (text != null) add(text)
         onNewClip?.invoke(text)
     }
 
-    fun add(text: String) {
+    private fun add(text: String) {
         // 同文重复：仅刷新时间（保留置顶态）
         val existing = entries.indexOfFirst { it.text == text }
         if (existing >= 0) {

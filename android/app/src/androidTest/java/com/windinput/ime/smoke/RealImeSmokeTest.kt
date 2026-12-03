@@ -1,18 +1,24 @@
 package com.windinput.ime.smoke
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.os.PersistableBundle
 import android.os.SystemClock
 import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.EditText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.windinput.ime.settings.SettingsActivity
@@ -75,11 +81,11 @@ class RealImeSmokeTest {
         deviceShell("ime set $imeId")
         assertEquals(imeId, deviceShell("settings get secure default_input_method").trim())
 
-        instrumentation.startActivitySync(
+        val testPad = instrumentation.startActivitySync(
             Intent(context, TestPadActivity::class.java).addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK,
             ),
-        )
+        ) as TestPadActivity
         instrumentation.waitForIdleSync()
         tapEditor()
         val expectedPinyinText = if (startupHold != null) {
@@ -158,6 +164,8 @@ class RealImeSmokeTest {
         awaitText("hello ")
         Log.i(TAG, "PASS: English text and space")
 
+        exerciseReverseSelectionUndo(testPad)
+        exerciseClipboardPrivacy()
         exerciseQuickPhrasesAndUpdateScreen()
 
         selectScene("密码")
@@ -193,6 +201,82 @@ class RealImeSmokeTest {
             val logs = deviceShell("logcat -d -v brief -s DeferredSession:I RustSession:I")
             "Rust core ready:" in logs && "核心就绪" in logs
         }
+    }
+
+    private fun exerciseReverseSelectionUndo(activity: TestPadActivity) {
+        val prefix = "甲乙丙"
+        val text = prefix + "丁🙂"
+        setEditorText(text)
+        instrumentation.runOnMainSync {
+            val editor = requireNotNull(activity.currentFocus as? EditText) { "Test pad editor lost focus" }
+            editor.setSelection(text.length)
+            editor.extendSelection(prefix.length)
+            // Android may expose the range in document order even when selected from the right.
+            val left = minOf(editor.selectionStart, editor.selectionEnd)
+            val right = maxOf(editor.selectionStart, editor.selectionEnd)
+            assertEquals(prefix.length, left)
+            assertEquals(text.length, right)
+            assertEquals("丁🙂", editor.text.substring(left, right))
+        }
+        instrumentation.waitForIdleSync()
+        tapImeKey("删除")
+        awaitText(prefix)
+
+        val key = Rect().also { awaitKey("删除").getBoundsInScreen(it) }
+        val down = SystemClock.uptimeMillis()
+        // The final MOVE stays below the 40 dp restore threshold; this fast swipe crosses it on UP.
+        val points = listOf(MotionEvent.ACTION_DOWN to 0f, MotionEvent.ACTION_MOVE to 24f, MotionEvent.ACTION_UP to 52f)
+        for ((action, offsetDp) in points) {
+            injectTouch(down, SystemClock.uptimeMillis(), action, key.exactCenterX(),
+                key.exactCenterY() + offsetDp * context.resources.displayMetrics.density)
+            if (action != MotionEvent.ACTION_UP) SystemClock.sleep(30)
+        }
+        awaitText(text)
+        Log.i(TAG, "PASS: reverse selection delete and swipe-down restore through real keyboard")
+    }
+
+    private fun exerciseClipboardPrivacy() {
+        val clipboard = requireNotNull(context.getSystemService(ClipboardManager::class.java))
+        val id = SystemClock.elapsedRealtime()
+        val ordinary = "普通复制-$id"
+        val privateText = "密码框复制-$id"
+        val sensitive = "敏感复制-$id"
+        val resumed = "恢复复制-$id"
+        val link = "https://example.invalid/image/$id"
+        fun copy(clip: ClipData) = instrumentation.runOnMainSync { clipboard.setPrimaryClip(clip) }
+        fun suggested(text: String) = findImeNode { it.text?.toString() == text } != null
+
+        copy(ClipData.newPlainText("", ordinary))
+        eventually("normal text is offered for pasting") { suggested(ordinary) }
+        selectScene("密码")
+        assertTrue("password field clears the previous suggestion", !suggested(ordinary))
+        copy(ClipData.newPlainText("", privateText))
+        selectScene("普通")
+        assertTrue("private copy is not offered after leaving the field", !suggested(privateText))
+
+        copy(ClipData.newPlainText("", resumed))
+        eventually("regular clipboard suggestions resume") { suggested(resumed) }
+        copy(ClipData.newRawUri("", Uri.parse(link)))
+        eventually("a URI-only clip dismisses the stale text suggestion") { !suggested(resumed) }
+        copy(ClipData.newPlainText("", resumed))
+        eventually("normal suggestion before sensitive copy") { suggested(resumed) }
+        copy(ClipData.newPlainText("", sensitive).apply {
+            description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+        })
+        eventually("sensitive content clears the suggestion") { !suggested(resumed) && !suggested(sensitive) }
+        // A subsequent ordinary write is a barrier for the store's serial persistence queue.
+        val last = "剪贴板检查完成-$id"
+        copy(ClipData.newPlainText("", last))
+        val history = File(context.filesDir, "clipboard.json")
+        eventually("ordinary clipboard history written after private input") {
+            history.isFile && last in history.readText()
+        }
+        val saved = history.readText()
+        assertTrue("both ordinary clips recorded", ordinary in saved && resumed in saved)
+        assertTrue("private and sensitive clips and URI absent", listOf(privateText, sensitive, link).none { it in saved })
+        instrumentation.runOnMainSync { clipboard.clearPrimaryClip() }
+        eventually("clearing the clipboard restores the toolbar") { !suggested(last) }
+        Log.i(TAG, "PASS: private-field clipboard isolation, stale suggestion removal and ordinary copy resume")
     }
 
     /** The actual panel, editor Activity and persisted store, through public UI actions. */
@@ -387,14 +471,18 @@ class RealImeSmokeTest {
             pendingTrace.append("$down PRESS <$traceLabel>: bounds=${bounds.toShortString()}\n")
         }
         for ((action, time) in listOf(MotionEvent.ACTION_DOWN to down, MotionEvent.ACTION_UP to down + 40)) {
-            val event = MotionEvent.obtain(down, time, action, bounds.exactCenterX(), bounds.exactCenterY(), 0)
-            event.source = InputDevice.SOURCE_TOUCHSCREEN
-            try {
-                assertTrue("Touch event was injected", automation.injectInputEvent(event, true))
-            } finally {
-                event.recycle()
-            }
+            injectTouch(down, time, action, bounds.exactCenterX(), bounds.exactCenterY())
             if (action == MotionEvent.ACTION_DOWN) SystemClock.sleep(40)
+        }
+    }
+
+    private fun injectTouch(down: Long, time: Long, action: Int, x: Float, y: Float) {
+        val event = MotionEvent.obtain(down, time, action, x, y, 0)
+        event.source = InputDevice.SOURCE_TOUCHSCREEN
+        try {
+            assertTrue("Touch event was injected", automation.injectInputEvent(event, true))
+        } finally {
+            event.recycle()
         }
     }
 

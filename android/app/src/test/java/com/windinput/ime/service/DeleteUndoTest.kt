@@ -205,6 +205,26 @@ class DeleteUndoTest {
         assertEquals("bc", u.take(1, 1)!!.before)
     }
 
+    @Test fun reverseSelectionRestoresOnlyTheSelectedText() {
+        val selected = "丁🙂"
+        u.onBackwardDelete("甲乙丙", selected, 6, 3, 3, 3, nowMs = 0)
+        assertEquals(DeleteUndo.Entry(selected, "", 3), u.take(3, 3))
+    }
+
+    @Test fun delayedDeleteMatchesTheRangeEvenWhenEditorReportsItsEndpointsInReverse() {
+        u.onBackwardDelete("甲乙丙", "丁戊", 3, 5, 3, 5, nowMs = 0)
+        u.onSelectionUpdate(3, 5, 5, 3, nowMs = 15)
+        u.onSelectionUpdate(5, 3, 3, 3, nowMs = 40)
+        assertEquals(DeleteUndo.Entry("丁戊", "", 3), u.take(3, 3))
+    }
+
+    @Test fun incompleteSelectedTextDoesNotCreateAnUndoEntry() {
+        for (selected in listOf("", "丁")) {
+            u.onBackwardDelete("甲乙丙", selected, 5, 3, 3, 3, nowMs = 0)
+            assertNull(u.take(3, 3))
+        }
+    }
+
     @Test fun 挂起太久没等到回报就丢掉() {
         u.onBackwardDelete("abc", "", 3, 3, 3, 3, nowMs = 0)
         u.onSelectionUpdate(3, 3, 1, 1, nowMs = DeleteUndo.PENDING_TTL_MS + 1)

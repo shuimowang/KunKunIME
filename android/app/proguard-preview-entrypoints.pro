@@ -49,6 +49,21 @@
     public static void setCandidates$default(com.windinput.ime.keyboard.CandidateBarView, java.util.List, java.util.List, java.util.List, int, java.lang.Object);
 }
 
+# The expanded-candidate test lays out the real panel at two keyboard widths.
+-keep class com.windinput.ime.keyboard.InputWindow {
+    public android.view.View view(android.content.Context);
+}
+-keep class com.windinput.ime.panels.ExpandedCandidatesWindow {
+    public <init>(com.windinput.ime.panels.ExpandedCandidatesWindow$Listener);
+    public void setCandidates(java.util.List, java.util.List, java.util.List);
+    public void replaceCandidates(java.util.List, java.util.List, java.util.List);
+    public void setReadings(java.util.List);
+}
+-keep,includedescriptorclasses interface com.windinput.ime.panels.ExpandedCandidatesWindow$Listener { *; }
+-keep class com.windinput.ime.core.LeadingReading {
+    public <init>(java.lang.String, java.lang.String, int, boolean);
+}
+
 # The callback implementations live in the test APK. Keep the interface methods
 # and their descriptor types so app optimization cannot close this boundary.
 -keep,includedescriptorclasses interface com.windinput.ime.keyboard.KeyboardView$Listener {

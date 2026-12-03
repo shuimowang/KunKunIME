@@ -113,10 +113,10 @@ adb_device logcat -c
 if [[ "$smoke_variant" == debug ]]; then
     # Direct view APIs and the startup-control API are only kept in debug.
     adb_device shell am instrument -w -r \
-        -e class com.windinput.ime.keyboard.A11yActionTest,com.windinput.ime.keyboard.MultiTouchTest,com.windinput.ime.keyboard.VoiceGestureTest,com.windinput.ime.service.EditorConnectionTest \
+        -e class com.windinput.ime.keyboard.A11yActionTest,com.windinput.ime.keyboard.MultiTouchTest,com.windinput.ime.keyboard.VoiceGestureTest,com.windinput.ime.service.EditorConnectionTest,com.windinput.ime.keyboard.CandidateBarTouchTest,com.windinput.ime.panels.ExpandedCandidatesWindowTest \
         "$app_id.test/androidx.test.runner.AndroidJUnitRunner" \
         | tr -d '\r' | tee "$smoke_results/keyboard-instrumentation.txt"
-    verify_instrumentation "$smoke_results/keyboard-instrumentation.txt" 21
+    verify_instrumentation "$smoke_results/keyboard-instrumentation.txt" 26
     adb_device logcat -d -v threadtime > "$smoke_results/keyboard-logcat.txt"
 fi
 
