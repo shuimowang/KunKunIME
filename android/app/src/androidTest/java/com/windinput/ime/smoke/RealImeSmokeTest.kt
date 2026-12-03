@@ -283,10 +283,12 @@ class RealImeSmokeTest {
     private fun exerciseQuickPhrasesAndUpdateScreen() {
         clearEditor()
         fun openPhrases() {
-            tapEditor()
+            // The editor moves when the editing Activity finishes and IME insets animate.
+            // Click its accessibility node so a stale screen coordinate cannot type a letter.
+            assertTrue(awaitEditor().performAction(AccessibilityNodeInfo.ACTION_CLICK))
             awaitKey("a")
-            tapImeKey("剪贴板")
-            tapImeKey("切换到常用语")
+            assertTrue(awaitKey("剪贴板").performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            assertTrue(awaitKey("切换到常用语").performAction(AccessibilityNodeInfo.ACTION_CLICK))
         }
         fun anyText(text: String): AccessibilityNodeInfo {
             var result: AccessibilityNodeInfo? = null
@@ -306,8 +308,12 @@ class RealImeSmokeTest {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
             }
             assertTrue(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
-            eventually("phrase save enabled") { anyText("保存").isEnabled }
-            tap(anyText("保存"))
+            // Compose exposes the label separately from the clickable button that owns its enabled state.
+            eventually("click enabled phrase save button") {
+                val label = findAppNode { it.text?.toString() == "保存" } ?: return@eventually false
+                val button = generateSequence(label) { it.parent }.firstOrNull { it.isClickable }
+                button?.isEnabled == true && button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
             awaitEditor()
         }
         openPhrases()
