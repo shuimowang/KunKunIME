@@ -2102,7 +2102,9 @@ class WindInputImeService :
         cancelVoiceInput()
         requestHideSelf(0)
         try {
-            startActivity(Intent(this, VoiceSetupActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            startActivity(Intent(this, VoiceSetupActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(VoiceSetupActivity.EXTRA_FROM_IME, true))
         } catch (_: RuntimeException) {
             showToast("无法打开语音设置，请从困困输入法设置中开启语音输入")
         }

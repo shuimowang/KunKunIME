@@ -24,7 +24,7 @@ import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.windinput.ime.settings.TestPadActivity
-import com.windinput.ime.settings.VoiceSetupActivity
+import com.windinput.ime.settings.SettingsActivity
 import com.windinput.ime.voice.model.OfflineModelCatalog
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -98,10 +98,14 @@ class OfflineVoiceSmokeTest {
                 .putString("engine", "local_model").putBoolean("system_fallback", false).commit())
             assertTrue(onboarding.edit().putBoolean("first_pick_shown", true).commit())
             instrumentation.startActivitySync(
-                Intent(context, VoiceSetupActivity::class.java).addFlags(
+                Intent(context, SettingsActivity::class.java).addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK,
                 ),
             )
+            awaitNode(ime = false, timeoutMs = 60_000) {
+                it.text?.toString() == "离线语音包已安装 · ${OfflineModelCatalog.DISPLAY_NAME}"
+            }
+            tap(awaitNode(ime = false) { it.text?.toString() == "语音输入" })
             awaitNode(ime = false, timeoutMs = 60_000) {
                 it.text?.toString() == "语音包已安装 · 当前使用此方式"
             }

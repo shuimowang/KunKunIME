@@ -16,6 +16,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,6 +30,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
@@ -45,8 +47,12 @@ import com.windinput.ime.voice.model.OfflineModelPhase
 import com.windinput.ime.voice.model.OfflineModelState
 import com.windinput.ime.voice.model.OfflineModelStore
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
@@ -54,13 +60,19 @@ import java.util.Locale
 
 /** Permission requests need an Activity. Returning never starts a microphone by itself. */
 class VoiceSetupActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_FROM_IME = "from_ime"
+    }
+
     private var available by mutableStateOf(VoiceAvailability(onDevice = false, system = false))
     private var selected by mutableStateOf<VoiceEngine?>(null)
+    private var microphoneGranted by mutableStateOf(false)
 
     override fun onResume() {
         super.onResume()
         available = VoiceInputController.availability(this)
         selected = if (VoicePreferences.configured(this)) VoicePreferences.engine(this) else null
+        microphoneGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,18 +81,23 @@ class VoiceSetupActivity : ComponentActivity() {
         // The application owns the transfer. Rotating/closing this Activity does
         // not restart it or capture an obsolete Activity in a download callback.
         val modelStore = OfflineModelStore.get(applicationContext)
+        val fromIme = intent.getBooleanExtra(EXTRA_FROM_IME, false)
         val theme = ThemeController(ColorSchemeMode.System)
         setContent {
             MiuixTheme(controller = theme) {
                 val modelState by modelStore.state.collectAsState()
                 var message by rememberSaveable { mutableStateOf("") }
-                val finishSetup = {
-                    Toast.makeText(this, "语音输入已开启，返回输入框后再次长按空格说话", Toast.LENGTH_LONG).show()
+                var permissionDeclined by rememberSaveable { mutableStateOf(false) }
+                val returnToInput = {
+                    Toast.makeText(this, "语音输入已开启，返回输入框后即可使用", Toast.LENGTH_LONG).show()
                     finish()
                 }
                 val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-                    if (granted) finishSetup()
-                    else message = "未获得麦克风权限，普通打字仍可正常使用。你可以重新选择，或到应用权限里开启麦克风。"
+                    microphoneGranted = granted
+                    permissionDeclined = !granted
+                    if (granted && fromIme && selected != null && VoiceInputController.hasAnyRecognition(this)) {
+                        returnToInput()
+                    }
                 }
                 val choose: (VoiceEngine) -> Unit = { engine ->
                     if (engine == VoiceEngine.LOCAL_MODEL && !modelStore.isReady()) {
@@ -93,12 +110,10 @@ class VoiceSetupActivity : ComponentActivity() {
                         }
                         selected = engine
                         message = ""
-                        when {
-                            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED -> finishSetup()
-                            // A one-time grant can expire without a permanent denial.
-                            // A fresh user choice may request it again; a fixed denial
-                            // returns false and leaves the explicit app-settings link.
-                            else -> permission.launch(Manifest.permission.RECORD_AUDIO)
+                        if (!microphoneGranted) {
+                            permission.launch(Manifest.permission.RECORD_AUDIO)
+                        } else if (fromIme) {
+                            returnToInput()
                         }
                     }
                 }
@@ -107,15 +122,30 @@ class VoiceSetupActivity : ComponentActivity() {
                         .verticalScroll(rememberScrollState()).padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    Text("语音输入", fontSize = 26.sp)
-                    Text("长按空格说话，松手转成文字；向上滑动再松手可取消。短按空格和横滑移动光标照常使用。", fontSize = 16.sp)
-                    Text(
-                        "仅在你主动开始语音输入时使用麦克风。困困输入法不保存录音，识别中的文字只显示在键盘上，完成后才输入。密码框不能使用语音输入。",
-                        fontSize = 14.sp,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    )
-                    selected?.let {
-                        Text("当前选择：${voiceEngineLabel(it)}", fontSize = 14.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        IconButton(onClick = { finish() }) { Icon(MiuixIcons.Back, contentDescription = "返回") }
+                        Text("语音输入", fontSize = 26.sp)
+                    }
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            val engineName = selected?.let(::voiceEngineLabel) ?: "尚未选择"
+                            Text("当前识别方式：$engineName", fontSize = 16.sp)
+                            Text(if (microphoneGranted) "麦克风权限：已允许" else "麦克风权限：未允许", fontSize = 15.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (!microphoneGranted) {
+                                    TextButton(text = "申请麦克风权限", onClick = {
+                                        permission.launch(Manifest.permission.RECORD_AUDIO)
+                                    })
+                                }
+                                TextButton(text = "系统应用权限", onClick = {
+                                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                                })
+                            }
+                            if (message.isNotEmpty()) Text(message, fontSize = 14.sp)
+                            if (permissionDeclined && !microphoneGranted) {
+                                Text("若未弹出授权窗口，请打开系统应用权限，进入「权限」允许使用麦克风。", fontSize = 14.sp)
+                            }
+                        }
                     }
                     OfflineModelCard(
                         state = modelState,
@@ -150,13 +180,12 @@ class VoiceSetupActivity : ComponentActivity() {
                     if (!available.onDevice && !available.system) {
                         Text("这台手机未提供可用的系统语音服务。下载上方离线语音包后，困困仍可独立识别。", fontSize = 14.sp)
                     }
-                    if (message.isNotEmpty()) Text(message, fontSize = 15.sp)
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        NavRow("应用权限", "查看或修改麦克风权限") {
-                            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-                        }
-                        NavRow("返回", "回到输入框；这里不会自动开始录音") { finish() }
-                    }
+                    SectionTitle("怎么使用")
+                    Text("将「长按空格」设为「语音输入」后，按住空格，等键盘提示开始说话，松手输入文字。向上滑动再松手可取消。", fontSize = 15.sp)
+                    Text(
+                        "困困只在你启动语音时使用麦克风，不保存录音。识别中的文字显示在键盘上，完成后才输入。密码框不能使用语音输入。",
+                        fontSize = 14.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
                 }
             }
         }
@@ -164,13 +193,19 @@ class VoiceSetupActivity : ComponentActivity() {
 }
 
 @Composable
-internal fun VoiceSettingsEntry() {
+internal fun VoiceSettingsRow() {
     val context = LocalContext.current
-    SectionTitle("语音")
-    Card(modifier = Modifier.fillMaxWidth()) {
-        NavRow("语音输入", "长按空格说话 · 离线语音包与麦克风权限") {
-            context.startActivity(Intent(context, VoiceSetupActivity::class.java))
-        }
+    val state by OfflineModelStore.get(context).state.collectAsState()
+    val summary = when (state.phase) {
+        OfflineModelPhase.CHECKING -> "正在检查本机离线语音包"
+        OfflineModelPhase.MISSING -> "离线语音包未下载 · ${voiceModelSize(state.totalBytes)}"
+        OfflineModelPhase.DOWNLOADING -> "正在下载离线语音包 · ${state.downloadedBytes * 100 / state.totalBytes.coerceAtLeast(1L)}%"
+        OfflineModelPhase.VERIFYING -> "正在校验离线语音包"
+        OfflineModelPhase.READY -> "离线语音包已安装 · ${OfflineModelCatalog.DISPLAY_NAME}"
+        OfflineModelPhase.FAILED -> "离线语音包出错 · 点此查看详情"
+    }
+    NavRow("语音输入", summary, icon = SettingsIcons.voice) {
+        context.startActivity(Intent(context, VoiceSetupActivity::class.java))
     }
 }
 
@@ -191,21 +226,17 @@ private fun OfflineModelCard(
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("应用内离线语音 · 推荐", fontSize = 20.sp)
+            Text("离线语音包", fontSize = 20.sp)
             Text(OfflineModelCatalog.DISPLAY_NAME, fontSize = 16.sp)
             Text(
-                "中文、英文等语言 · 长按后先等待准备完成，再开始说话，松手后在手机上识别整句。下载完成后无需联网，也不依赖手机的系统语音服务。",
-                fontSize = 14.sp,
-            )
-            Text(
-                "下载 ${voiceModelSize(OfflineModelCatalog.DOWNLOAD_BYTES)} · 安装后约 ${voiceModelSize(OfflineModelCatalog.STORAGE_BYTES)}\n安装时请预留约 450 MiB 可用空间。",
+                "下载 ${voiceModelSize(OfflineModelCatalog.DOWNLOAD_BYTES)} · 安装后 ${voiceModelSize(OfflineModelCatalog.STORAGE_BYTES)}",
                 fontSize = 14.sp,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
             )
             when (state.phase) {
                 OfflineModelPhase.CHECKING -> Text("正在检查本机语音包…", fontSize = 15.sp)
                 OfflineModelPhase.MISSING -> {
-                    Text("首次下载需要联网，语音识别不上传声音。", fontSize = 14.sp)
+                    Text("未安装 · 下载和解压请预留约 450 MiB 空间。", fontSize = 15.sp)
                     TextButton(text = "下载离线语音包", onClick = onDownload)
                 }
                 OfflineModelPhase.DOWNLOADING -> {
@@ -225,13 +256,15 @@ private fun OfflineModelCard(
                     TextButton(text = "删除语音包", onClick = onRemove)
                 }
                 OfflineModelPhase.FAILED -> {
-                    Text(state.message ?: "语音包未能准备好，请重新下载。", fontSize = 15.sp)
+                    Text("语音包未就绪", fontSize = 16.sp)
+                    state.message?.let { Text(it, fontSize = 14.sp) }
                     TextButton(text = "重新下载语音包", onClick = onDownload)
                 }
             }
             if (state.phase != OfflineModelPhase.FAILED) {
                 state.message?.takeIf { it.isNotBlank() }?.let { Text(it, fontSize = 14.sp) }
             }
+            Text("支持中文、英文。下载后在手机上识别，使用时无需联网。", fontSize = 14.sp)
         }
     }
 }

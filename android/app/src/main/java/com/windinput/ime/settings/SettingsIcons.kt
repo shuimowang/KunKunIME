@@ -26,6 +26,7 @@ import top.yukonga.miuix.kmp.icon.extended.Notes
 import top.yukonga.miuix.kmp.icon.extended.Ok
 import top.yukonga.miuix.kmp.icon.extended.Paste
 import top.yukonga.miuix.kmp.icon.extended.Refresh
+import top.yukonga.miuix.kmp.icon.extended.Recording
 import top.yukonga.miuix.kmp.icon.extended.Replace
 import top.yukonga.miuix.kmp.icon.extended.Report
 import top.yukonga.miuix.kmp.icon.extended.Reset
@@ -102,6 +103,7 @@ object SettingsIcons {
     val enabled: ImageVector get() = MiuixIcons.Ok
     val switchIme: ImageVector get() = MiuixIcons.Replace
     val tryIt: ImageVector get() = MiuixIcons.Edit
+    val voice: ImageVector get() = MiuixIcons.Recording
     val words: ImageVector get() = MiuixIcons.Notes
     val addWord: ImageVector get() = MiuixIcons.Add
     val phrases: ImageVector get() = MiuixIcons.Messages

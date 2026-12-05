@@ -586,6 +586,7 @@ private fun HomeScreen(
             highlight = setup == ImeSetup.READY,
             onClick = if (setup == ImeSetup.READY) actions.openTestPad else null,
         )
+        VoiceSettingsRow()
     }
     for ((segment, title) in SEGMENT_TITLES) {
         val pages = manifest.pages.filter { it.segment == segment }
@@ -659,7 +660,10 @@ private fun PageScreen(
         "dict" -> DictOverview(session, onOpen = onOpenSub)
         "about" -> AboutSection(versionName, updates, onOpenSub)
     }
-    if (page.id == SettingsActivity.PAGE_KEYBOARD) VoiceSettingsEntry()
+    if (page.id == SettingsActivity.PAGE_KEYBOARD || page.id == "keys") {
+        SectionTitle("语音")
+        Card(modifier = Modifier.fillMaxWidth()) { VoiceSettingsRow() }
+    }
     @Suppress("UNUSED_EXPRESSION") values.version // 开关变了，依赖它的项跟着显示 / 隐藏
     val sections = visibleSections(manifest, page.id, values)
     if (sections.isEmpty() && !values.engineReady && manifest.itemsOf(page.id).isNotEmpty()) {
