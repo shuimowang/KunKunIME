@@ -1,5 +1,6 @@
 package com.windinput.ime.settings
 
+import com.windinput.ime.keyboard.KeyboardDimens
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -33,6 +34,13 @@ class SettingsManifestTest {
     fun androidItemsHaveDefaults() {
         val missing = bundled.items.filter { it.source == SettingSource.ANDROID && it.defaultValue == null }
         assertTrue("键盘项缺默认值：${missing.map { it.key }}", missing.isEmpty())
+    }
+
+    @Test
+    fun bottomGapShowsTheSameDefaultAsTheKeyboardAndAllowsZero() {
+        val gap = bundled.items.single { it.key == "ui.android.keyboard_bottom_gap" }
+        assertEquals(KeyboardDimens.DEFAULT_BOTTOM_GAP_DP, (gap.defaultValue as Number).toInt())
+        assertEquals(0, gap.min)
     }
 
     /** 键的命名空间决定来源：ui.android.* 只有键盘读，其余都是核心注册表里的键 */

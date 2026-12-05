@@ -105,6 +105,8 @@ enum class KeyboardLayer { LETTERS, SYMBOLS, NUMBER }
  * 见 docs/android-ime-features.md §10 建议 3）。面板高度随之联动。
  */
 object KeyboardDimens {
+    /** Extra space above the system navigation area for the bottom row on rounded screens. */
+    const val DEFAULT_BOTTOM_GAP_DP = 8
     var rowHeightDp: Int = 60
 
     /**

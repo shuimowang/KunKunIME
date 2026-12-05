@@ -1237,7 +1237,7 @@ class WindInputImeService :
     private fun applyGaps() {
         val d = resources.displayMetrics.density
         inputRoot?.setGaps(
-            bottomPx = (userConfig.getInt("ui.android.keyboard_bottom_gap", 0) * d).toInt(),
+            bottomPx = (userConfig.getInt("ui.android.keyboard_bottom_gap", KeyboardDimens.DEFAULT_BOTTOM_GAP_DP) * d).toInt(),
             sidePx = (userConfig.getInt("ui.android.keyboard_side_gap", 0) * d).toInt(),
         )
     }
