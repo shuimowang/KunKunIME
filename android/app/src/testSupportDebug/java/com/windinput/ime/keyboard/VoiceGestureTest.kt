@@ -33,6 +33,7 @@ class VoiceGestureTest {
         var cursorSteps = 0
         lateinit var view: KeyboardView
         lateinit var space: Finger
+        lateinit var spaceRightEdge: Finger
         lateinit var q: Finger
         var spaceNode = -1
         var shiftNode = -1
@@ -82,6 +83,7 @@ class VoiceGestureTest {
                         "空格" -> {
                             spaceNode = id
                             space = Finger(0, rect.exactCenterX(), rect.exactCenterY())
+                            spaceRightEdge = space.copy(x = rect.right - density)
                         }
                         "Q" -> q = Finger(1, rect.exactCenterX(), rect.exactCenterY())
                         "上档" -> shiftNode = id
@@ -126,11 +128,24 @@ class VoiceGestureTest {
             }
         }
 
-        fun swipeBeforeLongPress() {
+        fun offsetSpace(dxDp: Float, dyDp: Float = 0f): Finger =
+            space.copy(x = space.x + dxDp * density, y = space.y + dyDp * density)
+
+        fun pressAndMove(resting: Finger, start: Finger = space) {
             inst.runOnMainSync {
-                dispatch(MotionEvent.ACTION_DOWN, arrayOf(space))
-                dispatch(MotionEvent.ACTION_MOVE, arrayOf(space.copy(x = space.x + 24f * density)))
-                dispatch(MotionEvent.ACTION_MOVE, arrayOf(space.copy(x = space.x + 80f * density)))
+                dispatch(MotionEvent.ACTION_DOWN, arrayOf(start))
+                dispatch(MotionEvent.ACTION_MOVE, arrayOf(resting))
+            }
+        }
+
+        fun assertDriftingHold(start: Finger, resting: Finger) {
+            pressAndMove(resting, start = start)
+            assertTrue("Hold from $start to $resting did not start", started.await(3, TimeUnit.SECONDS))
+            touch(MotionEvent.ACTION_UP, resting)
+            inst.runOnMainSync {
+                assertEquals(listOf("start", "end:false"), voice)
+                assertEquals(0, cursorSteps)
+                assertTrue(actions.isEmpty())
             }
         }
 
@@ -165,12 +180,16 @@ class VoiceGestureTest {
         }
     }
 
-    @Test fun holdAndReleaseFinishWithoutTypingSpace() {
+    @Test fun driftingWhileHoldingStillStartsVoiceAndReleasesWithoutTypingSpace() {
         val f = Fixture()
-        f.hold()
-        f.touch(MotionEvent.ACTION_UP, f.space)
-        inst.runOnMainSync { assertEquals(listOf("start", "end:false"), f.voice) }
-        f.assertNoTypedKey()
+        f.assertDriftingHold(f.space, f.offsetSpace(20f))
+
+        val edge = Fixture()
+        val edgeStart = edge.spaceRightEdge
+        edge.assertDriftingHold(edgeStart, edgeStart.copy(x = edgeStart.x + 20f * edge.density))
+
+        val diagonal = Fixture()
+        diagonal.assertDriftingHold(diagonal.space, diagonal.offsetSpace(30f, -25f))
     }
 
     @Test fun finalUpCoordinatesCanCancelWithoutAnIntermediateMove() {
@@ -194,13 +213,29 @@ class VoiceGestureTest {
         f.assertNoTypedKey()
     }
 
-    @Test fun cursorSwipeBeforeLongPressKeepsCursorMovementAndNeverStartsVoice() {
+    @Test fun horizontalSwipeMovesOnTheFirstStepAndNeverStartsVoice() {
+        for (direction in listOf(-1, 1)) {
+            val f = Fixture()
+            f.pressAndMove(f.offsetSpace(direction * 30f, 4f))
+            inst.runOnMainSync { assertEquals(direction, f.cursorSteps) }
+            f.afterLongPressDeadline()
+            // Two further steps arrive in the final UP with no intervening MOVE.
+            f.touch(MotionEvent.ACTION_UP, f.offsetSpace(direction * 54f, 4f))
+            inst.runOnMainSync {
+                assertEquals(direction * 3, f.cursorSteps)
+                assertTrue(f.voice.isEmpty())
+            }
+            f.assertNoTypedKey()
+        }
+
         val f = Fixture()
-        f.swipeBeforeLongPress()
-        f.afterLongPressDeadline()
-        f.touch(MotionEvent.ACTION_UP, f.space.copy(x = f.space.x + 80f * f.density))
+        inst.runOnMainSync { f.view.spaceVoiceEnabled = false }
+        f.pressAndMove(f.offsetSpace(20f, -18f))
+        inst.runOnMainSync { assertEquals(0, f.cursorSteps) }
+        f.touch(MotionEvent.ACTION_MOVE, f.offsetSpace(34f, -18f))
+        f.touch(MotionEvent.ACTION_UP, f.offsetSpace(34f, -18f))
         inst.runOnMainSync {
-            assertTrue(f.cursorSteps > 0)
+            assertEquals(1, f.cursorSteps)
             assertTrue(f.voice.isEmpty())
         }
         f.assertNoTypedKey()

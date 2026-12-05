@@ -1753,7 +1753,7 @@ key = "ui.android.long_press_delay"
 source = "android"
 type = "select"
 title = "长按速度"
-summary = "按住多久弹出符号气泡、开始连续删除"
+summary = "控制按住空格多久触发语音，也影响符号气泡和连续删除"
 default = 300
 options = [
   { value = "200", label = "快" },
@@ -1768,6 +1768,7 @@ key = "ui.android.gesture_space_cursor"
 source = "android"
 type = "toggle"
 title = "空格左右滑动移光标"
+summary = "按住空格向左或向右滑动可移动光标。只想用空格长按说话，可以关闭此项"
 default = true
 
 [[item]]

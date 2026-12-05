@@ -404,7 +404,7 @@ class KeyboardView(context: Context) : View(context) {
 
     /** 空格滑动移光标进行中 */
     private var spaceSwipeActive = false
-    private var lastStepX = 0f
+    private var lastCursorStepDx = 0f
 
     private val spaceVoiceGesture = SpaceVoiceGesture(
         cancelThresholdPx = 64f * density,
@@ -930,8 +930,12 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun releasePress(x: Float, y: Float) {
-        if (spaceVoiceGesture.consumed) spaceVoiceGesture.move(y)
         // Android may coalesce the final movement into UP, including a threshold crossing or cancellation.
+        if (spaceVoiceGesture.consumed) {
+            spaceVoiceGesture.move(y)
+        } else if (pressedKey?.action == KeyAction.Space && spaceVoiceEnabled && spaceSwipeEnabled) {
+            moveSpaceCursor(x - downX, y - downY)
+        }
         if (pressedKey?.action == KeyAction.Backspace) backspaceGesture.move(x, y)
         finishPress()
     }
@@ -953,7 +957,6 @@ class KeyboardView(context: Context) : View(context) {
         optionsAction = null
         longPressFired = false
         spaceSwipeActive = false
-        lastStepX = x
         val bounds = findBounds(x, y)
         pressedKey = bounds?.key
         pressedRect = bounds?.rect
@@ -998,24 +1001,12 @@ class KeyboardView(context: Context) : View(context) {
         val dy = downY - y
         val dx = x - downX
 
-        // 空格横向滑动：移动光标（步进制，进入后不再出空格）
-        if (key.action == KeyAction.Space && spaceSwipeEnabled) {
-            if (!spaceSwipeActive && kotlin.math.abs(dx) > swipeActivatePx &&
-                spaceVoiceGesture.beginCursor()
-            ) {
-                spaceSwipeActive = true
-                cancelTimers()
-                popupManager.dismissAll()
-                lastStepX = x
-            }
-            if (spaceSwipeActive) {
-                val steps = ((x - lastStepX) / cursorStepPx).toInt()
-                if (steps != 0) {
-                    listener?.onCursorMove(steps)
-                    lastStepX += steps * cursorStepPx
-                }
-                return
-            }
+        if (key.action == KeyAction.Space) {
+            if (spaceSwipeEnabled && moveSpaceCursor(dx, dy)) return
+            // 贴着键帽边缘按住时，拇指同样可以小幅滚动；普通键的出界判定会吞掉这次长按。
+            if (spaceVoiceEnabled && kotlin.math.abs(dx) < swipeActivatePx + cursorStepPx &&
+                kotlin.math.abs(dy) <= swipeActivatePx
+            ) return
         }
 
         // 退格：点按 / 连删 / 左滑扩选 / 上滑双选项都在 BackspaceGesture 里
@@ -1060,6 +1051,36 @@ class KeyboardView(context: Context) : View(context) {
             KeyDropStats.global.record(KeyDropStats.Reason.DRIFT_CANCEL)
             cancelPress()
         }
+    }
+
+    /** 长按可录音时，横滑要走够第一格、且明显偏向水平方向，才让它认领这次空格。 */
+    private fun moveSpaceCursor(dx: Float, dy: Float): Boolean {
+        if (!spaceSwipeActive) {
+            val horizontal = kotlin.math.abs(dx)
+            if (spaceVoiceEnabled) {
+                if (horizontal - swipeActivatePx < cursorStepPx || horizontal < 1.5f * kotlin.math.abs(dy)) {
+                    return false
+                }
+            } else if (horizontal <= swipeActivatePx) {
+                return false
+            }
+            if (!spaceVoiceGesture.beginCursor()) return false
+            spaceSwipeActive = true
+            cancelTimers()
+            popupManager.dismissAll()
+            // 按下点到启动距离以内的移动不计步。启用语音时，跨过门槛的这一帧就发第一格。
+            lastCursorStepDx = when {
+                !spaceVoiceEnabled -> dx
+                dx > 0 -> swipeActivatePx
+                else -> -swipeActivatePx
+            }
+        }
+        val steps = ((dx - lastCursorStepDx) / cursorStepPx).toInt()
+        if (steps != 0) {
+            lastCursorStepDx += steps * cursorStepPx
+            listener?.onCursorMove(steps)
+        }
+        return true
     }
 
     /** 当前手指抬起（或被下一指顶替）：按本次按压的状态决定发什么 */

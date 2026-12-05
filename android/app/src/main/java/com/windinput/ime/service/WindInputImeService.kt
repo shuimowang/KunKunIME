@@ -695,7 +695,10 @@ class WindInputImeService :
         oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
         candidatesStart: Int, candidatesEnd: Int,
     ) {
-        if (oldSelStart != newSelStart || oldSelEnd != newSelEnd) cancelVoiceInput()
+        // The previous keystroke's caret update can arrive while Space is still counting down.
+        // Speech acquires its insertion target at long-press time. Editor changes, clicks and
+        // input-view lifecycle events cancel the pending gesture independently.
+        if (voiceTarget != null && (oldSelStart != newSelStart || oldSelEnd != newSelEnd)) cancelVoiceInput()
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         updateAutoCaps()
         deleteUndo.onSelectionUpdate(oldSelStart, oldSelEnd, newSelStart, newSelEnd, SystemClock.uptimeMillis())

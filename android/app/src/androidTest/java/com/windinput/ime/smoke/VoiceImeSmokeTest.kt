@@ -15,6 +15,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.EditText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.windinput.ime.settings.TestPadActivity
@@ -71,7 +72,7 @@ class VoiceImeSmokeTest {
             shell("settings put secure show_ime_with_hard_keyboard 1")
             shell("ime enable $imeId")
             shell("ime set $imeId")
-            instrumentation.startActivitySync(
+            val testPad = instrumentation.startActivitySync(
                 Intent(context, TestPadActivity::class.java).addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK,
                 ),
@@ -84,14 +85,28 @@ class VoiceImeSmokeTest {
             clearEditor()
 
             val before = bounds(awaitKey("空格"))
-            holdSpace()
+            // The host edited this same field before the press, but its batch reports
+            // the caret change after DOWN. The pending voice gesture must survive it.
+            lateinit var editor: EditText
+            val prefix = "今天"
+            instrumentation.runOnMainSync {
+                editor = testPad.currentFocus as EditText
+                editor.beginBatchEdit()
+                editor.editableText.append(prefix)
+                editor.setSelection(prefix.length)
+            }
+            try {
+                holdSpace(before, driftDp = 20f)
+            } finally {
+                instrumentation.runOnMainSync { editor.endBatchEdit() }
+            }
             awaitPartial()
             val completedRequest = newestReadyRequest()
             assertEquals("The voice strip must not move the held space key", before, bounds(awaitKey("空格")))
-            assertEquals("Partial speech must not enter the host", "", editorText())
+            assertEquals("Partial speech must not enter the host", prefix, editorText())
             capture("voice-ipc-listening.png")
             releaseSpace(cancel = false)
-            eventually("final speech text reaches the real editor") { editorText() == ControlledRecognitionService.FINAL }
+            eventually("final speech text reaches the real editor") { editorText() == prefix + ControlledRecognitionService.FINAL }
             assertTrue("Stopping must cross real Android recognizer IPC", "STOP: request=$completedRequest " in probeLog())
             assertTrue("A final response must come from the controlled test provider", "FINAL: request=$completedRequest " in probeLog())
             capture("voice-ipc-final.png")
@@ -149,11 +164,16 @@ class VoiceImeSmokeTest {
         }
     }
 
-    private fun holdSpace() {
-        val box = bounds(awaitKey("空格"))
+    private fun holdSpace(box: Rect = bounds(awaitKey("空格")), driftDp: Float = 0f) {
         val press = Press(SystemClock.uptimeMillis(), box.exactCenterX(), box.exactCenterY())
         held = press
         send(press, MotionEvent.ACTION_DOWN, press.x, press.y)
+        if (driftDp != 0f) {
+            // Hold at the new position through recognition, including the eventual UP.
+            val moved = press.copy(x = press.x + driftDp * context.resources.displayMetrics.density)
+            send(moved, MotionEvent.ACTION_MOVE, moved.x, moved.y)
+            held = moved
+        }
     }
 
     private fun releaseSpace(cancel: Boolean) {
