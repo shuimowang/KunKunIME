@@ -95,7 +95,7 @@ class VoiceSetupActivity : ComponentActivity() {
                 val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                     microphoneGranted = granted
                     permissionDeclined = !granted
-                    if (granted && fromIme && selected != null && VoiceInputController.hasAnyRecognition(this)) {
+                    if (granted && fromIme && VoicePreferences.configured(this) && VoiceInputController.hasAnyRecognition(this)) {
                         returnToInput()
                     }
                 }
