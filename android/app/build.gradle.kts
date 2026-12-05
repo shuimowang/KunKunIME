@@ -35,8 +35,8 @@ android {
         // Personal-use baseline: Android 16 and newer.
         minSdk = 36
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.1.3-preview.2"
+        versionCode = 10
+        versionName = "0.1.3"
         // 仪器测试（androidTest）：自绘控件的无障碍动作等要在真实 Android 运行时里验
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
