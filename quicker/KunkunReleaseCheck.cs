@@ -17,9 +17,9 @@ public static class KunkunReleaseCheck
     private static readonly HttpClient Api = CreateClient();
 
     // This exact, checksum-verified Windows package is also on the project's download server.
-    private static readonly Package Bundled = new Package(new Version(0, 1, 18),
-        "https://111.229.149.25/public/api/resources/download?hash=q6_m3FGd8gdeDJlW79NFCQ&file=%2F",
-        "3b2375789dd6fab9683a456fe75ba73ba4c130e8d5e4c934e9dc3707ca2c8d4d", 48092004);
+    private static readonly Package Bundled = new Package(new Version(0, 1, 19),
+        "https://111.229.149.25/public/api/resources/download?hash=2QCbjs6QX2_7TDkQd7e-tQ&file=%2F",
+        "77bdaeca992ecdda08c6a207fa3d6c688682cc934996ffcf686c572a68467f94", 48110176);
 
     private sealed class Package
     {
