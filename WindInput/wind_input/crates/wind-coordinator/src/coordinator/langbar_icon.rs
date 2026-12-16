@@ -454,8 +454,6 @@ impl Coordinator {
 
         // 与工具栏同口径：CapsLock 开启时中文模式实际在打英文（见 build_status 的
         // effective_chinese），此时不该显示中文标点角标。
-        let effective_chinese = s.chinese_mode && !s.caps_lock;
-
         // 「不可输入」由协调器单点判定（见 InputBlock）。此前这一档在 DLL 本地算、
         // 本地绘制，服务端渲的图根本不参与——于是同一件事有两个负责者、各带一份迟滞。
         //
@@ -463,6 +461,9 @@ impl Coordinator {
         // 再去拿别的锁就是给自己留一条反向持有序。同类事故刚在 notify_toolbar 里发生过
         // （在 state 锁内调它 → Mutex 不可重入 → 当场卡死）。
         let block = self.effective_input_block();
+        let inactive = block == InputBlock::Inactive;
+        let effective_chinese =
+            s.chinese_mode && !s.caps_lock && !block.shows_english() && !inactive;
         // ⚠ 与 `block` 同一条纪律：必须在取发布器锁**之前**算。`rt()` 要取运行时配置的
         // 读锁，持着发布器锁再去拿别的锁就是给自己留一条反向持有序。
         let english_label = self.rt().config.ui.labels.english_label();
@@ -481,14 +482,16 @@ impl Coordinator {
             //
             // ⚠️ 这是本状态与工具栏那侧**处理方式不同**的原因：工具栏直接改 `icon_label`
             // （ToolbarState 不下发 TSF、无持久值），这里只能覆盖 spec。别把两边"统一"了。
-            label: if block.shows_english() {
+            label: if inactive {
+                "待".to_string()
+            } else if block.shows_english() {
                 english_label
             } else {
                 s.icon_label.clone()
             },
             // 英文模式下标点恒为半角且不可切换（`toolbar.rs` 的渲染同样这么处理），
             // 角标此时没有信息量，故不画。
-            punct: if !effective_chinese || block.shows_english() {
+            punct: if !effective_chinese {
                 PunctBadge::None
             } else if s.chinese_punct {
                 PunctBadge::Chinese
@@ -497,10 +500,8 @@ impl Coordinator {
             },
             // 全角标记（右上角小方点）。与标点角标不同，它**不看 effective_chinese**：
             // 全半角在英文模式下同样生效（英文全角是真实可用的状态），所以只要是全角就画。
-            full_width: s.full_width && !block.shows_english(),
-            // 变淡**只留给线程级 KEYBOARD_DISABLED**（输入法整个被禁用）：那才配得上
-            // 「输入法本身不可用」这种强呈现。无可编辑上下文是日常状态（点按钮/列表/桌面
-            // 都会进），2026-08-04 实测让它变淡被否——图标频繁变灰，用户无从理解。
+            full_width: s.full_width && !block.shows_english() && !inactive,
+            // 普通的编辑焦点切换仅在悬停提示中解释，图标保持稳定。
             dimmed: block.dims_icon(),
             // 相位取发布器持有的当前值，**不写死 0**：演示动画开着时，一次普通的状态推送
             // （切中英/切标点）也会走到这里，若在此归零，跑马灯每被状态变化打断一次就
@@ -508,7 +509,7 @@ impl Coordinator {
             frame: p.demo_frame(),
             // 主字显示英文态标签（非有效中文态 / 不可输入态，CapsLock 已并进
             // effective_chinese）时取英文那两格主字色。
-            english: !effective_chinese || block.shows_english(),
+            english: !effective_chinese,
         };
 
         match p.publish(&spec) {

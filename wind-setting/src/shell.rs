@@ -2,7 +2,7 @@
 //!
 //! 标题栏：渐变 Logo + 标题（可拖动）+ 窗口按钮。
 //! 左侧栏：分区导航（pill 选中）。
-//! 底部操作栏（搜狗式）：左=状态点（悬停出说明）+ 明暗切换；右=恢复本页 / 重新加载 / 应用设置 / 保存并退出。
+//! 底部操作栏：服务状态、设置窗口外观、保存反馈及当前页操作。
 //! 明暗切换与主题色（默认 / 跟随输入法）都经 `AppState::sync_accent` → `ThemeHandle::set` 整窗换肤
 //! （`*_role` 节点自动跟随）。
 
@@ -224,7 +224,11 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
     // 内容区：各分区页叠放，按选中索引切换显示。
     let mut pages_stack = Element::stack().fill().weight(1.0);
     for (i, page) in pages.into_iter().enumerate() {
-        pages_stack = pages_stack.child(page.fill().visible_when(move || tab_sig.get() == i));
+        pages_stack = pages_stack.child(
+            page.fill()
+                .visible_when(move || tab_sig.get() == i)
+                .transition(page_transition()),
+        );
     }
     // 固定顶栏（三条）：置于页面滚动区之外，切页/下滚均常驻，无内容时各自隐藏不占位。
     //
@@ -453,6 +457,12 @@ pub fn build(app: &Rc<RefCell<AppState>>) -> Element {
     root
 }
 
+// Keep the outgoing page out of layout and hit testing immediately. In particular,
+// a hidden editor must not overlap an incoming dialog or retain keyboard focus.
+fn page_transition() -> Presence {
+    Presence::fade().slide(0, 4).duration(125, 0)
+}
+
 /// Global categories have fixed ids. Scheme-specific settings belong to an engine,
 /// so resolve its active dictionary domain instead of treating the engine name as a schema id.
 fn dictionary_search_scope(
@@ -514,6 +524,7 @@ fn dictionary_surfaces(
     let page = Element::stack()
         .fill()
         .visible_when(move || visible.get())
+        .transition(page_transition())
         .child(mount_on_entry)
         .child(lazy(mounted, move || {
             crate::dict_window::build_content(page_app, controls)
@@ -638,7 +649,9 @@ fn build_nav(
     // 顶上那行「设置」小标题已撤：窗口标题栏就写着「设置」，侧栏里再说一遍是重复，
     // 白占 26px 还把导航整体往下推。二级导航加进来之后左边有两栏清单，少一层无谓的
     // 标题反而更容易一眼扫完。
-    let mut col = Element::col().width_match().spacing(2);
+    // Leave room for all sections, including MCP, at the default window height.
+    const ITEM_HEIGHT: i32 = 33;
+    let mut col = Element::col().width_match().spacing(1);
 
     let mut previous_group = None;
     let mut rows: Vec<_> = names.iter().enumerate().collect();
@@ -653,7 +666,7 @@ fn build_nav(
             .is_some_and(|previous| previous != group)
         {
             col = col.child(
-                Element::col().width_match().padding_xy(10, 4).child(
+                Element::col().width_match().padding_xy(10, 3).child(
                     Element::leaf()
                         .width_match()
                         .height(1)
@@ -714,29 +727,26 @@ fn build_nav(
         // 选中/未选中 padding 一致，切换时图标/文字不发生横向偏移。
         let indicator = Element::row()
             .width_match()
-            .height(36)
+            .height(ITEM_HEIGHT)
             .cross(Align::Center)
             .child(
                 Element::leaf()
                     .width(3)
-                    .height(14)
+                    .height(18)
                     .corner(1.5)
                     .bg_role(Role::Accent),
             )
-            .visible_when(move || selected() && li.get() == crate::look::nav::BAR);
+            .visible_when(move || selected() && li.get() == crate::look::nav::BAR)
+            .transition(Presence::fade().duration(100, 0));
         let selected_row = |bg_solid: bool| {
             let row = Element::row()
                 .width_match()
-                .height(36)
-                .corner(9.0)
+                .height(ITEM_HEIGHT)
+                .corner(8.0)
                 .cross(Align::Center)
-                .spacing(9)
+                .spacing(8)
                 .padding_xy(10, 0);
-            let row = if bg_solid {
-                row.bg_role(Role::Accent)
-            } else {
-                row.bg_role_alpha(Role::Accent, windui::theme::SELECTED_ALPHA)
-            };
+            // The selected background is animated independently of the text and icon.
             row.child(make_chip()).child(
                 Element::label(label)
                     .font_size(13.0)
@@ -761,18 +771,21 @@ fn build_nav(
         let off = Element::row()
             .clickable()
             .on_click(move |_| {
+                let state = app_for_click.borrow();
+                state.search.hint.set(String::new());
+                state.jump.set(None);
                 if is_dict {
-                    app_for_click.borrow().show_dictionary();
+                    state.show_dictionary();
                 } else {
-                    app_for_click.borrow().return_to_settings();
+                    state.return_to_settings();
                     sel.set(i);
                 }
             })
             .width_match()
-            .height(36)
-            .corner(9.0)
+            .height(ITEM_HEIGHT)
+            .corner(8.0)
             .cross(Align::Center)
-            .spacing(9)
+            .spacing(8)
             .padding_xy(10, 0)
             .child(
                 Element::stack()
@@ -791,9 +804,25 @@ fn build_nav(
                     .height(18),
             );
         let off = off.visible_when(move || !selected());
+        let highlight = Element::leaf()
+            .align(Align::Stretch)
+            .corner(8.0)
+            .bg_when(move || {
+                let color = windui::theme::current().palette.accent;
+                let alpha = if !selected() {
+                    0.0
+                } else if li.get() == crate::look::nav::SOLID {
+                    1.0
+                } else {
+                    windui::theme::SELECTED_ALPHA
+                };
+                color.scale_alpha(alpha)
+            })
+            .animate_style();
         let item = Element::stack()
             .width_match()
-            .height(36)
+            .height(ITEM_HEIGHT)
+            .child(highlight)
             .child(on)
             .child(on_solid)
             .child(off)
@@ -990,7 +1019,7 @@ pub(crate) fn look_watcher(app: &Rc<RefCell<AppState>>) -> Element {
 /// 底栏右键菜单里的「界面细节…」：开界面细节子窗（单例，已开则激活）。
 ///
 /// 窗里除了外观试验选项，还有「设置项精简」那一节（开关 / 显示已隐藏 / 恢复默认）。
-/// 入口只此一处：侧栏与内容区空白处的右键已被导入菜单占用，设置项自己那份是 Ctrl+右键。
+/// 与底栏「界面细节」按钮共用一个实例。
 fn look_menu_item(app: &Rc<RefCell<AppState>>) -> MenuItem {
     let app = app.clone();
     MenuItem::run(
@@ -1059,46 +1088,26 @@ fn build_footer(
             ConnState::Down,
         ));
 
-    // 明暗切换：两段胶囊（☀ | 🌙），高亮的那一段就是**当前**状态。
-    // 旧版是单个按钮、显示「点了会变成什么」——浅色下写着「深色」，常被读成当前是深色。
-    // 切换即持久化——选择写进 wind_setting.toml 的 ui.dark，下次启动不再跟随系统。
-    // 换肤走 `sync_accent`：跟随输入法时，强调色要按新的明暗档重新修正。
-    let seg = |glyph: &'static str, tip: &'static str, want_dark: bool| {
-        let app_c = app.clone();
-        let cell = |fg: Role| {
-            Element::stack()
-                .size(30, 22)
-                .corner(5.0)
-                .tooltip(tip)
-                .child(
-                    Element::label(glyph)
-                        .font_size(12.0)
-                        .fg_role(fg)
-                        .align(Align::Center),
-                )
-        };
-        let on = cell(Role::Accent)
-            .bg_role_alpha(Role::Accent, windui::theme::SELECTED_ALPHA)
-            .visible_when(move || dark.get() == want_dark);
-        let off = cell(Role::TextMuted)
-            .clickable()
-            .on_click(move |_| {
-                dark.set(want_dark);
-                let mut st = app_c.borrow_mut();
-                st.save_dark_mode(want_dark);
-                st.sync_accent();
-            })
-            .visible_when(move || dark.get() != want_dark);
-        Element::stack().child(on).child(off)
-    };
-    let theme_btn = Element::row()
-        .cross(Align::Center)
-        .spacing(2)
-        .padding(2)
-        .corner(7.0)
-        .border_role(Role::Border, 1)
-        .child(seg("☀", "浅色", false))
-        .child(seg("🌙", "深色", true));
+    // None is a real choice. Once users pick a fixed theme they can follow Windows again.
+    let appearance = signal(match app.borrow().setting_config.ui.dark {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    });
+    let theme_app = Rc::clone(app);
+    let theme_btn = Element::segmented(vec!["系统", "浅色", "深色"], appearance)
+        .tooltip("设置窗口的明暗模式，选择「系统」可跟随 Windows")
+        .on_segment_change(move |_, choice| {
+            let preference = match choice {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            };
+            let mut st = theme_app.borrow_mut();
+            st.save_dark_mode(preference);
+            dark.set(preference.unwrap_or_else(crate::theme_def::system_dark));
+            st.sync_accent();
+        });
 
     // 主题色：默认 / 跟随输入法。选中写回信号，持久化与换肤由 `accent_watcher` 接手。
     // 角标只在跟随模式出现：悬停说明用了什么、为什么没用；点击重新读取（输入法后来才
@@ -1108,7 +1117,7 @@ fn build_footer(
         (st.accent_idx, st.accent_note)
     };
     let accent_pick =
-        Element::dropdown(crate::accent::AccentMode::LABELS.to_vec(), accent_idx).width(184);
+        Element::dropdown(crate::accent::AccentMode::LABELS.to_vec(), accent_idx).width(164);
     let app_reread = app.clone();
     let accent_badge = crate::widgets::info_badge(accent_note, move |_| {
         if let Ok(st) = app_reread.try_borrow() {
@@ -1141,35 +1150,50 @@ fn build_footer(
 
     let reset_confirm = app.borrow().reset_confirm;
     let reset_state = app.clone();
-    let reset_btn = Element::button("恢复本页设置")
+    let action_app = app.clone();
+    let can_reset = move || {
+        if dictionary_visible.get() {
+            return crate::dict_window::has_settings_to_reset(&reset_state.borrow());
+        }
+        show_page_actions()
+    };
+    let show_action_menu = can_reset.clone();
+    let page_actions = Element::button("本页操作")
         .small()
         .outline_soft()
-        .enabled_when(move || matches!(conn.get(), ConnState::Ready | ConnState::Mock))
-        .on_click(move |_| reset_confirm.set(true))
-        .visible_when(move || {
-            show_page_actions() || (dictionary_visible.get()
-                && crate::dict_window::has_settings_to_reset(&reset_state.borrow()))
-        });
-
-    let app_reload = app.clone();
-    let reload_btn = Element::button("重新加载")
-        .small()
-        .outline_soft()
-        .on_click(move |_| {
-            if let Ok(mut s) = app_reload.try_borrow_mut() {
-                if s.is_dirty() {
-                    s.reload_confirm.set(true);
-                } else {
-                    s.reload();
-                }
+        .tooltip("重新加载设置或恢复本页默认值")
+        .on_click(move |ctx| {
+            let mut items = Vec::new();
+            if show_page_actions() {
+                let app_reload = action_app.clone();
+                items.push(MenuItem::run("重新加载设置", move |_| {
+                    if let Ok(mut st) = app_reload.try_borrow_mut() {
+                        if st.is_dirty() {
+                            st.reload_confirm.set(true);
+                        } else {
+                            st.reload();
+                        }
+                    }
+                }, false));
             }
+            if can_reset() && matches!(conn.get(), ConnState::Ready | ConnState::Mock) {
+                items.push(MenuItem::run("恢复本页设置…", move |_| reset_confirm.set(true), false));
+            }
+            ctx.show_dropdown_menu(ctx.bounds(), items);
         });
 
     let error = app.borrow().autosave_error;
-    let autosave_note = Element::label("更改自动保存")
+    let save_note = app.borrow().save_note;
+    let autosave_note = Element::label_signal(save_note)
         .font_size(12.0)
         .fg_role(Role::TextMuted)
         .visible_when(move || conn.get() == ConnState::Ready && error.with(Option::is_none));
+    let detail_app = app.clone();
+    let details = Element::button("界面细节")
+        .small()
+        .outline_soft()
+        .tooltip("调整设置窗口的导航、分组样式与隐藏项")
+        .on_click(move |ctx| crate::look_window::open(ctx, &detail_app));
     let retry_state = app.clone();
     let retry_btn = Element::button("重试保存")
         .small()
@@ -1224,12 +1248,12 @@ fn build_footer(
     if show_accent {
         bar = bar.child(accent_pick).child(accent_badge);
     }
-    bar.child(Element::leaf().weight(1.0))
+    bar.child(details)
+        .child(Element::leaf().weight(1.0))
         .child(autosave_note)
         .child(retry_btn)
         .child(refresh_btn)
-        .child(reset_btn)
-        .child(reload_btn.visible_when(show_page_actions))
+        .child(page_actions.visible_when(move || error.with(Option::is_none) && show_action_menu()))
         .child(
             Element::button("关闭")
                 .small()
@@ -1570,7 +1594,9 @@ fn build_theme_overwrite_dialog(app: &Rc<RefCell<AppState>>) -> Element {
 
 /// 连接失败阻断对话框：[重连] 重跑后台加载；[退出] 关闭应用。无取消项（阻断）。
 fn build_conn_failed_dialog(app: &Rc<RefCell<AppState>>, visible: Signal<bool>) -> Element {
-    let app_retry = app.clone();
+    let app_retry = Rc::downgrade(app);
+    let conn = app.borrow().conn;
+    let net = app.borrow().net.clone();
     let app_exit = app.clone();
     let frame = Element::col()
         .width(360)
@@ -1579,7 +1605,7 @@ fn build_conn_failed_dialog(app: &Rc<RefCell<AppState>>, visible: Signal<bool>) 
         .corner(12.0)
         .shadow(Shadow::new(0.0, 16.0, 40.0, Color::rgba(0, 0, 0, 130)))
         .child(
-            Element::label("输入法服务未运行")
+            Element::label("未能连接输入法服务")
                 .font_size(14.0)
                 .font_weight(600)
                 .fg_role(Role::Text)
@@ -1589,7 +1615,7 @@ fn build_conn_failed_dialog(app: &Rc<RefCell<AppState>>, visible: Signal<bool>) 
         )
         .child(Element::divider())
         .child(
-            Element::label("设置需要本机的输入法服务在运行。请确认输入法已启动后重试，或退出。")
+            Element::label("暂时读不到你的设置。请在 Windows 中切换到困困输入法后重试。")
                 .font_size(13.0)
                 .fg_role(Role::TextMuted)
                 .width_match()
@@ -1618,12 +1644,34 @@ fn build_conn_failed_dialog(app: &Rc<RefCell<AppState>>, visible: Signal<bool>) 
                             }
                         }),
                 )
-                .child(Element::button("重试").small().on_click(move |_| {
-                    if let Ok(s) = app_retry.try_borrow() {
-                        s.conn.set(ConnState::Loading);
-                    }
-                    crate::main_reconnect(&app_retry);
-                })),
+                .child(
+                    Element::button("重试")
+                        .small()
+                        .enabled_when(move || conn.get() != ConnState::Loading)
+                        .on_click(move |_| {
+                            if conn.get() == ConnState::Loading {
+                                return;
+                            }
+                            conn.set(ConnState::Loading);
+                            let app = app_retry.clone();
+                            net.spawn(
+                                |_| crate::state::LoadedState::fetch(),
+                                move |result| {
+                                    let Some(app) = app.upgrade() else { return };
+                                    let Some(data) = result else {
+                                        conn.try_set(ConnState::Down);
+                                        return;
+                                    };
+                                    if app.borrow().main_window_closed.get() {
+                                        return;
+                                    }
+                                    let connected = data.connected;
+                                    app.borrow_mut().apply_loaded(data);
+                                    crate::wizard::maybe_auto_open(&app, connected);
+                                },
+                            );
+                        }),
+                ),
         );
     Element::dialog(visible, frame)
 }

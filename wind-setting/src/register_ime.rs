@@ -200,7 +200,7 @@ impl Registration {
             );
         Element::col()
             .width_match()
-            .padding_xy(16, 10)
+            .padding_xy(if register_here { 16 } else { 0 }, 10)
             .spacing(5)
             .child(Element::label("Windows 登录默认输入法").font_size(14.0))
             .child(Element::label_signal(summary).width_match().font_size(13.0))

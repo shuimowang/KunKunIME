@@ -15,47 +15,47 @@ pub const TOOLTIP_MAX_W: f32 = 320.0;
 /// 收敛到库之后，它们的去处只能是主题——库刻意不让尺寸进构造器签名（一个应用里的表单行
 /// 必须整齐划一，逐行传尺寸只会让每处各写一个近似值）。
 ///
-/// 层次策略仍是**字号分层**（标题 14 / 说明 11）而非字重：DirectWrite 下雅黑 300–500 均落
+/// 层次策略仍是**字号分层**（标题 14 / 说明 12）而非字重：DirectWrite 下雅黑 300–500 均落
 /// Regular（细分字重无效），600 起才是 Bold，而整页行标题全加粗过重、显乱。
 ///
-/// 限行取 1：说明文字来自 core 的 manifest，长度不可控（真实数据里四分之一超出左列单行
-/// 宽度）。限行后库会自动加末尾省略并挂上悬浮看全文的提示，没真截断时不弹。
+/// 说明最多展示两行，窄窗口下的余文仍由控件提供悬停提示。
 fn apply_form_theme(t: &mut Theme) {
     t.form.label_size = Some(14.0);
     t.form.label_weight = Some(500);
-    t.form.desc_size = Some(11.0);
+    t.form.desc_size = Some(12.0);
     t.form.row_height = Some(40);
     t.form.gap = Some(12);
-    t.form.row_pad_y = Some(11);
+    t.form.row_pad_y = Some(10);
     t.form.label_max_lines = Some(1);
-    t.form.desc_max_lines = Some(1);
+    t.form.desc_max_lines = Some(2);
+    t.anim.fast = Some(85);
+    t.anim.normal = Some(145);
+    t.anim.slow = Some(210);
 }
 
-/// 亮色主题（参考稿蓝灰冷调）。
+/// 亮色主题，紫色强调配白字。
 pub fn light_theme() -> Theme {
     let mut t = Theme::default();
     let p = &mut t.palette;
-    p.accent = Color::hex(0x2F6BED);
-    p.accent_hover = Color::hex(0x1558EB);
-    p.accent_active = Color::hex(0x114BC9);
+    p.accent = Color::hex(0x5946BD);
+    // 同 accent::derive 亮档，HSL 亮度分别乘 0.90 和 0.77。
+    p.accent_hover = Color::hex(0x4F3DAC);
+    p.accent_active = Color::hex(0x443493);
     p.on_accent = Color::WHITE;
-    // 左栏(Bg)=#F5F7FA、右内容(SurfaceAlt)=#FBFCFE、卡片(Surface)=#FFFFFF（高一档 + 边框分隔）。
-    p.bg = Color::hex(0xF5F7FA);
+    p.bg = Color::hex(0xF6F6FB);
     p.surface = Color::hex(0xFFFFFF);
-    p.surface_alt = Color::hex(0xFBFCFE);
-    p.text = Color::hex(0x182031);
-    p.text_muted = Color::hex(0x5A6577);
+    p.surface_alt = Color::hex(0xF1F3F8);
+    p.text = Color::hex(0x1C2234);
+    p.text_muted = Color::hex(0x505A70);
+    p.danger = Color::hex(0xBA3048);
     p.text_disabled = Color::hex(0xB6BDC9);
-    p.border = Color::hex(0xE4E8EE);
-    p.divider = Color::hex(0xEDF0F4);
+    p.border = Color::hex(0xDCE0EC);
+    p.divider = Color::hex(0xE7EAF2);
     // track 兼作 outline_soft 按钮静默边（须深于 border，禁用边才有层级）与开关关闭轨道。
-    p.track = Color::hex(0xCBD2DD);
+    p.track = Color::hex(0xBCC4D4);
     // 输入框提示（"待填写"语义）。
-    p.placeholder = Color::hex(0x97A1B2);
-    // 设置行描述这类三级弱化正文（参考稿 text3；text_muted 留给次级正文）。
-    // 取值与 placeholder 相同是参考稿如此，语义则分家：windui 0.12 起有正牌的
-    // `Role::TextSubtle`，此前本仓借 `Role::Placeholder` 上色，把可读说明说成了待填写。
-    p.text_subtle = Color::hex(0x97A1B2);
+    p.placeholder = Color::hex(0x68738A);
+    p.text_subtle = Color::hex(0x68738A);
     // 反色表面按 windui 的约定取正文色 / 窗口底：亮档 tooltip、toast 随之用本仓的蓝灰，
     // 暗档实底按钮换深字时的深字候选也是 `on_surface_inverse`。
     p.surface_inverse = p.text;
@@ -67,35 +67,33 @@ pub fn light_theme() -> Theme {
     t
 }
 
-/// 暗色主题（参考稿深夜蓝调）。
+/// 暗色主题，浅紫色强调配深色字。
 pub fn dark_theme() -> Theme {
     let mut t = Theme::dark();
     let p = &mut t.palette;
-    // 取 `accent::derive` 的不动点：卡片上 4.62:1、压白字 3.41:1，悬停变亮后白字仍 ≥ 3:1。
-    p.accent = Color::hex(0x5487F5);
-    p.accent_hover = Color::hex(0x6492F6);
-    p.accent_active = Color::hex(0x3571F3);
-    p.on_accent = Color::WHITE;
+    p.accent = Color::hex(0xAD9DFF);
+    p.accent_hover = Color::hex(0xC0B4FF);
+    p.accent_active = Color::hex(0x9988F1);
+    p.on_accent = Color::hex(0x17132D);
     // 强调色当前景就用它本身：本仓的暗档强调色（含主题色派生的，见 `accent::derive`）已保证
     // 在卡片上 ≥ 4.5:1。windui 默认再提亮 35%，库画的焦点环、描边按钮会与本仓按
-    // `Role::Accent` 画的选中字、图标分成两种蓝。
+    // `Role::Accent` 画的选中字、图标出现色差。
     p.accent_text = Some(p.accent);
-    // 左栏(Bg)=#10161F、右内容(SurfaceAlt)=#131A27、卡片(Surface)=#1A2333（高一档，便于卡片浮起）。
-    p.bg = Color::hex(0x10161F);
+    p.bg = Color::hex(0x161928);
     p.surface = Color::hex(0x1A2333);
-    p.surface_alt = Color::hex(0x131A27);
+    p.surface_alt = Color::hex(0x111420);
     p.text = Color::hex(0xEBEEF5);
-    p.text_muted = Color::hex(0x9AA3B5);
-    p.text_disabled = Color::hex(0x6A7284);
-    p.border = Color::hex(0x2A3447);
+    p.text_muted = Color::hex(0xBBC4D9);
+    p.danger = Color::hex(0xFF93A1);
+    p.text_disabled = Color::hex(0x8893AE);
+    p.border = Color::hex(0x313950);
     // 分割线须在暗色卡片(0x1A2333)上可辨（历史教训：太接近会不可见）。
     p.divider = Color::hex(0x2C374C);
     // track 兼作 outline_soft 按钮静默边（须深/亮于 border）与开关关闭轨道。
-    p.track = Color::hex(0x3A4560);
+    p.track = Color::hex(0x46516A);
     // 输入框提示（"待填写"语义）。
-    p.placeholder = Color::hex(0x6C7890);
-    // 设置行描述这类三级弱化正文（参考稿 text3 ≈ 白 42% 合成色）。选型同亮色主题。
-    p.text_subtle = Color::hex(0x6C7890);
+    p.placeholder = Color::hex(0x9CA9C1);
+    p.text_subtle = Color::hex(0x9CA9C1);
     // 反色表面同亮档。
     p.surface_inverse = p.text;
     p.on_surface_inverse = p.bg;
@@ -111,7 +109,7 @@ pub fn theme_for(dark: bool) -> Theme {
     if dark { dark_theme() } else { light_theme() }
 }
 
-/// 按明暗取主题，并换上给定的强调色组（`None` = 设置窗默认蓝）。
+/// 按明暗取主题，并换上给定的强调色组（`None` 保留设置窗默认配色）。
 ///
 /// 只动强调色五个槽位（含 `accent_text`）：底色、卡片、文字等仍是设置窗自己的（见 [`crate::accent`] 的取舍）。
 /// 用到强调色的静态控件一律走角色色（`bg_role_alpha` / `bg_gradient_roles` / `tint_role`），
@@ -157,11 +155,11 @@ pub fn system_dark() -> bool {
 mod tests {
     use super::*;
 
-    /// 守护：强调色只能经调色板（角色色）取用。把默认蓝写成静态色的控件不会跟随
+    /// 守护：强调色只能经调色板（角色色）取用。把默认色写成静态色的控件不会跟随
     /// 「主题色：跟随输入法」——换了主题它还是蓝的，而且截图上要切到非默认主题才看得出来。
     #[test]
     fn accent_hex_only_lives_in_theme_def() {
-        let palette_hex = ["2F6BED", "1558EB", "114BC9", "5487F5", "6492F6", "3571F3"];
+        let palette_hex = ["5946BD", "4F3DAC", "443493", "AD9DFF", "C0B4FF", "9988F1"];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut stack = vec![root];
         let mut hits = Vec::new();
@@ -188,6 +186,17 @@ mod tests {
             "强调色要用 Role::Accent* 取，别写静态色：\n{}",
             hits.join("\n")
         );
+    }
+
+    #[test]
+    fn setting_descriptions_and_primary_buttons_are_readable() {
+        for t in [light_theme(), dark_theme()] {
+            let p = t.palette;
+            assert!(crate::accent::contrast(p.text_subtle, p.surface) >= 4.5);
+            assert!(crate::accent::contrast(p.danger, p.surface) >= 4.5);
+            assert!(crate::accent::contrast(p.accent, p.on_accent) >= 4.5);
+            assert!(crate::accent::contrast(p.accent, p.surface) >= 4.5);
+        }
     }
 
     /// 默认暗档的强调前景就是强调色本身，不经 windui 的 35% 提亮（理由见 `dark_theme`）。

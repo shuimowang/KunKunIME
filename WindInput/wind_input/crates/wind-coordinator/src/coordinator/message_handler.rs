@@ -2949,6 +2949,7 @@ impl MessageHandler for Coordinator {
             // 焦点进入文本框 = 本输入法激活（对齐 Go HandleFocusGained → SetIMEActivated(true)）。
             // 不依赖 IME_ACTIVATED 的到达时机，确保工具栏在焦点到达时即可显示。
             state.ime_active = true;
+            state.ime_deactivated = false;
             // DLL 只对「有可编辑上下文」的 DocMgr 发 focus_gained（无上下文走 NoEditCtx
             // 分支），故收到本命令即等价于"焦点在可编辑控件里"。这是 has_edit_context
             // 唯一的置真路径之一，另一处是 handle_ime_activated 的兜底。
@@ -3352,6 +3353,7 @@ impl MessageHandler for Coordinator {
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.ime_active = true;
+            s.ime_deactivated = false;
             self.sync_capslock_idle_gate(&s);
             // 兜底置真：宿主主动激活本输入法，通常意味着焦点已进入输入框。
             // 若某些宿主 IME_ACTIVATED 之后不补发 focus_gained，而这里不置位，
@@ -3422,6 +3424,7 @@ impl MessageHandler for Coordinator {
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.ime_active = false;
+            s.ime_deactivated = true;
             self.sync_capslock_idle_gate(&s);
             s.has_edit_context = false; // 切走本输入法：谈不上焦点在不在可编辑控件里
             s.focus_no_edit_ctx = false; // 同上：不表态（input_block 也会因 ime_active 早退）

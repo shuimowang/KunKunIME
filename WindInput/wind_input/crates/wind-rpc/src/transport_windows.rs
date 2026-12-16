@@ -164,6 +164,10 @@ fn ctrl_accept_loop(pipe_name_c: &CString, state: Arc<DispatchState>) {
         let pipe = PipeHandle(handle);
         std::thread::Builder::new()
             .name("rpc-ctrl-client".into())
+            // Config and theme deserialization can exceed Rust's 2 MiB worker stack
+            // in unoptimized Windows builds. Reserve the same headroom as the
+            // service main thread, only on workers that actually dispatch RPC.
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || handle_ctrl_client(pipe, state))
             .ok();
     }

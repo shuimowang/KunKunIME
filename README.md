@@ -1,12 +1,17 @@
 # 困困输入法 · KunKunIME
 
-困困输入法是一款支持 **Windows 和 Android** 的开源拼音与英语输入法。电脑和手机共用输入核心与词库，支持全拼、小鹤双拼和英文补全。
+困困输入法是一款开源的 **Windows 拼音与英文输入法**，支持全拼、小鹤双拼和英文补全。离线模型根据上下文给整句候选排序。你也可以通过 AI 对话管理个人词库，或用 Quicker 听写，再用自己的词库校对同音人名。
 
-**[下载困困输入法 · Windows 和 Android](https://github.com/shuimowang/KunKunIME/releases/latest)**。打开后按设备选择 Windows x64 压缩包或 Android ARM64 安装包，两个入口旁分别标出当前正式版号。
+**[下载 Windows x64 正式版](https://github.com/shuimowang/KunKunIME/releases/latest)** · [v0.1.19 更新说明](releases/v0.1.19.md) · [Quicker 动作](quicker/README.md) · [AI 助手接入](docs/MCP.md)
 
-## Android 安装与使用
+## 整词不合适时，接着逐字选
 
-在 Android 16 及以上的 ARM64 手机上安装 APK，打开「困困输入法」，按引导启用并选择键盘。进入设置的「关于」即可检查更新。从 0.1.1 或更早版本迁移时，请先导出个人词库，再卸载旧版、安装新版。离线语音包可在「语音输入」里下载，启用后长按空格说话，松手在手机上识别。[手机安装与使用说明](android/README.md)
+从 v0.1.19 起，拼音默认只补全已经开始输入的音节。比如想打「稳血」，可以一次输入 `wenxue`，再分两步选字。
+
+1. 「文学」后面会列出「问、文、稳」等读作 `wen` 的字。选「稳」，剩下的 `xue` 会保留。
+2. 从「学、血、雪」等候选里选「血」，即可输入「稳血」。
+
+想打「文学家」时，输入到 `wenxuej` 就能看到它。若升级后仍提前显示长词，可在设置中搜索「词组最多超出」，把它设为 **0 个音节**。
 
 ## Windows 安装与使用
 
@@ -19,9 +24,9 @@
 
 后台输入服务与管理界面共用一个 `KunKunIME.exe`。设置与词库管理共用一个窗口和左侧导航，Quicker 动作也可直接打开拼音主词库。
 
-**Windows 版内置离线整句拼音模型。** 连续输入时会按前后词语的搭配给整句候选排序。点候选框最右侧的齿轮可以打开设置。首次使用时，向导会显示输入法的注册和默认状态。[Windows 0.1.17 更新说明](releases/v0.1.17.md)
+首次使用时，向导会显示注册状态和当前默认输入法。平时点候选框最右侧的齿轮即可打开设置。
 
-**用自己的词库校对语音。** Quicker 用户安装配套的「困困输入法」动作后，就可以在 Windows 上听写。困困在本机用个人拼音词库提示同音写法，确认后将整段文字填入原输入框。主词库和个人拼音分库默认启用，可逐库关闭。[Windows 0.1.18 更新说明](releases/v0.1.18.md) · [Quicker 安装与试说](quicker/README.md#语音输入)
+**用自己的词库校对语音。** Quicker 用户安装配套的「困困输入法」动作后，就可以在 Windows 上听写。困困在本机用个人拼音词库提示同音写法，确认后将整段文字填入原输入框。主词库和个人拼音分库默认启用，可逐库关闭。[Quicker 安装与试说](quicker/README.md#语音输入)
 
 | 我想输入什么 | 怎么用 |
 |---|---|
@@ -73,15 +78,13 @@ pwsh -File scripts/build-windows.ps1 -Profile release -ReleaseDir dist/releases
 - `KunKunIME-<版本>-Cargo-sources.zip`：同一锁定依赖图中的 crates.io 源码包、`Cargo.lock` 和许可索引；生成时逐项核对源码包 SHA-256。
 - `SHA256SUMS.txt`：上述两个压缩包的 SHA-256 校验值。
 
-发布前保持 `WindInput/docs/VERSION`、`wind-setting/Cargo.toml`、`WindInput/data_custom/custom.toml` 中的版本，以及两份 Cargo 锁文件中 `wind_setting` 的版本一致。脚本会检查发行包内 EXE 和两个 DLL 的产品版本；`-ReleaseDir` 只接受 `release` 编译配置。新 Windows 发行沿用 `v<版本>` 标签，例如 `v0.1.10`，将这些附件上传到对应标签的 GitHub Release；本仓源码由该标签的源码归档提供，Cargo 依赖源码在单独的附件中。
+发布前保持 `WindInput/docs/VERSION`、`wind-setting/Cargo.toml`、`WindInput/data_custom/custom.toml` 中的版本，以及两份 Cargo 锁文件中 `wind_setting` 的版本一致。脚本会检查发行包内 EXE 和两个 DLL 的产品版本；`-ReleaseDir` 只接受 `release` 编译配置。新 Windows 发行沿用 `v<版本>` 标签，例如 `v0.1.19`，将这些附件上传到对应标签的 GitHub Release；本仓源码由该标签的源码归档提供，Cargo 依赖源码在单独的附件中。
 
 Cargo 的 `release` 配置决定二进制的优化方式，GitHub Release 提供版本说明和下载附件。Windows 工作流检测到产品版本值变化时，改用 `release` 配置构建和运行回归；主分支的 Windows 与设置检查都成功后，自动创建对应版本的 Release，上传并核对这三个附件，再公开发布。PR 只做检查，不发布。新版本有发行说明、但尚未建立标签时，后续修复提交继续使用发行配置；标签建立后，普通代码提交恢复 `dev-variant`，不重复发行同一个版本。
 
 手动运行 Windows 工作流并勾选 `publish_release` 可以请求当前版本的发行构建。上传中断时只重试发布 job，可复用原构建的附件；已有公开版本不允许被新构建覆盖。发行标签必须指向实际通过检查的提交，版本对应的说明保存在 `releases/v<版本>.md`。
 
-Android 工作流分别验证 debug 的初始化暂存流程和非 debug release 的真实输入流程，成功后为新版本准备独立的发行草稿。`android-v0.1.0` 等稳定版本创建正式版草稿，带 `-preview.…` 等后缀的版本仍标为预览版；Android 草稿不自动替换仓库的 Latest。维护者按 [Android 签名说明](android/README.md#分发签名)使用固定私钥签名，上传手机 APK、对应依赖源码和最终校验文件，再公开草稿；CI 的临时证书 APK 不自动成为用户下载包。私钥和恢复密码不进入仓库或工作流产物。
-
-任一平台发布正式版后，[下载链接同步工作流](.github/workflows/release-downloads.yml)会更新两个当前发行页顶部的下载入口。要对外分享电脑和手机的下载，使用固定地址 [Releases/latest](https://github.com/shuimowang/KunKunIME/releases/latest)。每个程序包、校验文件和发行说明都可以追溯到对应的平台标签。
+对外分享时可以使用[最新正式版下载页](https://github.com/shuimowang/KunKunIME/releases/latest)。每个版本的安装包、校验文件和发行说明都可以通过对应的 Git 标签找到。
 
 | 开发入口 | 源码 |
 |---|---|

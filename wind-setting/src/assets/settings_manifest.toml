@@ -543,7 +543,7 @@ group = "dict"
 section = "拼音用户词库"
 type = "toggle"
 label = "组词时使用自造词"
-hint = "智能组词时把你造过的词也算进去。关闭时整句只用系统词库，自造的词打整句时不认"
+hint = "整句输入时也使用个人词库中的词。"
 enabled_when = "schema.pinyin.use_smart_compose == true"
 
 [[items]]
@@ -865,10 +865,8 @@ section = "候选行为"
 subsection = "词组补全"
 type = "number"
 label = "最少音节数"
-hint = "输入达到几个音节才给出词组候选。1 = 不限制，单个字母也给"
+hint = "允许额外补全时，从第几个音节开始预测后面的字。设为 1 表示从第一个音节开始。"
 min = 1
-# 上限 6：出厂值已是 4（对齐 librime/fcitx5 的预测门槛），旧上限 4 会让这个滑块
-# 只能往下调、无法比出厂更保守。
 max = 6
 unit = "个音节"
 
@@ -879,11 +877,8 @@ section = "候选行为"
 subsection = "词组补全"
 type = "number"
 label = "词组最多超出"
-hint = "词组最多比已输入的内容多几个音节。数值越小，候选越贴近已打的字"
+hint = "设为 0 只补已开始的音节。例如 wenxue 可选「文学」或逐字选，打到 wenxuej 才补「文学家」。"
 min = 0
-# 上限 10：与「最少音节数」配合决定召回上限（started + 本项）。出厂 4 + 5 = 9 音节，
-# 够多数长成语；要召回更长的用户词（如 11 音节的完整句式）需要调到 7 以上，
-# 旧上限 6 够不着。
 max = 10
 unit = "个音节"
 
@@ -3145,7 +3140,7 @@ group = "dict"
 section = "个人词库"
 type = "hotkey"
 label = "打开词库管理"
-hint = "直接跳到设置窗口的词库管理页（当前方案域）。出厂不绑，点开设置一个组合键即可用"
+hint = "直达当前方案的词库。"
 global = true
 
 # 截的是输入法自己的窗口（候选窗/工具栏/状态提示…），不是屏幕截图——label 与 hint
@@ -4365,7 +4360,7 @@ group = "general"
 section = "默认状态"
 type = "select"
 label = "中英状态作用域"
-hint = "全局统一：所有应用共享同一中英状态；按应用独立：每个应用各自记忆中英文（适合游戏等需保持英文的场景，重启输入法后重置）"
+hint = "可让所有应用共用一种输入状态，或让每个应用分别记住中英文。重启输入法后清除分应用记忆。"
 options = [
   { value = "global", label = "全局统一" },
   { value = "app", label = "按应用独立" },
@@ -4377,7 +4372,7 @@ group = "general"
 section = "默认状态"
 type = "toggle"
 label = "记忆前次状态"
-hint = "启用后恢复上次的中英文、全半角和标点状态"
+hint = "开启后沿用上次的中英文、全半角和标点，忽略下方三项初始设置。"
 
 [[items]]
 key = "input.default.chinese_mode"
@@ -4385,7 +4380,7 @@ group = "general"
 section = "默认状态"
 type = "segmented"
 label = "初始语言模式"
-hint = "每次激活输入法时的默认语言（开启「记忆前次状态」后此项不生效）"
+hint = "切换到困困时先用中文拼音或英文。"
 enabled_when = "input.default.remember_last_state == false"
 options = [{ value = "false", label = "英文" }, { value = "true", label = "中文" }]
 
@@ -4395,7 +4390,7 @@ group = "general"
 section = "默认状态"
 type = "segmented"
 label = "初始字符宽度"
-hint = "每次激活输入法时的默认字符宽度（开启「记忆前次状态」后此项不生效）"
+hint = "半角示例 ABC123，全角示例 ＡＢＣ１２３。"
 enabled_when = "input.default.remember_last_state == false"
 options = [{ value = "false", label = "半角" }, { value = "true", label = "全角" }]
 
@@ -4405,7 +4400,7 @@ group = "general"
 section = "默认状态"
 type = "segmented"
 label = "初始标点模式"
-hint = "每次激活输入法时的默认标点类型（开启「记忆前次状态」后此项不生效）"
+hint = "输入逗号和句号时，使用「，。」或「,.」。"
 enabled_when = "input.default.remember_last_state == false"
 options = [
   { value = "false", label = "英文标点" },

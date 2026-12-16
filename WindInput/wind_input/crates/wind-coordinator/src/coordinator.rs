@@ -553,6 +553,8 @@ pub(crate) struct State {
     /// 后者随控件切换），曾经挤在这一个布尔量里，导致应用内点到非文本框时无法表达，
     /// 工具栏永不隐藏（实测 LogExpert / 文件管理器，2026-07-26）。
     pub(crate) ime_active: bool,
+    /// 仅 IME_DEACTIVATED 置位。普通线程失焦也会清 ime_active，不能据此判定输入法已停用。
+    pub(crate) ime_deactivated: bool,
     /// 焦点当前是否落在可编辑控件里。focus_gained 置真；FocusLost 的 `CtxLost` /
     /// `NoEditCtx` / `Thread` reason 置假（`DocChanged` 不动——换文档后由随后的
     /// focus_gained 或 no-edit-ctx 分支重新定夺）。
@@ -1132,8 +1134,9 @@ pub(crate) enum InputBlock {
     /// 能正常输入。
     #[default]
     None,
+    /// 之前有宿主，现已失去激活。只影响呈现，保留用户原有中英文模式。
+    Inactive,
     /// 线程级 `GUID_COMPARTMENT_KEYBOARD_DISABLED`：系统把输入法整个禁用了。
-    /// 罕见且严重，是唯一配得上「图标变淡」这种呈现的一档。
     KeyboardDisabled,
     /// 宿主明说的密码框：`IS_PASSWORD` / `IS_NUMERIC_PASSWORD` InputScope。
     Password,
@@ -1170,7 +1173,7 @@ impl InputBlock {
             Self::KeyboardDisabled | Self::Password | Self::ContextDisabled
         )
     }
-    /// 是否该变淡。**只留给线程级禁用**，理由同上。
+    /// 失去激活或系统级禁用时才变淡，普通的应用内焦点变化不闪动。
     ///
     /// 唯一的生产调用点在 `langbar_icon.rs`，而那整个模块是
     /// `cfg(all(feature = "desktop-ui", windows))`——语言栏图标是 Windows 独有形态，
@@ -1183,7 +1186,7 @@ impl InputBlock {
     /// 与 `wind-ui/sys.rs` 的 `clamp_content_in_bounds` 同一既定写法。
     #[cfg_attr(not(all(feature = "desktop-ui", windows)), allow(dead_code))]
     pub(crate) fn dims_icon(self) -> bool {
-        matches!(self, Self::KeyboardDisabled)
+        matches!(self, Self::KeyboardDisabled | Self::Inactive)
     }
 }
 
@@ -3148,6 +3151,7 @@ impl Coordinator {
                 single_char_override: None,
                 toolbar_visible: config.ui.toolbar.visible, // 启动初值来自配置(运行时可菜单切换)
                 ime_active: false, // 启动未激活：工具栏待 IME_ACTIVATED/FocusGained 才显示
+                ime_deactivated: false,
                 has_edit_context: false, // 同上：焦点尚未落到任何可编辑控件
                 focus_no_edit_ctx: false, // 尚无权威判定，不表态
                 caps_lock: false,
@@ -4579,17 +4583,20 @@ impl Coordinator {
     /// · 密码框     → `apply_input_diag` 据 mask 置位的 `password_suppress`，与输入闸同源；
     /// · 无编辑上下文 → `focus_lost(NoEditCtx/CtxLost)` / `focus_gained` 维护的 `has_edit_context`。
     ///
-    /// ⚠ `ime_active` 为假时一律返回 `None`：那说明本输入法根本没在服务任何宿主
-    /// （用户切到了别的输入法），此时 `has_edit_context` 恒假，不早退就会把图标永久钉成「英」。
+    /// 初次握手前不推断状态。失去激活后不沿用上个窗口的密码框或禁用信息。
     pub(crate) fn input_block(&self) -> InputBlock {
-        let (ime_active, no_edit_ctx) = {
+        let (ime_active, ime_deactivated, no_edit_ctx) = {
             let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             // ⚠ 读 `focus_no_edit_ctx` 而**不是** `has_edit_context`：后者被噪声层的
             // CtxLost 置假，拿它驱动图标会在焦点根本没离开输入框时显「英」（实测见字段注释）。
-            (s.ime_active, s.focus_no_edit_ctx)
+            (s.ime_active, s.ime_deactivated, s.focus_no_edit_ctx)
         };
         if !ime_active {
-            return InputBlock::None;
+            return if ime_deactivated {
+                InputBlock::Inactive
+            } else {
+                InputBlock::None
+            };
         }
         if self
             .last_input_diag
@@ -17646,7 +17653,8 @@ mod initial_mode_tests {
             InputBlock::KeyboardDisabled.shows_english(),
             "输入法被系统整个禁用同理"
         );
-        // 变淡仍然只留给线程级禁用，不因本次改动而放宽。
+        assert!(!InputBlock::Inactive.shows_english());
+        assert!(InputBlock::Inactive.dims_icon());
         assert!(InputBlock::KeyboardDisabled.dims_icon());
         assert!(!InputBlock::Password.dims_icon());
         assert!(!InputBlock::NoEditContext.dims_icon());
@@ -17694,7 +17702,7 @@ mod initial_mode_tests {
         );
     }
 
-    /// 语言栏悬停提示的六个分支。文案是 DLL 唯一的信息来源（它那边已改成原样返回），
+    /// 语言栏悬停提示。文案是 DLL 唯一的信息来源（它那边已改成原样返回），
     /// 写错不会有任何编译或运行期信号——只有用户悬停时看到胡话。
     #[test]
     fn langbar_tooltip_covers_every_branch() {
@@ -17715,12 +17723,12 @@ mod initial_mode_tests {
         set(true, true);
         assert_eq!(
             c.langbar_tooltip(),
-            "困困输入法 - 英文大写 (中文模式, Caps Lock)"
+            "困困输入法 - 大写锁定，关闭 Caps Lock 恢复中文"
         );
         set(false, true);
-        assert_eq!(c.langbar_tooltip(), "困困输入法 - 英文模式 (Caps Lock 开)");
+        assert_eq!(c.langbar_tooltip(), "困困输入法 - 英文模式，大写锁定已开启");
         set(false, false);
-        assert_eq!(c.langbar_tooltip(), "困困输入法 - 英文模式 (Caps Lock 关)");
+        assert_eq!(c.langbar_tooltip(), "困困输入法 - 英文模式");
 
         // ★★ 不可输入那两档要先稳够 INPUT_BLOCK_DELAY 才呈现——tooltip 与图标读**同一个**
         // effective_input_block，所以文案也跟着迟滞。这是对的：图标还显着方案标签、
@@ -17746,28 +17754,37 @@ mod initial_mode_tests {
         c.last_input_diag.lock().unwrap().disabled = true;
         let _ = c.langbar_tooltip(); // 起计时
         std::thread::sleep(INPUT_BLOCK_DELAY + std::time::Duration::from_millis(30));
-        assert_eq!(c.langbar_tooltip(), "困困输入法 - 已禁用");
+        assert_eq!(c.langbar_tooltip(), "困困输入法 - 系统已禁用输入法");
         c.last_input_diag.lock().unwrap().disabled = false;
         // 先让闸门回到 None 再测下一档：从「已禁用」直接转向另一个非 None 档走的是
         // **进入**方向，仍会呈现旧值——那是闸门的正确行为，不是本条要测的东西。
         assert_eq!(c.langbar_tooltip(), "困困输入法 - 中文模式");
 
-        // NoEditContext 刻意**不**单独成档：它已不再让图标显「英」（是日常状态），
-        // tooltip 再提就与看到的对不上。**必须等稳够之后再断言**——迟滞期内不变是
-        // 闸门的功劳，证明不了这一档没被单独处理。
+        // 鼠标停留时解释为什么暂时没有输入焦点，模式格本身不翻成英文。
         c.state.lock().unwrap().focus_no_edit_ctx = true;
         set(true, false);
+        let _ = c.langbar_tooltip();
         std::thread::sleep(INPUT_BLOCK_DELAY + std::time::Duration::from_millis(30));
         assert_eq!(
             c.input_block(),
             InputBlock::NoEditContext,
             "档位确实已落到 NoEditContext"
         );
+        assert_eq!(c.langbar_tooltip(), "困困输入法 - 请先点击可编辑的输入框");
+        // 普通失焦和系统确认的停用是不同事件；只对后者给出切换提示。
+        c.handle_focus_lost(0, wind_bridge::handler::FocusLostReason::Thread);
+        assert_eq!(c.input_block(), InputBlock::None);
+        c.handle_ime_deactivated(0);
+        assert_eq!(c.input_block(), InputBlock::Inactive);
+        let _ = c.langbar_tooltip();
+        std::thread::sleep(INPUT_BLOCK_DELAY + std::time::Duration::from_millis(30));
         assert_eq!(
             c.langbar_tooltip(),
-            "困困输入法 - 中文模式",
-            "无可编辑上下文不该改变文案——图标此时也没变"
+            "困困输入法 - 当前未激活，可按 Win + 空格切换"
         );
+        c.handle_ime_activated(0);
+        assert_eq!(c.input_block(), InputBlock::None);
+        assert_eq!(c.langbar_tooltip(), "困困输入法 - 中文模式");
     }
 
     /// tooltip 推送要去重：状态推送远比 tooltip 变化频繁（全半角、标点、方案切换都推状态
@@ -17794,7 +17811,7 @@ mod initial_mode_tests {
         c.push_langbar_tooltip(0);
         assert_eq!(
             *c.last_langbar_tooltip.lock().unwrap(),
-            "困困输入法 - 英文模式 (Caps Lock 关)"
+            "困困输入法 - 英文模式"
         );
 
         // 握手（token != 0）绕过去重、也不写缓存：新连接手里没有任何文本，被全局去重

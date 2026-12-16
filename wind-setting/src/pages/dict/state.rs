@@ -2340,7 +2340,7 @@ impl DictManagerState {
     ///
     /// 「清空」在搜索态下只作用于搜索结果（t179）：用户搜出几条再点清空，确认框写的是
     /// 「当前 N 条」（N 是命中数），却调了整表 clear RPC，把整个词库都清了。
-    fn active_search(&self) -> Option<String> {
+    pub(super) fn active_search(&self) -> Option<String> {
         let spec = self.current_spec();
         if !spec.searchable && !spec.client_search {
             return None;
@@ -2422,10 +2422,29 @@ impl DictManagerState {
         self.selected_count.set(n);
     }
 
-    /// 本页全选；本页已全选时改为取消本页。重建表格让行内勾选框跟上。
+    /// 全选与删除用同一套稳定键。翻页后，前一页的勾选仍然计入总数。
+    pub(super) fn selected_on_page(&self) -> usize {
+        if self.selected_count.get() == 0 {
+            return 0;
+        }
+        self.display_rows
+            .borrow()
+            .iter()
+            .filter(|row| self.is_selected(row))
+            .count()
+    }
+
+    pub(super) fn page_fully_selected(&self) -> bool {
+        let rows = self.display_rows.borrow();
+        !rows.is_empty()
+            && self.selected_count.get() >= rows.len()
+            && rows.iter().all(|row| self.is_selected(row))
+    }
+
+    /// 只刷新行内勾选框，保留表格控件本身和滚动位置。
     pub fn toggle_select_page(&self) {
+        let all = self.page_fully_selected();
         let rows = self.display_rows.borrow().clone();
-        let all = !rows.is_empty() && rows.iter().all(|r| self.is_selected(r));
         {
             let mut sel = self.selected.borrow_mut();
             for r in rows {
@@ -2438,7 +2457,7 @@ impl DictManagerState {
             }
         }
         self.selected_count.set(self.selected.borrow().len());
-        self.bump_table_epoch();
+        self.table_rows.update(|_| {});
     }
 
     /// 把一行移出勾选集（它已被删掉或转走）。
@@ -2507,8 +2526,16 @@ impl DictManagerState {
         };
         let n = self.selected_count.get();
         *self.pending.borrow_mut() = Some(PendingAction::DeleteSelected { params });
-        self.confirm_msg
-            .set(format!("确定删除选中的 {n} 条？此操作不可恢复。"));
+        let other_pages = n.saturating_sub(self.selected_on_page());
+        let mut message = format!("确定删除选中的 {n} 条？");
+        if other_pages > 0 {
+            message.push_str(&format!("其中 {other_pages} 条在其他页。"));
+        }
+        if matches!(self.current_category(), WordCategory::UserDict | WordCategory::UserLib) {
+            message.push_str("\n同一编码下未勾选的词条会保留。");
+        }
+        message.push_str("\n删除后无法恢复。");
+        self.confirm_msg.set(message);
         self.confirm_visible.set(true);
     }
 
@@ -6673,6 +6700,52 @@ mod tests {
             assert_eq!(st.selected_count.get(), 0);
             let (_, message) = st.feedback.get().unwrap();
             assert_eq!(message, "已删除 1 条");
+        });
+    }
+
+    #[test]
+    fn page_toggle_and_confirmation_preserve_unchecked_homophones() {
+        with_mock(|| {
+            let st = DictManagerState::new();
+            with_schemas(&st, vec![schema("pinyin", "拼音", "pinyin")]);
+            st.domain.set(GLOBAL_DOMAINS);
+            st.sub_tab.set(0);
+            let show = |words: &[&str]| {
+                let page: Vec<_> = words.iter().map(|word| {
+                    json!({"code": "shen yan", "text": word, "weight": 1200})
+                }).collect();
+                st.apply_rows(&json!({"items": page, "total": PAGE_SIZE + 2}));
+            };
+            show(&["沈砚", "沈燕"]);
+            let epoch = st.table_epoch.version();
+            st.toggle_select_page();
+            assert!(st.page_fully_selected());
+            assert_eq!(epoch, st.table_epoch.version(), "全选不应重建整张表");
+            st.toggle_selected(&st.display_row(1).unwrap());
+            assert!(!st.page_fully_selected());
+            show(&["沈言", "沈妍"]);
+            assert_eq!(st.selected_on_page(), 0);
+            st.toggle_select_page();
+            assert_eq!(st.selected_count.get(), 3);
+            st.toggle_select_page();
+            assert_eq!(st.selected_count.get(), 1, "取消本页应保留第一页的勾选");
+            st.toggle_selected(&st.display_row(0).unwrap());
+            st.request_delete_selected();
+            let message = st.confirm_msg.get();
+            assert!(message.contains("选中的 2 条") && message.contains("1 条在其他页"), "{message}");
+            assert!(message.contains("同一编码下未勾选的词条会保留"));
+            crate::rpc::take_mock_calls();
+            crate::rpc::force_mock_reply("dict.removeSelected", Some(json!({"ok":true,"removed":2})));
+            st.confirm_pending();
+            crate::rpc::force_mock_reply("dict.removeSelected", None);
+            let calls = crate::rpc::take_mock_calls();
+            let batches: Vec<_> = calls.iter().filter(|(method, _)| method == "dict.removeSelected").collect();
+            assert_eq!(batches.len(), 1);
+            let entries = batches[0].1["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 2);
+            for word in ["沈砚", "沈言"] {
+                assert!(entries.contains(&json!({"code":"shen yan", "text":word})));
+            }
         });
     }
 

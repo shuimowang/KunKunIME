@@ -3125,6 +3125,10 @@ impl Coordinator {
     /// `hide_fullscreen` 但装的不止全屏——它还含 `ui_suppressed_by_host()`（宿主自绘候选、
     /// D3D 独占全屏），故排查日志里那句 `fullscreen=` 为真时未必是全屏惹的。
     pub(crate) fn notify_toolbar(&self) {
+        // 失活、失去编辑焦点或禁用状态稳定后未必有按键推送。即使浮条隐藏，
+        // Windows 的语言栏仍可能保留原图标和悬停文案。
+        #[cfg(all(windows, feature = "desktop-ui"))]
+        self.push_langbar_tooltip(0);
         // 前台应用全屏时隐藏工具栏（读缓存，由 notify_toolbar_async 后台刷新，无阻塞）。
         // 「宿主接管 UI / D3D 独占全屏」一律压住，不受 hide_in_fullscreen 开关管：
         // 那个开关管的是「无边框全屏要不要收工具栏」这种偏好；独占全屏下工具栏弹出去

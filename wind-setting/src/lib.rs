@@ -623,10 +623,14 @@ pub fn run() {
     // 主题风格跟随系统时，系统明暗一变候选窗就换了一套颜色：主题页的缩略图按已生效的配置
     // 判断要不要重取（画廊按 core 当前明暗出图），外观页「效果预览」按草稿自己判断。
     let theme_state = app_state.clone();
-    app = app.on_system_theme_changed(move |_ctx, _dark| {
+    app = app.on_system_theme_changed(move |_ctx, dark| {
         let Ok(st) = theme_state.try_borrow() else {
             return;
         };
+        if st.setting_config.ui.dark.is_none() && st.dark.get() != dark {
+            st.dark.set(dark);
+            st.sync_accent();
+        }
         st.system_theme_flips.update(|n| *n += 1);
         if appearance_preview::follows_system(st.current_config.get_str("ui.theme.style")) {
             st.theme_gallery.invalidate();

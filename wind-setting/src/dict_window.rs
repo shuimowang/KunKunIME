@@ -118,7 +118,11 @@ pub(crate) fn settings_controls(state: &AppState) -> Vec<Element> {
     use crate::widgets::{CardItem, Vis};
     // Each category owns its scroll offset, so a visit to the URL settings
     // does not inherit the position of the email editor.
-    let mut groups: Vec<(WordCategory, Vec<(Element, Vis)>)> = Vec::new();
+    // Even a custom build with all manifest rows hidden can opt a pinyin
+    // library in or out of voice correction.
+    let mut groups: Vec<(WordCategory, Vec<(Element, Vis)>)> =
+        vec![(WordCategory::UserDict, Vec::new())];
+    let mut library_anchors = Vec::new();
     let mgr = state.dict_mgr.clone();
     let current = mgr
         .table_epoch
@@ -132,6 +136,9 @@ pub(crate) fn settings_controls(state: &AppState) -> Vec<Element> {
             DictionaryTarget::Category(_, tab) => tab.category(),
             _ => continue,
         };
+        if category == WordCategory::UserDict {
+            library_anchors.extend(keys.iter().map(|key| crate::search::index::page_anchor(key)));
+        }
         let (rows, head) = crate::manifest::section_rows_split(state, &keys);
         let row_visibility: Vec<_> = rows.iter().map(|r| r.vis.clone()).collect();
         let items = rows
@@ -165,10 +172,14 @@ pub(crate) fn settings_controls(state: &AppState) -> Vec<Element> {
             stack = stack.child(card.visible_when(move || visible()));
             sections.push(show);
         }
+        if category == WordCategory::UserDict {
+            panels.extend(library_options(state, stack, sections, std::mem::take(&mut library_anchors)));
+            continue;
+        }
         let scroll = Element::scroll().width_match();
         let scroll = match category {
             // Short sections use natural height instead of reserving space for a long list.
-            WordCategory::UserDict | WordCategory::Shadow | WordCategory::Temp => {
+            WordCategory::Shadow | WordCategory::Temp => {
                 scroll.max_height(105)
             }
             _ => scroll.weight(0.78).max_height(232),
@@ -182,6 +193,74 @@ pub(crate) fn settings_controls(state: &AppState) -> Vec<Element> {
     let (history, show_history) = crate::completion_rules::quick_history_controls(state);
     panels.push(history.visible_when(move || show_history()));
     panels
+}
+
+/// Keep the table visible when editing words. Search can still open a
+/// collapsed setting directly, including when the dictionary mounts lazily.
+fn library_options(
+    state: &AppState,
+    cards: Element,
+    sections: Vec<crate::widgets::Vis>,
+    anchors: Vec<String>,
+) -> [Element; 2] {
+    let mgr = state.dict_mgr.clone();
+    let jump = state.jump;
+    let targets_option = move || {
+        jump.with(|request| {
+            request.as_ref().and_then(|r| r.pending_anchor())
+                .is_some_and(|key| anchors.iter().any(|anchor| anchor == key))
+        })
+    };
+    let expanded = signal(targets_option());
+    let open_for_search = crate::pages::dict::reactive::reactive_effect(
+        move || jump.version(),
+        move || {
+            if targets_option() {
+                expanded.set(true);
+            }
+        },
+    );
+    let has_settings: crate::widgets::Vis = Rc::new(move || sections.iter().any(|show| show()));
+    let show_button = has_settings.clone();
+    let show_panel = has_settings.clone();
+    let row = Element::row()
+        .width_match()
+        .cross(Align::Center)
+        .spacing(8)
+        .child(crate::pages::dict::view::voice_library_toggle(&mgr))
+        .child(Element::leaf().weight(1.0))
+        .child(
+            Element::button(expanded.map(|open| {
+                if *open { "收起选项" } else { "词库选项" }.to_owned()
+            }))
+            .small()
+            .outline_soft()
+            .tooltip("查看组词设置和打开词库管理的快捷键")
+            .visible_when(move || show_button())
+            .on_click(move |_| expanded.set(!expanded.get())),
+        );
+    let panel_mgr = mgr.clone();
+    let personal = |m: &crate::pages::dict::state::DictManagerState| {
+        matches!(m.current_category(), WordCategory::UserDict | WordCategory::UserLib)
+    };
+    // Make the expanding panel a sibling of the table. At small heights they
+    // divide the remaining space, instead of the panel squeezing out the table.
+    [
+        Element::stack()
+            .width_match()
+            .child(row)
+            .child(open_for_search)
+            .visible_when(move || {
+                personal(&mgr) && (mgr.domain_kind() == DomainKind::Pinyin || has_settings())
+            }),
+        Element::scroll()
+            .width_match()
+            .weight(0.63)
+            .max_height(156)
+            .child(cards)
+            .visible_when(move || personal(&panel_mgr) && expanded.get() && show_panel())
+            .transition(Presence::fade().slide(0, 3).duration(105, 0)),
+    ]
 }
 
 /// 在固定主导航右侧显示当前范围的分类与词表。
@@ -243,6 +322,53 @@ mod tests {
         tree.root = Some(root);
         tree.layout_root(Size::new(W, H), &mut windui::text::NullTextEngine);
         tree
+    }
+
+    #[test]
+    fn search_opens_personal_settings_and_keeps_them_visible_after_the_jump() {
+        use crate::pages::dict::state::GLOBAL_DOMAINS;
+        use crate::search::{JumpRequest, index::JumpTarget};
+        let state = AppState::empty();
+        *state.dict_mgr.schemas.borrow_mut() = vec![crate::state::SchemaInfo {
+            id: "pinyin".into(),
+            name: "拼音".into(),
+            kind: "pinyin".into(),
+            ..Default::default()
+        }];
+        state.dict_mgr.domain.set(GLOBAL_DOMAINS);
+        let mut tree = Tree::new();
+        let [header, options] = library_options(
+            &state,
+            Element::label("打开词库管理"),
+            vec![Rc::new(|| true)],
+            vec!["keys.open_dictionary".into()],
+        );
+        let root = Element::col().fill()
+            .child(header)
+            .child(options)
+            .child(Element::leaf().width_match().weight(1.0))
+            .build(&mut tree);
+        tree.root = Some(root);
+        let layout = |tree: &mut Tree| {
+            tree.layout_root(Size::new(390, 240), &mut windui::text::NullTextEngine);
+        };
+        layout(&mut tree);
+        let settings = tree.get(root).unwrap().children[1];
+        assert!(!tree.get(settings).unwrap().effective_visible());
+        state.jump.set(Some(JumpRequest {
+            target: JumpTarget::Row { tab: 0, anchor: "keys.open_dictionary".into() },
+            seq: 1,
+            dialog_opened: false,
+            flash: true,
+        }));
+        layout(&mut tree);
+        state.jump.set(None);
+        layout(&mut tree);
+        assert!(tree.get(settings).unwrap().effective_visible());
+        tree.layout_root(Size::new(390, 174), &mut windui::text::NullTextEngine);
+        let table = tree.get(root).unwrap().children[2];
+        assert!(tree.abs_bounds(settings).h >= 40);
+        assert!(tree.abs_bounds(table).h >= 80, "leave room for the header and one result");
     }
 
     #[test]

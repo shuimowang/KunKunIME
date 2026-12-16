@@ -1186,8 +1186,21 @@ mod tests {
         w.show();
         w.skin_decor_click(0);
         pump(&mut w);
+        // Windows 的 show() 把 pass 装饰提交给独立穿透窗口。主层该处必须透明，
+        // 点击后仍处于初始红帧的断言要从真正显示这块装饰的窗口取样。
+        #[cfg(windows)]
+        let pixel = {
+            assert_eq!(decor_px(&w), [0; 4], "穿透装饰不应留在主层");
+            let pass = w.pass_window.as_ref().expect("穿透装饰应有独立窗口");
+            assert_eq!(pass.size(), w.window.size(), "穿透层与主层应对齐");
+            let offset = ((pass.size().0 - 1) * 4) as usize;
+            let bgra = &pass.buffer()[offset..offset + 4];
+            [bgra[0], bgra[1], bgra[2], bgra[3]]
+        };
+        #[cfg(not(windows))]
+        let pixel = decor_px(&w);
         assert_eq!(
-            decor_px(&w),
+            pixel,
             PX_RED,
             "穿透装饰不接点击（有别的可点装饰也一样）"
         );

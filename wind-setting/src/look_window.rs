@@ -71,7 +71,7 @@ fn build_content(look: LookSignals, app: &Rc<RefCell<AppState>>) -> Element {
                     .child(crate::widgets::section("界面外观", rows))
                     .child(
                         Element::label(
-                            "试验选项：用来比较几种界面写法，选定后会移除。改动即时生效。",
+                            "这里的外观只用于设置与词库窗口。候选窗样式可在「主题风格」中调整。",
                         )
                         .font_size(12.0)
                         .fg_role(Role::TextMuted)

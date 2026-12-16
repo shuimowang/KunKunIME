@@ -61,6 +61,9 @@ enum SumLine {
 /// 控件绑定的信号（全部 Copy）。
 #[derive(Clone, Copy)]
 struct Controls {
+    /// 试打内容只在欢迎页使用，不参与草稿或输入设置写入。
+    practice: Signal<String>,
+    practice_hint: Signal<String>,
     kind: Signal<usize>,
     /// 各类别有没有可选的主方案（没有则卡片置灰），次序同 [`KINDS`]。
     kind_avail: [Signal<bool>; 2],
@@ -101,6 +104,8 @@ struct Controls {
 impl Controls {
     fn new() -> Self {
         Controls {
+            practice: signal(String::new()),
+            practice_hint: signal(String::new()),
             kind: signal(0),
             kind_avail: [signal(true), signal(true)],
             main_opts: signal(vec![]),
@@ -285,6 +290,8 @@ fn sync(app: &Rc<RefCell<AppState>>, c: &Controls) {
     let Some(s) = s.as_ref() else { return };
     let d = &s.draft;
 
+    // 从第一步退回欢迎页时，输入法仍然在用已生效的方案。
+    set_if(c.practice_hint, practice_hint(&s.cur));
     set_if(c.kind, kind_index(d.kind));
     for (i, k) in KINDS.iter().enumerate() {
         set_if(c.kind_avail[i], !d.catalog.candidates(*k).is_empty());
@@ -503,6 +510,7 @@ pub fn build_wizard_dialog(app: &Rc<RefCell<AppState>>) -> Element {
         // 次序即同帧执行序：先收控件、再推草稿，套预设的那一帧就能把新值送上界面。
         .child(writer)
         .child(syncer)
+        .child(reset_practice_on_navigation(visible, phase, c.practice))
         .child(esc_watch);
 
     let app_x = app.clone();
@@ -522,7 +530,7 @@ fn frame(app: &Rc<RefCell<AppState>>, phase: Signal<WizardPhase>, c: Controls) -
     let pages = Element::stack()
         .fill()
         .weight(1.0)
-        .child(page(welcome_body(app), WizardPhase::Welcome))
+        .child(page(welcome_body(app, c), WizardPhase::Welcome))
         .child(page(step1_body(app, c), WizardPhase::Step(1)))
         .child(page(step2_body(c), WizardPhase::Step(2)))
         .child(page(step3_body(c), WizardPhase::Step(3)))
@@ -595,9 +603,27 @@ fn title_row(phase: Signal<WizardPhase>) -> Element {
         WizardPhase::Confirm => "确认".to_string(),
         WizardPhase::Welcome | WizardPhase::Result => String::new(),
     });
+    let mut progress = Element::row().cross(Align::Center).spacing(4);
+    for n in 1..=4 {
+        progress = progress.child(
+            Element::stack()
+                .width(16)
+                .height(4)
+                .corner(2.0)
+                .bg_role(Role::Border)
+                .child(
+                    Element::leaf()
+                        .fill()
+                        .corner(2.0)
+                        .bg_role(Role::Accent)
+                        .visible_when(move || matches!(phase.get(), WizardPhase::Step(i) if i >= n)),
+                ),
+        );
+    }
     Element::row()
         .width_match()
         .cross(Align::Center)
+        .spacing(10)
         // 右侧让出对话框自带的关闭按钮（24px + 外边距），步骤指示才不会压在 × 上。
         .padding_edges(Insets::new(18, 14, 52, 14))
         .child(
@@ -608,6 +634,7 @@ fn title_row(phase: Signal<WizardPhase>) -> Element {
                 .weight(1.0)
                 .max_lines(1),
         )
+        .child(progress.visible_when(move || matches!(phase.get(), WizardPhase::Step(_))))
         .child(
             Element::label_signal(step)
                 .font_size(12.5)
@@ -681,18 +708,82 @@ fn item_row(label: &str, desc: &str, control: Element) -> Element {
         .child(control)
 }
 
-fn welcome_body(_app: &Rc<RefCell<AppState>>) -> Element {
+fn practice_hint(current: &Draft) -> String {
+    match current.kind {
+        Kind::Pinyin if current.is_shuangpin() && !current.allow_full_pinyin => {
+            "切到困困输入法，用当前双拼布局试打几个字。"
+        }
+        Kind::Pinyin => "切到困困输入法，输入 nihao，按空格选第一个候选词。",
+        Kind::Codetable => "切到困困输入法，用当前码表试打几个字。",
+    }
+    .to_owned()
+}
+
+fn reset_practice_on_navigation(
+    visible: Signal<bool>,
+    phase: Signal<WizardPhase>,
+    practice: Signal<String>,
+) -> Element {
+    // 关闭后对话框仍在树中。打开和关闭时都清空，覆盖同一帧内关掉又重开的情况。
+    reactive_effect(
+        move || visible.version().wrapping_add(phase.version()),
+        move || set_if(practice, String::new()),
+    )
+}
+
+fn welcome_body(_app: &Rc<RefCell<AppState>>, c: Controls) -> Element {
     let welcome = body().child(page_head(
         "欢迎使用困困输入法",
-        "按自己的习惯选择输入方案、快捷键和候选词显示方式。",
+        "可以直接试打，也可以用 4 步调整输入习惯。设置向导随时可以重新打开。",
     ));
     #[cfg(windows)]
-    let welcome = welcome.child(_app.borrow().dict_mgr.registration.default_row(true));
-    welcome.child(
-        Element::label("以后可从设置左下角的「设置向导」重新配置。")
+    let welcome = welcome.child(
+        _app.borrow()
+            .dict_mgr
+            .registration
+            .default_row(true)
+            .corner(8.0)
+            .border_role(Role::Border, 1),
+    ).child(
+        Element::label("设为默认是可选项。注册和默认项更改立即生效，跳过向导也会保留。")
+            .width_match()
             .font_size(12.0)
-            .fg_role(Role::TextMuted)
-            .width_match(),
+            .fg_role(Role::TextMuted),
+    );
+    let sample = c.practice;
+    welcome.child(
+        Element::col()
+            .width_match()
+            .spacing(6)
+            .padding_xy(16, 12)
+            .corner(8.0)
+            .bg_role(Role::SurfaceAlt)
+            .child(Element::label("试打一下").font_size(14.0).font_weight(600).fg_role(Role::Text))
+            .child(
+                Element::label_signal(c.practice_hint)
+                    .width_match()
+                    .font_size(13.0)
+                    .fg_role(Role::TextMuted),
+            )
+            .child(
+                Element::row()
+                    .width_match()
+                    .cross(Align::Center)
+                    .spacing(8)
+                    .child(Element::text_input(sample, "在这里打字，离开本页后清空").weight(1.0))
+                    .child(
+                        Element::button("清空")
+                            .small()
+                            .outline_soft()
+                            .enabled_when(move || sample.with(|v| !v.is_empty()))
+                            .on_click(move |_| sample.set(String::new())),
+                    ),
+            ),
+    ).child(
+        Element::label("语音输入可选。需要时在「语音输入」里设置快捷键和识别命令。")
+            .width_match()
+            .font_size(12.0)
+            .fg_role(Role::TextMuted),
     )
 }
 
@@ -1091,6 +1182,15 @@ fn footer(app: &Rc<RefCell<AppState>>, phase: Signal<WizardPhase>, c: Controls) 
     let ok_app = app.clone();
     let skip_app = app.clone();
     let close_app = app.clone();
+    let skip_label = c.summary.map(|changes| {
+        if changes.is_empty() { "跳过向导" } else { "放弃本次调整" }.to_string()
+    });
+    let next_label = phase.map(|p| {
+        if *p == WizardPhase::Step(3) { "查看修改" } else { "下一步" }.to_string()
+    });
+    let done_label = c.summary.map(|changes| {
+        if changes.is_empty() { "完成" } else { "继续确认" }.to_string()
+    });
 
     Element::row()
         .width_match()
@@ -1098,7 +1198,7 @@ fn footer(app: &Rc<RefCell<AppState>>, phase: Signal<WizardPhase>, c: Controls) 
         .padding_xy(16, 12)
         .spacing(8)
         .child(
-            Element::button("跳过向导")
+            Element::button(skip_label)
                 .small()
                 .outline_soft()
                 .on_click(move |_| close(&skip_app))
@@ -1121,14 +1221,14 @@ fn footer(app: &Rc<RefCell<AppState>>, phase: Signal<WizardPhase>, c: Controls) 
                 .visible_when(move || (1..=4).contains(&step())),
         )
         .child(
-            Element::button("下一步")
+            Element::button(next_label)
                 .small()
                 .on_click(go(forward_of))
                 .enabled_when(move || step() != 3 || blockers.get().is_empty())
                 .visible_when(move || (1..=3).contains(&step())),
         )
         .child(
-            Element::button("完成")
+            Element::button(done_label)
                 .small()
                 .on_click(move |_| complete(&done_app))
                 .visible_when(is(WizardPhase::Step(4))),
@@ -1142,7 +1242,7 @@ fn footer(app: &Rc<RefCell<AppState>>, phase: Signal<WizardPhase>, c: Controls) 
                 .visible_when(is(WizardPhase::Confirm)),
         )
         .child(
-            Element::button("确定")
+            Element::button("应用更改")
                 .small()
                 .on_click(move |_| finish(&ok_app))
                 .visible_when(is(WizardPhase::Confirm)),
@@ -1164,6 +1264,65 @@ mod tests {
 
     fn draft_of(app: &Rc<RefCell<AppState>>) -> Draft {
         app.borrow().wizard.borrow().as_ref().unwrap().draft.clone()
+    }
+
+    #[test]
+    fn practice_is_ephemeral_and_skip_does_not_write_input_settings() {
+        with_mock(|| {
+            let app = mock_app();
+            open_wizard(&app);
+            let controls = Controls::new();
+            sync(&app, &controls);
+            let before = draft_of(&app);
+            let visible = app.borrow().wizard_visible;
+            let phase = app.borrow().wizard_phase;
+            let mut tree = Tree::new();
+            let root = Element::stack()
+                .child(frame(&app, phase, controls))
+                .child(reset_practice_on_navigation(visible, phase, controls.practice))
+                .build(&mut tree);
+            tree.root = Some(root);
+            layout(&mut tree);
+            crate::rpc::take_mock_calls();
+            let version = controls.input_version();
+            controls.practice.set("你好".into());
+            layout(&mut tree);
+            assert_eq!(controls.practice.get(), "你好");
+            assert_eq!(controls.input_version(), version);
+            assert_eq!(draft_of(&app), before);
+            assert!(controls.summary.get().is_empty());
+            phase.set(WizardPhase::Step(1));
+            layout(&mut tree);
+            assert!(controls.practice.get().is_empty());
+            phase.set(WizardPhase::Welcome);
+            layout(&mut tree);
+            controls.practice.set("再次试打".into());
+            close(&app);
+            layout(&mut tree);
+            assert!(controls.practice.get().is_empty());
+            assert!(crate::rpc::take_mock_calls().is_empty());
+        });
+    }
+
+    #[test]
+    fn welcome_practice_uses_live_scheme_not_unsaved_changes() {
+        with_mock(|| {
+            let app = mock_codetable_app();
+            open_wizard(&app);
+            let c = Controls::new();
+            sync(&app, &c);
+            assert!(c.practice_hint.get().contains("码表"));
+            c.kind.set(1);
+            write_back(&app, &c);
+            sync(&app, &c);
+            assert!(c.practice_hint.get().contains("码表"));
+            let mut d = draft_of(&app);
+            assert!(practice_hint(&d).contains("nihao"));
+            d.active = "shuangpin".into();
+            d.allow_full_pinyin = false;
+            assert!(practice_hint(&d).contains("双拼"));
+            assert!(!practice_hint(&d).contains("nihao"));
+        });
     }
 
     /// 控制方裁定 #1：点了与当前相同的主类型不重套预设——自定义码表默认方案要原样保留。

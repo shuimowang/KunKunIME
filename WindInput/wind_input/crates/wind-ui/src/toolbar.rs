@@ -1,8 +1,6 @@
 //! 工具栏窗口：常驻状态指示器（中英 / 方案 / 标点 / 全半角）。
 //!
-//! 与 Go 版本 `wind_input/internal/ui/toolbar_window.go` 对齐（简化版）。
-//! 横向圆角小条，每格一个状态；中文模式格高亮。固定显示于工作区右下角。
-//! 点击切换暂未实现（后续 UI 统一优化阶段补齐拖动 + 命中），当前为展示用。
+//! 可横竖排列的状态按钮，支持点击、右键菜单和拖动定位。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -12,9 +10,9 @@ use crate::auto_hide::{AutoHide, AutoHideAction};
 use crate::manager::{MenuAnchor, ToolbarAction, UiEvent};
 use crate::sys::{
     GetCursorPos, GetWindowRect, HWND, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, LPARAM, LRESULT,
-    LoadCursorW, POINT, RECT, ReleaseCapture, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCapture,
-    SetCursor, SetWindowPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSELEAVE,
-    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SETCURSOR, WPARAM, clamp_to_work_area,
+    LoadCursorW, POINT, RECT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCapture, SetCursor,
+    SetWindowPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WPARAM, clamp_to_work_area,
 };
 use crate::text::dwrite::TextRenderer;
 use crate::view::Rect;
@@ -357,7 +355,9 @@ impl Toolbar {
             pos: None,
             anchor_br: None,
             dragging: false,
-            press_cell: false,
+            #[cfg(windows)]
+            captured: false,
+            press_cell: None,
             anchor: (0, 0),
             origin: (0, 0),
             hover_idx: -1,
@@ -695,7 +695,7 @@ pub(crate) fn paint_toolbar(
     draw_grip(buf, w, h, &layout.grip, vertical, skin.grip, s);
 
     // 英文模式下标点固定显示半角，无需看 chinese_punct。
-    let effective_chinese = state.chinese_mode && !state.caps_lock;
+    let effective_chinese = state.chinese_mode && !state.caps_lock && !state.input_blocked;
     // 逐格绘制
     let font_h = renderer.measure_text("中").height;
     let mut hits: Vec<(ToolbarAction, Rect)> = Vec::with_capacity(cells.len());
@@ -753,6 +753,12 @@ pub(crate) fn paint_toolbar(
             };
             let hr = frame.button_radius;
             fill_rounded(buf, w, h, hx, hy, hw, hh, bgc, hr);
+            // 激活格也要响应悬停。轻叠前景色，避免替换主题的高亮底色和对比度。
+            if c.highlight && i as i32 == hover_idx {
+                let mut tint = skin.hl_fg;
+                tint[3] /= 9;
+                fill_rounded(buf, w, h, hx, hy, hw, hh, tint, hr);
+            }
         }
         if is_settings {
             let size = font_h * 0.80;
@@ -1033,6 +1039,7 @@ impl Toolbar {
     }
 
     pub fn hide(&mut self) {
+        self.mouse.borrow_mut().cancel_interaction();
         self.window.hide();
         self.visible = false;
         self.rendered_hover = -1; // 重新显示时按光标位置重算悬停
@@ -1144,8 +1151,11 @@ pub struct ToolbarMouse {
     /// 永久顶掉用户原本摆的位置——回到大屏也回不来了。让意图留在原处，每帧重算即可。
     anchor_br: Option<(i32, i32)>,
     dragging: bool,
-    /// 在格上按下、尚未移过拖动阈值：再移过阈值就转成拖动，原地抬起仍是点击。
-    press_cell: bool,
+    // 不激活的窗口即使未成功捕获鼠标，仍可在自身范围内收到点击。
+    #[cfg(windows)]
+    captured: bool,
+    /// 只有按下和松开指向同一动作才算点击。跨过拖动阈值后作废。
+    press_cell: Option<ToolbarAction>,
     /// 拖动起点：光标屏幕坐标
     anchor: (i32, i32),
     /// 拖动起点：窗口屏幕坐标
@@ -1340,6 +1350,29 @@ fn drag_started(anchor: (i32, i32), p: (i32, i32), thr: (i32, i32)) -> bool {
 }
 
 impl ToolbarMouse {
+    /// 捕获在操作期间被别的窗口接管时返回 false，且不释放对方的捕获。
+    fn finish_capture(&mut self) -> bool {
+        #[cfg(windows)]
+        if std::mem::take(&mut self.captured) {
+            unsafe {
+                if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() != self.hwnd {
+                    return false;
+                }
+                let _ = crate::sys::ReleaseCapture();
+            }
+        }
+        true
+    }
+
+    fn cancel_interaction(&mut self) {
+        self.finish_capture();
+        self.press_cell = None;
+        self.dragging = false;
+        self.cursor_inside = false;
+        self.hover_idx = -1;
+        self.dirty = true;
+    }
+
     /// 进入拖动态：拖动中不显示悬停。
     fn start_drag(&mut self) {
         self.dragging = true;
@@ -1363,45 +1396,49 @@ impl WindowMouse for ToolbarMouse {
         let cy = ((v >> 16) & 0xFFFF) as i16 as f32;
         match msg {
             WM_LBUTTONDOWN => {
-                let on_cell = self.cell_at(cx, cy).is_some();
-                if !on_cell || CELL_DRAG {
+                if self.dragging || self.press_cell.is_some() {
+                    self.cancel_interaction();
+                }
+                self.press_cell = self.cell_at(cx, cy);
+                if self.press_cell.is_none() || CELL_DRAG {
                     let mut p = POINT::default();
                     unsafe {
                         let _ = GetCursorPos(&mut p);
                     }
                     self.anchor = (p.x, p.y);
                     self.origin = self.pos.unwrap_or((p.x, p.y));
-                    if on_cell {
-                        // 格上按下：先不拖，移过阈值再转拖动（见 WM_MOUSEMOVE）。
-                        self.press_cell = true;
-                    } else {
+                    if self.press_cell.is_none() {
                         // 拖动柄区 → 直接开始拖动
                         self.start_drag();
                     }
                     unsafe {
                         SetCapture(self.hwnd);
+                        #[cfg(windows)]
+                        {
+                            self.captured = !self.hwnd.0.is_null()
+                                && windows::Win32::UI::Input::KeyboardAndMouse::GetCapture()
+                                    == self.hwnd;
+                        }
                     }
                 }
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE => {
+                // 失去鼠标捕获后可能收不到抬起事件。重新进入时先结束旧手势。
+                if CELL_DRAG
+                    && _wparam.0 & MK_LBUTTON == 0
+                    && (self.dragging || self.press_cell.is_some())
+                {
+                    self.cancel_interaction();
+                }
                 self.cursor_inside = true;
-                if self.press_cell {
-                    if _wparam.0 & MK_LBUTTON == 0 {
-                        // 抬起没送到（捕获被抢走）：放弃这次按下，别让悬停移动变成拖动。
-                        self.press_cell = false;
-                        unsafe {
-                            let _ = ReleaseCapture();
-                        }
-                    } else {
-                        let mut p = POINT::default();
-                        unsafe {
-                            let _ = GetCursorPos(&mut p);
-                        }
-                        if drag_started(self.anchor, (p.x, p.y), drag_threshold()) {
-                            self.press_cell = false;
-                            self.start_drag();
-                        }
+                if CELL_DRAG && self.press_cell.is_some() {
+                    let mut p = POINT::default();
+                    if unsafe { GetCursorPos(&mut p) }.is_ok()
+                        && drag_started(self.anchor, (p.x, p.y), drag_threshold())
+                    {
+                        self.press_cell = None;
+                        self.start_drag();
                     }
                 }
                 if self.dragging {
@@ -1455,17 +1492,14 @@ impl WindowMouse for ToolbarMouse {
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
-                if self.press_cell {
-                    self.press_cell = false;
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
+                // 菜单弹出时可能没有最后一条移动消息；捕获丢失后也不保存拖动位置。
+                if !self.finish_capture() {
+                    self.cancel_interaction();
+                    return Some(LRESULT(0));
                 }
+                let pressed = self.press_cell.take();
                 if self.dragging {
                     self.dragging = false;
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
                     // 取实际窗口矩形回报，供持久化。
                     //
                     // 报**右下角**：持久化的是锚点，而工具栏尺寸会随朝向/格数变化
@@ -1485,7 +1519,9 @@ impl WindowMouse for ToolbarMouse {
                     self.pos = Some((l, t));
                     self.anchor_br = Some((right, bottom));
                     let _ = self.events.send(UiEvent::ToolbarMoved { right, bottom });
-                } else if let Some(action) = self.cell_at(cx, cy) {
+                } else if let Some(action) = self.cell_at(cx, cy)
+                    && pressed == Some(action)
+                {
                     if matches!(action, ToolbarAction::OpenSettings) {
                         // 设置键 = 弹出功能主菜单（贴着工具栏，避免遮挡它）。
                         let _ = self
@@ -1536,6 +1572,24 @@ impl WindowMouse for ToolbarMouse {
                         IDC_SIZEALL
                     } else {
                         IDC_ARROW
+                    };
+                    #[cfg(windows)]
+                    let cur = {
+                        use windows::Win32::Graphics::Gdi::ScreenToClient;
+                        use windows::Win32::UI::WindowsAndMessaging::IDC_HAND;
+                        let mut pt = POINT::default();
+                        if !self.dragging
+                            && GetCursorPos(&mut pt).is_ok()
+                            && ScreenToClient(self.hwnd, &mut pt).as_bool()
+                        {
+                            if self.cell_at(pt.x as f32, pt.y as f32).is_some() {
+                                IDC_HAND
+                            } else {
+                                IDC_SIZEALL
+                            }
+                        } else {
+                            cur
+                        }
                     };
                     if let Ok(c) = LoadCursorW(None, cur) {
                         SetCursor(c);
@@ -2115,7 +2169,9 @@ mod cell_anchor_tests {
             pos: Some((1000, 500)),
             anchor_br: None,
             dragging: false,
-            press_cell: false,
+            #[cfg(windows)]
+            captured: false,
+            press_cell: None,
             anchor: (0, 0),
             origin: (0, 0),
             hover_idx: -1,
@@ -2151,11 +2207,38 @@ mod cell_anchor_tests {
         let at = LPARAM(20 | (20 << 16));
         m.on_message(HWND::default(), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), at);
         m.on_message(HWND::default(), WM_LBUTTONUP, WPARAM(0), at);
-        assert!(!m.dragging && !m.press_cell);
+        assert!(!m.dragging && m.press_cell.is_none());
         assert!(matches!(
             rx.try_recv(),
             Ok(UiEvent::Toolbar(ToolbarAction::TogglePunct))
         ));
+    }
+
+    #[test]
+    fn release_needs_a_matching_press_even_after_cancellation() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut m = mouse(
+            false,
+            vec![
+                (ToolbarAction::ToggleMode, cell(12.0, 0.0, 30.0, 40.0)),
+                (ToolbarAction::OpenSettings, cell(42.0, 0.0, 30.0, 40.0)),
+            ],
+        );
+        m.events = tx;
+        let mode = LPARAM(41 | (20 << 16));
+        let settings = LPARAM(43 | (20 << 16));
+        m.on_message(HWND::default(), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), mode);
+        m.on_message(HWND::default(), WM_LBUTTONUP, WPARAM(0), settings);
+        m.on_message(HWND::default(), WM_LBUTTONUP, WPARAM(0), mode);
+        m.on_message(HWND::default(), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), mode);
+        m.cancel_interaction();
+        m.on_message(HWND::default(), WM_LBUTTONUP, WPARAM(0), mode);
+        m.start_drag();
+        m.cancel_interaction();
+        m.on_message(HWND::default(), WM_LBUTTONUP, WPARAM(0), settings);
+        assert!(rx.try_recv().is_err());
+        assert!(m.anchor_br.is_none());
+        assert!(!m.cursor_inside && m.hover_idx == -1);
     }
 
     /// 横条：菜单横向贴到**格的左缘**，纵向仍取整条顶边（向上展开）。

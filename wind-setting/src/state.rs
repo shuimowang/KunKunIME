@@ -813,6 +813,7 @@ pub struct AppState {
     pub reset_confirm: Signal<bool>,
     autosave: Autosave,
     pub autosave_error: Signal<Option<String>>,
+    pub save_note: Signal<String>,
     /// 启动时是否成功连接到输入法服务（core）。未连接则设置只读、保存会失败。
     pub connected: bool,
     /// [`Self::apply_loaded`] 是否已跑过一轮。区别于 `connected`：mock / 离线预览下
@@ -1274,6 +1275,7 @@ impl AppState {
             reload_confirm: signal(false),
             autosave: Autosave::default(),
             autosave_error: signal(None),
+            save_note: signal("更改自动保存".into()),
             reset_confirm: signal(false),
             connected: false,
             data_loaded: false,
@@ -1561,8 +1563,8 @@ impl AppState {
     }
 
     /// 持久化明暗选择。写 `Some` 即表示用户显式选过，此后不再跟随系统。
-    pub fn save_dark_mode(&mut self, dark: bool) {
-        self.save_ui_state(|ui| ui.dark = Some(dark));
+    pub fn save_dark_mode(&mut self, preference: Option<bool>) {
+        self.save_ui_state(|ui| ui.dark = preference);
     }
 
     /// 持久化主题色来源。
@@ -2855,6 +2857,15 @@ impl AppState {
     /// 主题/字体下拉经响应式选项信号（theme_value_sig/font_sig 等）填充，异步数据到达即刷新；
     /// 其余 manifest 字段经已注册加载器回填 Signal。
     pub fn apply_loaded(&mut self, data: LoadedState) {
+        // A failed initial load contains empty placeholders, not a real configuration.
+        // Preserve the deep link for the retry and never promote these placeholders
+        // to the autosave baseline or write them back when the window closes.
+        if !data.connected && !rpc::is_mock() {
+            self.connected = false;
+            self.conn.set(ConnState::Down);
+            self.conn_failed.set(true);
+            return;
+        }
         let mut cfg = Config::from_value(data.config_value);
         // diff 基线必须与 writer 的输出同构：punct writer 有「全等内置默认即不落盘」的
         // 裁剪语义，而 core 会原样保留 config.toml 里显式写着默认值的映射行（Map 内部
@@ -2954,14 +2965,11 @@ impl AppState {
         if data.connected {
             self.conn.set(ConnState::Ready);
             self.conn_failed.set(false);
-        } else if rpc::is_mock() {
+        } else {
             // 兜底分支：mock 下 `LoadedState::fetch` 总能给出配置（connected=true，
             // 走上面的 Ready），只有 mock 数据自身取不到时才落到这里。
             self.conn.set(ConnState::Mock);
             self.conn_failed.set(false);
-        } else {
-            self.conn.set(ConnState::Down);
-            self.conn_failed.set(true);
         }
         self.rebase_loaded_settings();
         tracing::info!("apply_loaded 完成, connected={}", data.connected);
@@ -2977,6 +2985,7 @@ impl AppState {
     }
 
     fn rebase_loaded_settings(&mut self) {
+        self.save_note.set("更改自动保存".into());
         self.autosave = Autosave {
             displayed: RefCell::new(Some(self.draft_config())),
             field_generation: Some(self.fields.generation.get()),
@@ -3053,6 +3062,9 @@ impl AppState {
         self.autosave.revision = Some(rev);
         let changes = self.edits_to_save();
         if changes.is_empty() {
+            if self.autosave.settling.is_some() || self.autosave.failed.is_some() {
+                self.save_note.set("更改自动保存".into());
+            }
             self.autosave.settling = None;
             self.autosave.failed = None;
             self.clear_autosave_error();
@@ -3061,6 +3073,7 @@ impl AppState {
         } else if self.autosave.settling.as_ref() == Some(&changes) {
             self.write_autosave(changes);
         } else {
+            self.save_note.set("等待保存…".into());
             self.autosave.settling = Some(changes);
         }
     }
@@ -3083,6 +3096,9 @@ impl AppState {
         self.autosave.settling = None;
         match self.persist_changes(&pending) {
             Ok(()) => {
+                if !pending.is_empty() {
+                    self.save_note.set("已保存".into());
+                }
                 self.autosave.failed = None;
                 self.clear_autosave_error();
                 true
@@ -6761,8 +6777,16 @@ mod tests {
             override_summary: HashMap::new(),
             connected: false,
         };
+        st.route_dict_target(crate::cli::DictTarget {
+            schema: "pinyin".into(),
+            ..Default::default()
+        });
         st.apply_loaded(data);
         assert!(st.conn_failed.get(), "非 mock 未连接应置 conn_failed");
+        assert!(!st.data_loaded && st.awaiting_dict_target());
+        st.autosave_tick();
+        assert!(st.flush_autosave());
+        assert!(st.autosave_error.get().is_none());
     }
 
     #[test]

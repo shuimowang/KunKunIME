@@ -51,14 +51,36 @@ const P_SCHEMA_LEVEL: i32 = 30;
 /// 之间的 200），让同样命中的情况下整块优先。
 const B_NAVIGATION: i32 = 250;
 
+/// Normalized text and pronunciations are immutable for the lifetime of an index.
+/// Store them alongside the original entries, which retain their display spelling.
+struct SearchFields {
+    title: String,
+    initials: pinyin::Initials,
+    keywords: Vec<String>,
+    id: String,
+    path: Vec<String>,
+}
+
+impl SearchFields {
+    fn new(entry: &SearchEntry) -> Self {
+        Self {
+            title: entry.title.to_lowercase(),
+            initials: pinyin::Initials::new(&entry.title),
+            keywords: entry.keywords.iter().map(|s| s.to_lowercase()).collect(),
+            id: entry.id.to_lowercase(),
+            path: entry.path.iter().map(|s| s.to_lowercase()).collect(),
+        }
+    }
+}
+
 /// 给一条 entry 打分；0 = 不命中。
-fn score(entry: &SearchEntry, query: &str, words: &[&str]) -> i32 {
-    let mut raw = score_match(entry, query);
+fn score(entry: &SearchEntry, fields: &SearchFields, query: &str, words: &[&str]) -> i32 {
+    let mut raw = score_match(fields, query);
     if words.len() > 1 && raw == 0 {
         // Allow a section plus an option, e.g. "候选窗口 固定位置".
         let mut sum = 0;
         for word in words {
-            let part = score_match(entry, word);
+            let part = score_match(fields, word);
             if part == 0 {
                 return 0;
             }
@@ -77,70 +99,64 @@ fn score(entry: &SearchEntry, query: &str, words: &[&str]) -> i32 {
 }
 
 /// 纯匹配得分，不含可达性降权。
-fn score_match(entry: &SearchEntry, query: &str) -> i32 {
-    let title = entry.title.as_str();
-    // ── 汉字/原文匹配（大小写不敏感）──
-    let (lt, lq) = (title.to_lowercase(), query.to_lowercase());
-    if lt == lq {
+fn score_match(fields: &SearchFields, query: &str) -> i32 {
+    if fields.title == query {
         return S_TITLE_EXACT;
     }
-    if lt.starts_with(&lq) {
+    if fields.title.starts_with(query) {
         return S_TITLE_PREFIX;
     }
-    if lt.contains(&lq) {
+    if fields.title.contains(query) {
         return S_TITLE_SUBSTR;
     }
-    // ── 拼音首字母（只对标题）──
-    if let Some(pos) = pinyin::initials_find(title, query) {
-        return if pos == 0 {
-            S_INITIALS_PREFIX
-        } else {
-            S_INITIALS_SUBSTR
-        };
+    if let Some(pos) = fields.initials.find(query) {
+        return if pos == 0 { S_INITIALS_PREFIX } else { S_INITIALS_SUBSTR };
     }
-    // ── 关键词（hint 首句 / 别名 / key 末段）──
-    if entry
-        .keywords
-        .iter()
-        .any(|k| k.to_lowercase().contains(&lq))
-    {
+    if fields.keywords.iter().any(|k| k.contains(query)) {
         return S_KEYWORD;
     }
-    // ── 配置 key 本身（用户按 `codetable` 这类英文标识找）──
-    if entry.id.to_lowercase().contains(&lq) {
+    if fields.id.contains(query) {
         return S_ID;
     }
-    if entry
-        .path
-        .iter()
-        .any(|crumb| crumb.to_lowercase().contains(&lq))
-    {
+    if fields.path.iter().any(|crumb| crumb.contains(query)) {
         return S_LOCATION;
     }
     0
 }
 
-/// 检索。返回按得分降序、同分按索引原序的前 `limit` 条。
-///
-/// 查询为空或全是空白时返回空——空查询该收起浮层，而不是把整个索引倒出来。
-pub fn search(entries: &[SearchEntry], query: &str, limit: usize) -> Vec<SearchHit> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Vec::new();
+pub(super) struct SearchIndex {
+    pub entries: Vec<SearchEntry>,
+    fields: Vec<SearchFields>,
+}
+
+impl SearchIndex {
+    pub fn new(entries: Vec<SearchEntry>) -> Self {
+        let fields = entries.iter().map(SearchFields::new).collect();
+        Self { entries, fields }
     }
-    let words: Vec<_> = q.split_whitespace().collect();
-    let mut hits: Vec<SearchHit> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, e)| {
-            let score = score(e, q, &words);
-            (score > 0).then_some(SearchHit { index, score })
-        })
-        .collect();
-    // sort_by_key 是稳定排序：同分保持索引原序（即 manifest 原序 → 页面顺序）。
-    hits.sort_by_key(|h| -h.score);
-    hits.truncate(limit);
-    hits
+
+    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let words: Vec<_> = q.split_whitespace().collect();
+        let mut hits: Vec<_> = self.entries.iter().zip(&self.fields).enumerate()
+            .filter_map(|(index, (entry, fields))| {
+                let score = score(entry, fields, &q, &words);
+                (score > 0).then_some(SearchHit { index, score })
+            })
+            .collect();
+        // Deterministic ties use the manifest's original order.
+        hits.sort_unstable_by_key(|h| (-h.score, h.index));
+        hits.truncate(limit);
+        hits
+    }
+}
+
+#[cfg(test)]
+pub fn search(entries: &[SearchEntry], query: &str, limit: usize) -> Vec<SearchHit> {
+    SearchIndex::new(entries.to_vec()).search(query, limit)
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 # 困困输入法 · Quicker 动作
 
-**困困输入法（KunKunIME）是一款开源的拼音与英文输入法**，支持全拼、小鹤双拼和英文补全，个人词库与设置默认保存在本机。可以用 AI 对话给一部小说建立人名词库、批量加词或调整输入设置。Windows 和 Android 的下载入口在同一发布页。[查看各平台下载](https://github.com/shuimowang/KunKunIME/releases/latest)
+**困困输入法（KunKunIME）是一款开源的拼音与英文输入法**，支持全拼、小鹤双拼和英文补全，个人词库与设置默认保存在本机。可以用 AI 对话给一部小说建立人名词库、批量加词或调整输入设置。[查看 Windows 正式版](https://github.com/shuimowang/KunKunIME/releases/latest)
 
 项目基于清风输入法（WindInput）独立维护，应用源码采用 [GPL-3.0-or-later 许可证](https://github.com/shuimowang/KunKunIME/blob/main/LICENSE)。从长句怎样切词、候选怎样排序，到词库管理界面怎样实现，都可以在 GitHub 上查看，也可以自行编译 Windows 版。
 

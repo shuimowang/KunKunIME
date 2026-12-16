@@ -689,17 +689,15 @@ impl Coordinator {
         };
         const NAME: &str = "困困输入法";
         match block {
-            crate::coordinator::InputBlock::KeyboardDisabled => format!("{NAME} - 已禁用"),
-            crate::coordinator::InputBlock::Password => format!("{NAME} - 密码框，已切英文"),
-            crate::coordinator::InputBlock::ContextDisabled => {
-                format!("{NAME} - 当前输入区被应用禁用输入法，已切英文")
-            }
-            // NoEditContext 不进这里：它已不再让图标显「英」（是日常状态，见 shows_english），
-            // tooltip 自然也不该提，否则悬停时说的与看到的对不上。
+            InputBlock::Inactive => format!("{NAME} - 当前未激活，可按 Win + 空格切换"),
+            InputBlock::KeyboardDisabled => format!("{NAME} - 系统已禁用输入法"),
+            InputBlock::Password => format!("{NAME} - 密码框，已切英文"),
+            InputBlock::ContextDisabled => format!("{NAME} - 应用在此处禁用了输入法"),
+            InputBlock::NoEditContext => format!("{NAME} - 请先点击可编辑的输入框"),
             _ if chinese && !caps => format!("{NAME} - 中文模式"),
-            _ if chinese => format!("{NAME} - 英文大写 (中文模式, Caps Lock)"),
-            _ if caps => format!("{NAME} - 英文模式 (Caps Lock 开)"),
-            _ => format!("{NAME} - 英文模式 (Caps Lock 关)"),
+            _ if chinese => format!("{NAME} - 大写锁定，关闭 Caps Lock 恢复中文"),
+            _ if caps => format!("{NAME} - 英文模式，大写锁定已开启"),
+            _ => format!("{NAME} - 英文模式"),
         }
     }
 

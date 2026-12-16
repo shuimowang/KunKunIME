@@ -50,7 +50,7 @@ fn summary(st: &AppState) -> String {
             .collect::<Vec<_>>()
             .join("、");
         if keys.iter().any(|key| is_voice_ctrl_win(key)) {
-            format!("{shortcuts} · 使用困困输入法时，轻按两键并在半秒内松开。若 Chatterfly 也用这组全局键，请在其中一处换键。")
+            format!("{shortcuts} · 使用困困输入法时，同时轻按两键，半秒内松开。避免与其他软件的全局快捷键重复。")
         } else {
             format!("{shortcuts} · 使用困困输入法时生效")
         }
@@ -261,6 +261,7 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
     let apply_quicker = commit.clone();
     let can_edit = state.schema_mgr.key_actions_loaded.clone();
     let can_save = can_edit.clone();
+    let can_test = can_edit.clone();
     let can_use_quicker = can_edit.clone();
     let command_row = Element::col()
         .width_match()
@@ -270,11 +271,13 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
             Element::row()
                 .width_match()
                 .cross(Align::Center)
+                .spacing(8)
                 .child(Element::label("运行命令").font_size(14.0).weight(1.0))
                 .child(
                     Element::button("使用 Quicker 动作")
                         .small()
                         .outline_soft()
+                        .tooltip("需要先在 Quicker 中安装「困困输入法」动作。点击后将替换当前命令。")
                         .enabled_when(move || can_use_quicker.get())
                         .on_click(move |_| {
                             command_text.set(voice_binding::quicker_command(&command_text.get()));
@@ -300,13 +303,16 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                     Element::button("保存命令")
                         .small()
                         .outline_soft()
-                        .enabled_when(move || can_save.get())
+                        .enabled_when(move || {
+                            can_save.get() && (command_text.get() != saved_command.get()
+                                || !command_error.get().is_empty())
+                        })
                         .on_click(move |_| {
                             let _ = save_button();
                         }),
                 ),
         )
-        .child(Element::label("填写听写程序的 EXE 路径和参数。程序结束时把识别原文写到标准输出（UTF-8），困困用勾选的拼音词库提供校对建议。")
+        .child(Element::label("使用 Quicker 需安装「困困输入法」动作。也可填写其他听写程序的路径和参数，程序结束时请通过标准输出返回 UTF-8 文本。")
             .width_match().max_lines(3).font_size(12.5).fg_role(Role::TextMuted))
         .child(
             Element::text_input(command_text, r#"例如 "D:\听写\听写.exe" --stdout"#)
@@ -327,13 +333,15 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
         );
 
     let sample = signal(String::new());
-    let test_hint = signal("点入输入框会执行上面的命令一次。".to_owned());
+    let test_hint = signal("点入下方输入框开始试说，每次聚焦只运行一次命令。".to_owned());
     let test_attempt = signal(0u64);
     let tasks = state.net.clone();
     let running = signal(None);
     let review = signal(Review::default());
     let review_revision = signal(0u64);
     let tab = state.tab;
+    let dictionary_visible = state.dictionary_visible;
+    let dictionary_app = Rc::downgrade(app);
     let cancel_tasks = tasks.clone();
     let blur_tasks = tasks.clone();
     let clear_tasks = tasks.clone();
@@ -341,13 +349,25 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
         .width_match()
         .spacing(8)
         .padding_xy(0, 8)
-        .child(Element::label_signal(test_hint).width_match().font_size(12.5).fg_role(Role::TextMuted))
         .child(
-            Element::text_input(sample, "点这里开始试说…")
+            Element::label("先在上方选择 Quicker 动作或填写命令，再点下面的输入框试说。")
+                .width_match().font_size(12.5).max_lines(2).fg_role(Role::TextMuted)
+                .visible_when(move || command_text.with(|cmd| cmd.trim().is_empty())),
+        )
+        .child(
+            Element::label_signal(test_hint)
+                .width_match().font_size(12.5).max_lines(3).fg_role(Role::TextMuted)
+                .visible_when(move || command_text.with(|cmd| !cmd.trim().is_empty())),
+        )
+        .child(
+            Element::text_input(sample, "识别结果会显示在这里")
                 .width_match()
                 .multiline()
                 .wrap(true)
                 .height(84)
+                .enabled_when(move || {
+                    can_test.get() && command_text.with(|cmd| !cmd.trim().is_empty())
+                })
                 .on_focus(move |_| {
                     if let Some(id) = running.get() {
                         cancel_tasks.cancel(id);
@@ -366,13 +386,17 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                     }
                     test_hint.set("正在等听写程序返回文字…".into());
                     let page_version = tab.version();
+                    let dict_version = dictionary_visible.version();
                     let sample_version = sample.version();
                     let id = tasks.spawn(crate::rpc::run_voice_test, move |result| {
                         if test_attempt.try_get() != Some(attempt) {
                             return;
                         }
                         running.try_set(None);
-                        if tab.version() != page_version || sample.version() != sample_version {
+                        if tab.version() != page_version
+                            || dictionary_visible.version() != dict_version
+                            || sample.version() != sample_version
+                        {
                             test_hint.try_set("试说已取消，输入框内容已保留。".into());
                             return;
                         }
@@ -421,6 +445,7 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                                 && sample.version() == review_revision.get()
                         })
                         .on_click(move |ctx| {
+                            let revision = review_revision.get();
                             let state = review.get();
                             let mut items = Vec::new();
                             for (index, item) in state.result.corrections.iter().enumerate() {
@@ -442,7 +467,8 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                                         label,
                                         move |_| {
                                             let mut current = review.get();
-                                            if current.text() != sample.get()
+                                            if revision != sample.version()
+                                                || current.text() != sample.get()
                                                 || index >= current.selected.len()
                                             {
                                                 return;
@@ -469,9 +495,10 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                                 clear_tasks.cancel(id);
                                 running.set(None);
                             }
+                            test_attempt.update(|n| *n = n.wrapping_add(1));
                             review.set(Review::default());
                             sample.set(String::new());
-                            test_hint.set("点入输入框会执行上面的命令一次。".into());
+                            test_hint.set("点入下方输入框开始试说，每次聚焦只运行一次命令。".into());
                         }),
                 ),
         );
@@ -486,6 +513,30 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                 state.jump,
             ))
             .child(section("试说一句", vec![practice]))
+            .child(
+                Element::row()
+                    .width_match()
+                    .cross(Align::Center)
+                    .spacing(12)
+                    .child(
+                        Element::label("勾选「用于语音输入」的个人拼音词库会提供同音校对建议，是否替换由你决定。")
+                            .font_size(12.0).fg_role(Role::TextMuted).max_lines(3).weight(1.0),
+                    )
+                    .child(
+                        Element::button("管理校对词库")
+                            .small()
+                            .outline_soft()
+                            .on_click(move |_| {
+                                if let Some(app) = dictionary_app.upgrade() {
+                                    app.borrow().route_dict_target(crate::cli::DictTarget {
+                                        schema: "pinyin".into(),
+                                        tab: Some(crate::pages::dict::spec::LogicalTab::UserDict),
+                                        error: None,
+                                    });
+                                }
+                            }),
+                    ),
+            )
             .child(sync),
     )
 }

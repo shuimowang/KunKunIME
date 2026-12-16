@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import call, patch
 
 
@@ -50,7 +50,7 @@ class ReleasePublicationTest(unittest.TestCase):
 
     def publish(self):
         return publisher.publish(REPO, TAG, COMMIT, "release", self.notes,
-                                 self.files, False, False)
+                                 self.files)
 
     def test_corrupt_archive_fails_checksum_before_publication(self):
         (self.directory / "KunKunIME-0.1.10-Windows-x64.zip").write_bytes(b"changed")
@@ -113,38 +113,46 @@ class ReleasePublicationTest(unittest.TestCase):
                 self.publish()
             gh.assert_not_called()
 
-    def test_android_draft_never_uploads_or_publishes_ci_signed_apk(self):
-        with patch.object(publisher, "ensure_tag"), \
-                patch.object(publisher, "find_release", return_value=self.release()), \
-                patch.object(publisher, "gh") as gh:
-            result = publisher.publish(REPO, "android-v0.1.0-preview.4", COMMIT,
-                                       "android", self.notes, {}, True, True)
-            self.assertEqual("awaiting_signed_android_apk", result["status"])
+    def test_invalid_tag_or_empty_build_cannot_create_a_release(self):
+        for tag, files in (("other-v0.1.10", self.files), ("v0.1.10-preview.1", self.files),
+                           (TAG, {})):
+            with self.subTest(tag=tag), patch.object(publisher, "gh") as gh:
+                with self.assertRaisesRegex(ValueError, "stable Windows"):
+                    publisher.publish(REPO, tag, COMMIT, "release", self.notes, files)
+                gh.assert_not_called()
+
+    def test_prerelease_draft_cannot_be_made_latest(self):
+        with patch.object(publisher, "ensure_tag"), patch.object(
+            publisher, "find_release", return_value=dict(self.release(), prerelease=True)
+        ), patch.object(publisher, "gh") as gh:
+            with self.assertRaisesRegex(ValueError, "stable Windows release draft"):
+                self.publish()
             gh.assert_not_called()
 
     def test_created_draft_waits_only_until_release_list_becomes_visible(self):
-        tag = "android-v0.1.0"
-        release = dict(self.release(names=set()), tag_name=tag)
         for missed_reads in range(5):
             with self.subTest(missed_reads=missed_reads), \
                     patch.object(publisher, "ensure_tag") as ensure_tag, \
+                    patch.object(publisher, "tag_commit", return_value=COMMIT), \
                     patch.object(publisher, "api", side_effect=[
-                        [], *([[]] * missed_reads), [release],
+                        [], *([[]] * missed_reads), [self.release(names=set())],
+                        [self.release()], [self.release(draft=False)],
                     ]) as api, patch.object(publisher, "gh") as gh, \
                     patch.object(publisher.time, "sleep") as sleep:
-                result = publisher.publish(REPO, tag, COMMIT, "android", self.notes,
-                                           {}, True, False)
-                self.assertEqual("awaiting_signed_android_apk", result["status"])
+                result = self.publish()
+                self.assertEqual("published", result["status"])
                 self.assertEqual(COMMIT, result["source_sha"])
-                ensure_tag.assert_called_once_with(REPO, tag, COMMIT)
+                ensure_tag.assert_called_once_with(REPO, TAG, COMMIT)
                 self.assertEqual([call(delay) for delay in (1, 2, 4, 8)[:missed_reads]],
                                  sleep.call_args_list)
                 self.assertEqual([call(f"repos/{REPO}/releases?per_page=100&page=1")] *
-                                 (missed_reads + 2), api.call_args_list)
-                gh.assert_called_once()
-                self.assertEqual(("release", "create", tag), gh.call_args.args[:3])
-                self.assertIn("--draft", gh.call_args.args)
-                self.assertIn("--latest=false", gh.call_args.args)
+                                 (missed_reads + 4), api.call_args_list)
+                self.assertEqual(["create", "upload", "edit"], [c.args[1] for c in gh.call_args_list])
+                create, _, edit = gh.call_args_list
+                self.assertIn("--draft", create.args)
+                self.assertIn("--latest=false", create.args)
+                self.assertIn("--draft=false", edit.args)
+                self.assertIn("--latest=true", edit.args)
 
     def test_created_draft_permanently_missing_stops_without_creating_again(self):
         with patch.object(publisher, "ensure_tag") as ensure_tag, \
@@ -187,39 +195,39 @@ class ReleasePublicationTest(unittest.TestCase):
             gh.assert_called_once()
             self.assertEqual(("release", "create", TAG), gh.call_args.args[:3])
 
-    def test_android_version_selects_channel_without_publishing_or_replacing_latest(self):
-        for version, prerelease in (("0.1.0", False), ("0.1.0-preview.4", True)):
-            with self.subTest(version=version):
-                tag = f"android-v{version}"
-                notes_dir = self.directory / "releases"
-                notes_dir.mkdir(exist_ok=True)
-                (notes_dir / f"{tag}.md").write_text("Android release notes")
-                metadata = self.directory / "release-info.json"
-                metadata.write_text(json.dumps({
-                    "version_name": version, "version_code": 5,
-                    "git_commit": COMMIT, "build_type": "release",
-                    "debuggable": False, "test_only": False,
-                    "application_id": "io.github.shuimowang.kunkunime",
-                    "min_sdk": 36, "target_sdk": 36,
-                }))
-                release = dict(self.release(names=set()), tag_name=tag, prerelease=prerelease)
-                arguments = ["publish-release.py", "--platform", "android", "--metadata", str(metadata),
-                             "--draft-only", "--source-sha", COMMIT, "--repository", REPO]
-                with patch.object(publisher, "ROOT", self.directory), \
-                        patch("sys.argv", arguments), patch.dict(os.environ, {}, clear=True), \
-                        patch.object(publisher.subprocess, "check_output", return_value=COMMIT), \
-                        patch.object(publisher, "ensure_tag"), \
-                        patch.object(publisher, "find_release", side_effect=[None, release]), \
-                        patch.object(publisher, "gh") as gh, redirect_stdout(io.StringIO()) as output:
-                    publisher.main()
-                self.assertEqual("awaiting_signed_android_apk", json.loads(output.getvalue())["status"])
-                gh.assert_called_once()
-                command = gh.call_args.args
-                self.assertEqual(("release", "create", tag), command[:3])
-                self.assertEqual(prerelease, "--prerelease" in command)
-                self.assertIn("--draft", command)
-                self.assertIn("--latest=false", command)
-                self.assertNotIn("--latest=true", command)
+    def test_windows_command_uses_the_checked_version_and_title(self):
+        version = self.directory / "WindInput/docs/VERSION"
+        version.parent.mkdir(parents=True)
+        version.write_text("0.1.10\n")
+        notes = self.directory / "releases" / f"{TAG}.md"
+        notes.parent.mkdir()
+        notes.write_text("Windows release notes")
+        arguments = ["publish-release.py", "--platform", "windows", "--assets", str(self.directory),
+                     "--source-sha", COMMIT, "--repository", REPO]
+        with patch.object(publisher, "ROOT", self.directory), \
+                patch("sys.argv", arguments), patch.dict(os.environ, {}, clear=True), \
+                patch.object(publisher.subprocess, "check_output", return_value=COMMIT), \
+                patch.object(publisher, "ensure_tag"), \
+                patch.object(publisher, "tag_commit", return_value=COMMIT), \
+                patch.object(publisher, "find_release", side_effect=[
+                    None, self.release(names=set()), self.release(), self.release(draft=False),
+                ]), patch.object(publisher, "gh") as gh, redirect_stdout(io.StringIO()) as output:
+            publisher.main()
+        self.assertEqual("published", json.loads(output.getvalue())["status"])
+        create, upload, edit = gh.call_args_list
+        for action in (create, edit):
+            self.assertEqual(TAG, action.args[2])
+            self.assertEqual("困困输入法 Windows v0.1.10", action.args[action.args.index("--title") + 1])
+        self.assertEqual(set(self.files), {Path(p).name for p in upload.args[5:]})
+        self.assertIn("--latest=true", edit.args)
+
+    def test_rejects_other_platforms_before_contacting_github(self):
+        arguments = ["publish-release.py", "--platform", "other", "--assets", str(self.directory)]
+        with patch("sys.argv", arguments), redirect_stderr(io.StringIO()), \
+                patch.object(publisher, "gh") as gh, self.assertRaises(SystemExit) as err:
+            publisher.main()
+        self.assertEqual(2, err.exception.code)
+        gh.assert_not_called()
 
 
 if __name__ == "__main__":

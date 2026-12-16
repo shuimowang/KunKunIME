@@ -94,13 +94,9 @@ impl Binding {
         }
     }
 
-    /// 这次按键是否命中本绑定。修饰键**逐个精确匹配**：不比 shift 的话，
-    /// Ctrl+Shift+W 会被当成 Ctrl+W，撞掉将来可能要用的组合。
-    ///
-    /// （`KeyEvent` 目前只带 `ctrl` 与 `shift` 两个修饰位，没有 alt/meta；
-    /// 要用 Alt 组合得先给 windui 补上。）
+    /// 只接受所声明的修饰键。AltGr 在 Windows 上可能表现为 Ctrl+Alt。
     fn matches(&self, ev: &KeyEvent) -> bool {
-        self.key == ev.key && self.ctrl == ev.ctrl && self.shift == ev.shift
+        ev.pressed && !ev.alt && !ev.meta && self.key == ev.key && self.ctrl == ev.ctrl && self.shift == ev.shift
     }
 }
 
@@ -179,6 +175,7 @@ pub fn dispatch(ev: &KeyEvent, st: &AppState) -> Outcome {
             // 展开在这里当场做，**不等焦点哨兵**：哨兵挂在 `on_update` 上，而那只在
             // 需要重排的帧才跑；焦点转移本身不保证后面还有这样一帧，于是浮层要等到
             // 下一次交互才弹出来——真机上表现为「按完 Ctrl+F 愣一秒才出结果」。
+            st.search.select_query.update(|n| *n = n.wrapping_add(1));
             st.search.reopen();
             Outcome {
                 focus_main_input: true,
@@ -229,6 +226,18 @@ mod tests {
     }
 
     /// 表里不能有两条撞在同一个组合上——后一条永远轮不到，且没有任何提示。
+    #[test]
+    fn bindings_ignore_release_and_unrelated_modifiers() {
+        for binding in BINDINGS {
+            let mut key = ev(binding.key, binding.ctrl);
+            key.shift = binding.shift;
+            assert!(binding.matches(&key));
+            assert!(!binding.matches(&KeyEvent { alt: true, ..key }));
+            assert!(!binding.matches(&KeyEvent { meta: true, ..key }));
+            assert!(!binding.matches(&KeyEvent { pressed: false, ..key }));
+        }
+    }
+
     #[test]
     fn bindings_are_unique() {
         for (i, a) in BINDINGS.iter().enumerate() {

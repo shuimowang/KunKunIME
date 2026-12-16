@@ -27,7 +27,7 @@ use windui::style::Shadow;
 
 use super::index::{JumpTarget, SearchEntry, build_index};
 use super::jump::{self, JumpRequest};
-use super::matcher::{DEFAULT_LIMIT, search};
+use super::matcher::{DEFAULT_LIMIT, SearchIndex};
 use crate::manifest::Manifest;
 
 /// 搜索框尺寸（侧栏宽 − padding_xy(8) 两侧）。
@@ -52,9 +52,10 @@ const OVERLAY_LEFT: i32 = 8;
 /// 抄一份的下场见 [`BOX_W`]。
 const SIDEBAR_W: i32 = crate::shell::NAV_W;
 const OVERLAY_TOP: i32 = 89;
-const OVERLAY_W: i32 = 320;
+const OVERLAY_W: i32 = 352;
 // Reserve the panel's padding below the search box even at the minimum window height.
 const OVERLAY_MAX_H: i32 = crate::MAIN_MIN_H - OVERLAY_TOP - 10;
+const SEARCH_HELP_H: i32 = 29;
 
 /// 结果列表里的一行。
 #[derive(Clone)]
@@ -76,7 +77,8 @@ pub struct SearchState {
     /// 选择普通设置项时，先显示目标页面再交给滚动锚点定位。
     dictionary_visible: Signal<bool>,
     /// 索引：启动构建一次，之后只读。
-    entries: Rc<Vec<SearchEntry>>,
+    index: Rc<SearchIndex>,
+    pub select_query: Signal<u64>,
     /// 运行期过滤：返回 false 的条目**此刻**不列出来（用户精简清单藏掉的）。
     ///
     /// 索引本身不折用户清单（见 `crate::user_hide`：行照建、运行期显隐），故在这一层
@@ -100,13 +102,14 @@ impl SearchState {
     /// 不能整个换成 `SearchState::new`：本结构建在 `AppState` 上、早于任何窗口，Signal 是
     /// 进程级的；在某个窗口的构建期里新建，它们就归那个窗口的作用域，窗口一关句柄即悬垂。
     pub fn reindex(&mut self, manifest: &Manifest) {
-        self.entries = Rc::new(build_index(manifest));
+        self.index = Rc::new(SearchIndex::new(build_index(manifest)));
     }
 
     pub fn new(manifest: &Manifest, dictionary_visible: Signal<bool>) -> Self {
         Self {
             dictionary_visible,
-            entries: Rc::new(build_index(manifest)),
+            index: Rc::new(SearchIndex::new(build_index(manifest))),
+            select_query: signal(0),
             filter: Rc::new(RefCell::new(None)),
             query: signal(String::new()),
             rows: signal(Vec::new()),
@@ -129,18 +132,18 @@ impl SearchState {
         let filter = self.filter.borrow().clone();
         // 有过滤器时先不截断：被隐藏的条目若占着前 N 个名额，过滤后可见结果会凭空变少。
         let limit = if filter.is_some() {
-            self.entries.len()
+            self.index.entries.len()
         } else {
             DEFAULT_LIMIT
         };
-        let hits = search(&self.entries, &q, limit);
+        let hits = self.index.search(&q, limit);
         let rows: Vec<ResultRow> = hits
             .iter()
-            .filter(|h| filter.as_ref().is_none_or(|f| f(&self.entries[h.index])))
+            .filter(|h| filter.as_ref().is_none_or(|f| f(&self.index.entries[h.index])))
             .take(DEFAULT_LIMIT)
             .enumerate()
             .map(|(idx, h)| {
-                let e = &self.entries[h.index];
+                let e = &self.index.entries[h.index];
                 ResultRow {
                     idx,
                     title: e.title.clone(),
@@ -297,6 +300,7 @@ pub fn build_search_box(
         // autofocus 的控件，全窗只此一个。副作用是打开设置窗即聚焦搜索框
         // （与 Windows 11 设置一致）。
         .autofocus()
+        .focus_select_all_when(st.select_query)
         .on_nav_key(move |_ctx, ev| match ev.key {
             Key::Up if nav_st.open.get() => {
                 nav_st.move_selection(-1);
@@ -341,7 +345,11 @@ pub fn build_search_box(
         )
         .clickable()
         .corner(4.0)
-        .on_click(move |_| clear_st.clear())
+        .tooltip("清空搜索")
+        .on_click(move |_| {
+            clear_st.clear();
+            clear_st.select_query.update(|n| *n = n.wrapping_add(1));
+        })
         // ⚠ 同前置图标那处：`align` 在 stack 里**一个值同时管两轴**，只写 End
         // 会把按钮压到右**下**角。要「贴右 + 垂直居中」必须分开给值。
         .align_xy(Align::End, Align::Center)
@@ -367,6 +375,14 @@ pub fn build_search_box(
         .height(BOX_H)
         .child(input)
         .child(icon)
+        .child(
+            Element::label("Ctrl+F")
+                .font_size(10.5)
+                .fg_role(Role::TextSubtle)
+                .align_xy(Align::End, Align::Center)
+                .margin_xy(9, 0)
+                .visible_when(move || query.with(String::is_empty)),
+        )
         .child(clear)
         .child(focus_watcher(st))
 }
@@ -473,9 +489,9 @@ pub fn build_results_overlay(
         build_result_row(row, selected, &row_st, tab, jmp)
     });
 
-    let empty_hint = Element::label("未找到匹配项")
+    let empty_hint = Element::label("没有匹配项，试试更短的关键词或拼音首字母")
         .font_size(12.0)
-        .fg_role(Role::TextDisabled)
+        .fg_role(Role::TextMuted)
         .padding_xy(12, 14)
         .visible_when(move || rows.with(Vec::is_empty));
 
@@ -494,8 +510,19 @@ pub fn build_results_overlay(
         .child(
             Element::scroll()
                 .width_match()
-                .max_height(OVERLAY_MAX_H)
+                .max_height(OVERLAY_MAX_H - SEARCH_HELP_H)
                 .child(list),
+        )
+        .child(
+            Element::row()
+                .width_match()
+                .height(SEARCH_HELP_H)
+                .cross(Align::Center)
+                .padding_xy(10, 0)
+                .child(Element::label("↑ ↓ 选择     Enter 打开     Esc 收起")
+                    .font_size(11.5)
+                    .fg_role(Role::TextMuted))
+                .visible_when(move || rows.with(|items| !items.is_empty())),
         );
 
     // 定位层：铺满根 stack、只靠内边距把面板推到搜索框正下方。自身无背景、
@@ -504,7 +531,8 @@ pub fn build_results_overlay(
         .fill()
         .padding_edges(Insets::new(OVERLAY_LEFT, OVERLAY_TOP, 0, 0))
         .child(panel)
-        .visible_when(move || open.get());
+        .visible_when(move || open.get())
+        .transition(Presence::popover().duration(95, 0));
 
     (scrim, overlay)
 }
@@ -560,9 +588,10 @@ fn build_result_row(
         .child(title_row)
         .child(
             Element::label(row.path.clone())
-                .font_size(11.0)
+                .font_size(11.5)
                 .fg_role(Role::TextMuted)
-                .max_lines(1),
+                .max_lines(1)
+                .truncate(Truncate::End),
         )
         .align(Align::Stretch)
         .clickable()

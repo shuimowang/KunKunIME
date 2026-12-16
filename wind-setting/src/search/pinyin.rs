@@ -56,48 +56,35 @@ fn table() -> &'static HashMap<char, [u8; MAX_INITIALS]> {
     })
 }
 
-/// 一个字符的候选首字母。
-///
-/// 汉字查表；非汉字（英文/数字）取其自身小写——这样「T9 键盘」这类混排标题
-/// 也能用 `t9jp` 搜到，不必给它们单开一条规则。
-fn initials_of(c: char, buf: &mut [u8; MAX_INITIALS]) -> usize {
-    if let Some(slot) = table().get(&c) {
-        *buf = *slot;
-        return if slot[1] == 0 { 1 } else { 2 };
-    }
-    if c.is_ascii_alphanumeric() {
-        buf[0] = (c as u8).to_ascii_lowercase();
-        return 1;
-    }
-    0
-}
+/// Compile each title once. A position may accept either reading of a polyphone.
+pub(super) struct Initials(Vec<[u8; MAX_INITIALS]>);
 
-/// `query` 是否与 `chars` 从 `start` 起**连续**匹配首字母。
-fn matches_at(chars: &[char], start: usize, query: &[u8]) -> bool {
-    if start + query.len() > chars.len() {
-        return false;
+impl Initials {
+    pub(super) fn new(title: &str) -> Self {
+        let readings = table();
+        Self(title.chars().map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                [(ch as u8).to_ascii_lowercase(), 0]
+            } else {
+                readings.get(&ch).copied().unwrap_or_default()
+            }
+        }).collect())
     }
-    let mut buf = [0u8; MAX_INITIALS];
-    for (j, q) in query.iter().enumerate() {
-        let n = initials_of(chars[start + j], &mut buf);
-        if n == 0 || !buf[..n].contains(q) {
-            return false;
+
+    pub(super) fn find(&self, lowercase: &str) -> Option<usize> {
+        let query = lowercase.as_bytes();
+        if query.is_empty() || !query.iter().all(u8::is_ascii_alphanumeric) {
+            return None;
         }
+        self.0.windows(query.len()).position(|window| {
+            window.iter().zip(query).all(|(choices, key)| choices.contains(key))
+        })
     }
-    true
 }
 
-/// 在 `title` 里找首字母连续匹配 `query` 的起始**字**位置。
-///
-/// 逐位比对而不是先把标题展开成所有读音组合：一个六字标题若每字两读音就是 64 条
-/// 分支，展开是没必要的开销，而逐位比对天然支持多音字。
-pub fn initials_find(title: &str, query: &str) -> Option<usize> {
-    let q: Vec<u8> = query.bytes().map(|b| b.to_ascii_lowercase()).collect();
-    if q.is_empty() || !q.iter().all(u8::is_ascii_alphanumeric) {
-        return None;
-    }
-    let chars: Vec<char> = title.chars().collect();
-    (0..chars.len()).find(|&i| matches_at(&chars, i, &q))
+#[cfg(test)]
+fn initials_find(title: &str, query: &str) -> Option<usize> {
+    Initials::new(title).find(&query.to_ascii_lowercase())
 }
 
 /// 表里是否有这个字（供守门测试与诊断用）。

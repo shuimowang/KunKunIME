@@ -14,7 +14,7 @@ use crate::manager::{
 use crate::sys::{
     GetCursorPos, GetWindowRect, HWND, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, LPARAM, LRESULT,
     LoadCursorW, POINT, RECT, ReleaseCapture, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCapture,
-    SetCursor, SetWindowPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    SetCursor, SetWindowPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_RBUTTONDOWN, WM_SETCURSOR, WPARAM, clamp_content_to_monitor,
 };
 use crate::text::dwrite::TextRenderer;
@@ -356,6 +356,9 @@ pub struct CandidateWindow {
     selected: usize,
     /// 鼠标悬停项（页内下标），-1 表示无；与 selected 独立渲染
     hover: i32,
+    /// 只淡入鼠标悬停底色，打字、翻页和键盘选中项均立即绘制。
+    #[cfg(windows)]
+    hover_started: Option<Instant>,
     page: usize,
     total_pages: usize,
     visible: bool,
@@ -527,8 +530,11 @@ impl CandidateWindow {
             engage_at: None,
             pending_raw: -1,
             engage_delay_ms: 60,
+            leave_armed: false,
+            wheel_delta: 0,
             hwnd: window.hwnd(),
             dragging: false,
+            drag_started: false,
             pressed: None,
             drag_anchor: (0, 0),
             drag_origin: (0, 0),
@@ -557,6 +563,8 @@ impl CandidateWindow {
             mode_label: String::new(),
             selected: 0,
             hover: -1,
+            #[cfg(windows)]
+            hover_started: None,
             page: 1,
             total_pages: 1,
             visible: false,
@@ -782,9 +790,10 @@ impl CandidateWindow {
             .skin_geom
             .as_ref()
             .map_or_else(Vec::new, |g| g.click_rects());
-        // 换帧重绘时内容没变，悬停去重基线保持原样。
+        // 普通重绘采用协调器实际画出的值。直接清为 -1 会把接下来的离开吞掉，
+        // 还会让鼠标在同一个格子里每动一次就多发一个 Hover。
         if !self.anim_repaint {
-            m.last_hover = -1;
+            m.last_hover = self.hover;
         }
     }
 
@@ -1249,13 +1258,43 @@ impl CandidateWindow {
         page: usize,
         total_pages: usize,
     ) {
+        let page = page.max(1);
+        let input_changed = self.preedit != preedit || self.mode_label != mode_label;
+        let mut m = self.mouse.borrow_mut();
+        if input_changed {
+            m.wheel_delta = 0;
+        }
+        // 按下和松开之间可能打了新字、翻了页，或异步候选刚好换了同一个格子的词。
+        // 只有目标本身发生变化才取消，悬停重绘不能打断一次正常点击。
+        if let Some(tag) = m.pressed
+            && (input_changed || self.page != page || different_candidate(tag, &self.candidates, &candidates))
+        {
+            m.pressed = None;
+        }
+        let target_changed = input_changed
+            || self.page != page
+            || different_candidate(m.pending_raw, &self.candidates, &candidates);
+        if target_changed {
+            m.deferred = None;
+            m.engage_at = None;
+            m.pending_raw = -1;
+        }
+        #[cfg(windows)]
+        {
+            if target_changed || !self.visible || !self.anim_allowed || hover < 0 || hover as usize == selected {
+                self.hover_started = None;
+            } else if hover != self.hover && m.engaged && m.pending_raw == hover {
+                self.hover_started = Some(Instant::now());
+            }
+        }
+        drop(m);
         self.preedit = preedit.to_string();
         self.preedit_caret = Self::clamp_caret(preedit, preedit_caret);
         self.mode_label = mode_label.to_string();
         self.candidates = candidates;
         self.selected = selected;
         self.hover = hover;
-        self.page = page.max(1);
+        self.page = page;
         self.total_pages = total_pages.max(1);
     }
 
@@ -1802,7 +1841,8 @@ impl CandidateWindow {
                 .set_base_size(self.base_font_logical * new_scale);
         }
 
-        let mut frame = self.layout_frame(Instant::now(), true);
+        let now = Instant::now();
+        let mut frame = self.layout_frame(now, true);
         let (ml, mt, mr, mb) = frame.margins;
         let (content_w, content_h) = (frame.content_w, frame.content_h);
         let (width, height) = frame.size();
@@ -1894,6 +1934,19 @@ impl CandidateWindow {
 
         self.sync_hits(&frame);
 
+        if let Some(start) = self.hover_started {
+            let elapsed = now.saturating_duration_since(start);
+            if self.anim_allowed && elapsed < HOVER_FADE
+                && fade_hover_background(&mut frame.root, self.hover, elapsed)
+            {
+                // 与既有皮肤轨道共用下一次唤醒，取两者中较早的一帧。
+                let at = (now + Duration::from_millis(16)).min(start + HOVER_FADE);
+                let next = at.saturating_duration_since(self.anim_start);
+                self.scene.anim_next = Some(self.scene.anim_next.map_or(next, |scheduled| next.min(scheduled)));
+            } else {
+                self.hover_started = None;
+            }
+        }
         let mut buf = vec![0u8; (width * height * 4) as usize];
         // 穿透装饰：本地窗口路径（show，穿透窗口建得出来时）与能画穿透层的 DLL host-render
         // （render_host_frame）拆到独立的穿透窗口；其余照旧画进主缓冲（按 block 处理）。
@@ -2560,6 +2613,10 @@ impl CandidateWindow {
             self.skin_event(wind_theme::skin::DecorEvent::Hide, None);
         }
         self.skin_input_prev = None;
+        #[cfg(windows)]
+        {
+            self.hover_started = None;
+        }
         self.visible = false;
         self.scene.anim_next = None;
         self.anim_due = false;
@@ -2731,6 +2788,23 @@ impl CandidateWindow {
     }
 }
 
+#[cfg(any(windows, test))]
+const HOVER_FADE: Duration = Duration::from_millis(96);
+
+/// 只改命中节点的底色透明度。每次重绘都从主题原色出发，绝不把旧字形混进新候选。
+#[cfg(any(windows, test))]
+fn fade_hover_background(view: &mut crate::view::View, tag: i32, elapsed: Duration) -> bool {
+    if view.tag == tag {
+        if let Some(bg) = &mut view.bg {
+            let remaining = 1.0 - (elapsed.as_secs_f32() / HOVER_FADE.as_secs_f32()).min(1.0);
+            bg[3] = (f32::from(bg[3]) * (1.0 - 0.6 * remaining * remaining)).round() as u8;
+            return true;
+        }
+        return false;
+    }
+    view.children.iter_mut().any(|child| fade_hover_background(child, tag, elapsed))
+}
+
 /// 候选窗鼠标处理器：命中候选→选词，悬停→高亮，滚轮→翻页。
 /// 命中矩形为窗口本地坐标（绘制于 0,0），与 WM_* 的 client 坐标一致。
 pub struct CandidateMouse {
@@ -2760,10 +2834,16 @@ pub struct CandidateMouse {
     pending_raw: i32,
     /// 悬停激活延迟（毫秒）。来自 ui.tooltip.delay；默认 60。
     engage_delay_ms: u64,
+    /// Windows 在收到一次离开消息后会自动取消订阅。
+    leave_armed: bool,
+    /// 高精度滚轮/触摸板一次消息未必够一格。
+    wheel_delta: i32,
     /// 本窗口句柄（拖动时 SetCapture / SetWindowPos 用）
     hwnd: HWND,
     /// 是否正在拖动（左键按在空白区并保持）
     dragging: bool,
+    /// 过系统拖动阈值后才固定位置，点空白和轻微抖动仍然跟随文字。
+    drag_started: bool,
     /// 左键按下时命中的候选 / 翻页键（松开时仍在同一项才动作，见 [`click_on_release`]）。
     pressed: Option<i32>,
     /// 拖动起点：光标屏幕坐标
@@ -2949,6 +3029,57 @@ impl TipHold {
 }
 
 impl CandidateMouse {
+    #[cfg(windows)]
+    fn track_leave(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+        };
+        if self.leave_armed || self.hwnd.0.is_null() {
+            return;
+        }
+        let mut request = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.hwnd,
+            dwHoverTime: 0,
+        };
+        self.leave_armed = unsafe { TrackMouseEvent(&mut request) }.is_ok();
+    }
+
+    fn leave(&mut self, now: Instant) {
+        self.leave_armed = false;
+        self.wheel_delta = 0;
+        self.last_pos = None;
+        self.pending_raw = -1;
+        self.engage_at = None;
+        self.deferred = None;
+        if !self.engaged || self.last_hover < 0 {
+            return;
+        }
+        // 允许从候选移入它的提示气泡。没有气泡时立即撤掉悬停底色。
+        if let HoverMove::Defer(delay) = hover_move(self.last_hover, -1, self.tip_for.get()) {
+            self.deferred = Some(now + delay);
+        } else {
+            self.last_hover = -1;
+            let _ = self.events.send(UiEvent::Hover(-1));
+        }
+    }
+
+    fn wheel(&mut self, delta: i16) {
+        const NOTCH: i32 = 120;
+        if self.dragging || self.pressed.is_some() || self.tip_hold.blocks_gate() {
+            self.wheel_delta = 0;
+            return;
+        }
+        self.wheel_delta += i32::from(delta);
+        let notches = self.wheel_delta / NOTCH;
+        self.wheel_delta %= NOTCH;
+        // 保留合并到一个消息的多格滚动，异常大值设上限，避免淹没输入事件。
+        for _ in 0..notches.abs().min(5) {
+            let _ = self.events.send(UiEvent::Page(-notches.signum()));
+        }
+    }
+
     /// 激活闸门的到期时刻；已激活或未武装时为 `None`。
     ///
     /// 已激活后返回 `None` 与 [`Self::flush`] 的首行早退同源：那之后悬停由 `on_message`
@@ -3034,8 +3165,11 @@ impl CandidateMouse {
     /// 空白处 → 功能主菜单（光标处向下弹）。`WM_RBUTTONDOWN` 与菜单外右键合成共用。
     fn right_click(&mut self, x: f32, y: f32, (sx, sy): (i32, i32)) {
         let i = self.hit(x, y);
+        if (wind_ui_types::GRID_TAB_TAG_BASE..=TAG_PAGE_NEXT).contains(&i) {
+            return;
+        }
         self.hold_tooltip(Instant::now());
-        if i >= 0 && i != wind_ui_types::CANDIDATE_SETTINGS {
+        if (0..TAG_PAGE_PREV).contains(&i) {
             let _ = self.events.send(UiEvent::RequestCandidateMenu {
                 page_local: i as usize,
                 x: sx,
@@ -3056,6 +3190,8 @@ impl CandidateMouse {
     /// - [`CandidateWindow::hide`]：清掉闸门与残留悬停，使下一轮从未激活态起步。它顺带采的
     ///   那次基线到下次显示时多半已经过时（用户在这期间移动了鼠标），**不能当作基线的来源**。
     fn reset_hover(&mut self) {
+        self.leave_armed = false;
+        self.wheel_delta = 0;
         self.deferred = None;
         self.last_pos = None;
         self.last_hover = -1;
@@ -3098,10 +3234,20 @@ impl CandidateMouse {
 
     /// 清除拖动落定位置：下次显示恢复跟随光标自动定位。
     fn reset_drag(&mut self) {
+        #[cfg(windows)]
+        if !self.hwnd.0.is_null()
+            && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() } == self.hwnd
+        {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         self.dragging = false;
+        self.drag_started = false;
         self.drag_pin = None;
         self.pressed = None;
         self.decor_press = None;
+        self.double_click.reset();
     }
 
     fn hit(&self, x: f32, y: f32) -> i32 {
@@ -3164,6 +3310,16 @@ fn click_on_release(pressed: Option<i32>, hit: i32) -> Option<i32> {
     pressed.filter(|&p| p == hit)
 }
 
+fn different_candidate(tag: i32, before: &[CandidateItem], after: &[CandidateItem]) -> bool {
+    if !(0..wind_ui_types::GRID_TAB_TAG_BASE).contains(&tag) {
+        return false;
+    }
+    match (before.get(tag as usize), after.get(tag as usize)) {
+        (Some(a), Some(b)) => a.text != b.text || a.code != b.code,
+        _ => true,
+    }
+}
+
 fn candidate_click_event(tag: i32) -> UiEvent {
     match tag {
         wind_ui_types::CANDIDATE_SETTINGS => UiEvent::Toolbar(wind_ui_types::ToolbarAction::OpenSettings),
@@ -3222,6 +3378,7 @@ impl WindowMouse for CandidateMouse {
                         self.drag_anchor = (p.x, p.y);
                         self.drag_origin = self.window_origin().unwrap_or((p.x, p.y));
                         self.dragging = true;
+                        self.drag_started = false;
                         // 按在 drag 装饰上：没挪过拖动阈值就松开算点它一下。
                         self.press_decor(x, y, (p.x, p.y));
                         unsafe {
@@ -3234,6 +3391,7 @@ impl WindowMouse for CandidateMouse {
             WM_LBUTTONUP => {
                 if self.dragging {
                     self.dragging = false;
+                    let moved = std::mem::take(&mut self.drag_started);
                     unsafe {
                         let _ = ReleaseCapture();
                     }
@@ -3244,7 +3402,7 @@ impl WindowMouse for CandidateMouse {
                     // 双击判定：只收「按下到松开窗口没挪」的空白处单击——拖过一下的不算，
                     // 否则拖完紧跟一次点击也会截图。候选项 / 翻页键走下面的 else，不经这里。
                     let (interval, slop) = crate::double_click::system_thresholds();
-                    if !on_decor && self.window_origin() == Some(self.drag_origin) {
+                    if !on_decor && !moved && self.window_origin() == Some(self.drag_origin) {
                         let mut p = POINT::default();
                         unsafe {
                             let _ = GetCursorPos(&mut p);
@@ -3257,7 +3415,7 @@ impl WindowMouse for CandidateMouse {
                         self.double_click.reset();
                     }
                     // 以真实窗口位置落定，避免累积误差
-                    if let Some(pos) = self.window_origin() {
+                    if moved && let Some(pos) = self.window_origin() {
                         self.drag_pin = Some(pos);
                         self.drag_pin_margin = (self.margin.0, self.margin.1);
                         // 上报**内容左上**（窗口左上 + 阴影扩边）：固定位置模式下协调器把它
@@ -3272,9 +3430,7 @@ impl WindowMouse for CandidateMouse {
                 } else {
                     // 候选 / 翻页键的点击在松开时生效（同 macOS `CandidateContentView.mouseUp`、
                     // Linux `ClickGate`）：按下就选的话，上屏、收起候选窗在松开前就做完了。
-                    // 按下后移出该项再松开 = 放弃。抓取无条件放：按住期间候选窗收起时
-                    // `pressed` 已被 `reset_drag` 清掉，抓取却还在，不放的话下一次点击会落到
-                    // 隐藏的候选窗上。
+                    // 按下后移出该项或内容被替换时松开，都只释放捕获。
                     unsafe {
                         let _ = ReleaseCapture();
                     }
@@ -3290,6 +3446,13 @@ impl WindowMouse for CandidateMouse {
                 let mut p = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut p);
+                }
+                if !self.drag_started {
+                    if within_drag_threshold(self.drag_anchor, (p.x, p.y), crate::double_click::drag_threshold()) {
+                        return Some(LRESULT(0));
+                    }
+                    self.drag_started = true;
+                    self.decor_press = None;
                 }
                 let nx = self.drag_origin.0 + (p.x - self.drag_anchor.0);
                 let ny = self.drag_origin.1 + (p.y - self.drag_anchor.1);
@@ -3326,6 +3489,8 @@ impl WindowMouse for CandidateMouse {
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE => {
+                #[cfg(windows)]
+                self.track_leave();
                 // 物理移动门控：内容变化（打字换候选/窗口刷新）也会产生 WM_MOUSEMOVE，
                 // 但此时物理光标屏幕坐标不变 → 忽略，避免静止鼠标下方候选变化引起闪烁。
                 let (sx, sy) = unsafe {
@@ -3395,6 +3560,10 @@ impl WindowMouse for CandidateMouse {
                 }
                 Some(LRESULT(0))
             }
+            WM_MOUSELEAVE => {
+                self.leave(Instant::now());
+                Some(LRESULT(0))
+            }
             WM_RBUTTONDOWN => {
                 // 菜单开着时这次右键由菜单轮询那一路合成（`CandidateWindow::menu_outside_press`），
                 // 两路都认会请求两遍菜单。「等菜单」阶段同理：已有一个请求在路上——合成那一路
@@ -3415,18 +3584,25 @@ impl WindowMouse for CandidateMouse {
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
-                // 高 16 位为有符号滚动量：上滚(>0)→上一页，下滚(<0)→下一页
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-                let dir = if delta > 0 { -1 } else { 1 };
-                let _ = self.events.send(UiEvent::Page(dir));
+                #[cfg(windows)]
+                self.track_leave();
+                self.wheel((wparam.0 >> 16) as i16);
                 Some(LRESULT(0))
             }
             WM_SETCURSOR => {
                 unsafe {
-                    let cur = if self.dragging {
-                        IDC_SIZEALL
+                    let cur = if self.drag_started { IDC_SIZEALL } else { IDC_ARROW };
+                    #[cfg(windows)]
+                    let cur = if !self.dragging && let Some((wx, wy)) = self.window_origin() {
+                        let (sx, sy) = cursor_pos();
+                        let (x, y) = ((sx - wx) as f32, (sy - wy) as f32);
+                        if self.hit(x, y) >= 0 || self.decor_at(x, y).is_some() {
+                            windows::Win32::UI::WindowsAndMessaging::IDC_HAND
+                        } else {
+                            cur
+                        }
                     } else {
-                        IDC_ARROW
+                        cur
                     };
                     if let Ok(c) = LoadCursorW(None, cur) {
                         SetCursor(c);
@@ -6572,8 +6748,11 @@ mod tip_hold_tests {
             engage_at: None,
             pending_raw: -1,
             engage_delay_ms: delay_ms,
+            leave_armed: false,
+            wheel_delta: 0,
             hwnd: HWND::default(),
             dragging: false,
+            drag_started: false,
             pressed: None,
             drag_anchor: (0, 0),
             drag_origin: (0, 0),
@@ -6681,6 +6860,84 @@ mod tip_hold_tests {
         m.flush(later(), -1);
         assert_eq!(hovers(&rx), vec![0]);
         (m, rx)
+    }
+
+    #[test]
+    fn wheel_uses_complete_notches_and_discards_residue_on_leave() {
+        let (mut m, rx) = mouse(DELAY);
+        let wheel = |m: &mut CandidateMouse, delta: i16| {
+            m.on_message(HWND::default(), WM_MOUSEWHEEL, WPARAM((delta as u16 as usize) << 16), lp(5, 5));
+        };
+        for delta in [0, 60, 30, -30] {
+            wheel(&mut m, delta);
+        }
+        assert!(rx.try_recv().is_err());
+        wheel(&mut m, 60);
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Page(-1))));
+        wheel(&mut m, -300);
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Page(1))));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Page(1))));
+        m.leave(Instant::now());
+        wheel(&mut m, -60);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn leaving_cancels_queued_hover_but_allows_travel_to_a_visible_tip() {
+        let (mut m, rx) = mouse(DELAY);
+        real_move(&mut m, 5);
+        m.on_message(HWND::default(), WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+        m.flush(later(), -1);
+        assert!(hovers(&rx).is_empty());
+
+        let (mut m, rx) = engaged_on_first(0);
+        m.tip_for.set(0);
+        m.leave(Instant::now());
+        m.resolve_deferred(later(), true);
+        assert!(hovers(&rx).is_empty());
+        m.tip_for.set(-1);
+        m.leave(Instant::now());
+        assert_eq!(hovers(&rx), vec![-1]);
+    }
+
+    #[test]
+    fn page_controls_never_request_a_word_menu() {
+        let (mut m, rx) = mouse(DELAY);
+        for tag in [TAG_PAGE_PREV, TAG_PAGE_NEXT, wind_ui_types::GRID_TAB_TAG_BASE] {
+            m.hit_rects[0].0 = tag;
+            right_click(&mut m, 5);
+        }
+        assert_eq!(menu_requests(&rx), 0);
+        assert!(!m.tip_hold.active());
+    }
+
+    #[test]
+    fn replacing_the_pressed_candidate_cancels_selection_but_hover_redraw_keeps_it() {
+        let (mut w, rx) = window();
+        w.mouse.borrow_mut().pressed = Some(0);
+        w.update("", 0, "", w.candidates.clone(), 0, 1, 1, 1);
+        assert_eq!(w.mouse.borrow().pressed, Some(0));
+        let mut reordered = w.candidates.clone();
+        reordered.swap(0, 1);
+        w.update("", 0, "", reordered, 0, -1, 1, 1);
+        w.mouse.borrow_mut().on_message(HWND::default(), WM_LBUTTONUP, WPARAM(0), lp(5, 5));
+        assert!(selects(&rx).is_empty());
+    }
+
+    #[test]
+    fn hover_fade_only_changes_the_hovered_items_background() {
+        let frame = |elapsed| {
+            let mut root = View::container(Layout::Row)
+                .child(View::leaf("你", [0, 0, 0, 255]).tag(0).bg([24, 94, 207, 255]))
+                .child(View::leaf("拟", [0, 0, 0, 255]).tag(1).bg([63, 81, 101, 150]));
+            assert!(fade_hover_background(&mut root, 1, elapsed));
+            assert_eq!(root.children[0].bg, Some([24, 94, 207, 255]));
+            root.children[1].bg.unwrap()
+        };
+        let start = frame(Duration::ZERO);
+        let middle = frame(HOVER_FADE / 2);
+        assert!(start[3] > 0 && start[3] < middle[3] && middle[3] < 150);
+        assert_eq!(frame(HOVER_FADE), [63, 81, 101, 150]);
     }
 
     /// 右键时激活延迟还没到期：到期后不能再发 Hover——那正是「气泡在菜单弹出后冒出来、

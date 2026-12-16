@@ -8,11 +8,12 @@
 //!   沿 HSL 亮度往深调。白底卡片上当文字用时对比度与压白字相同，一并满足。
 //! - **暗档**：强调色既当深色卡片上的文字 / 图标（与卡片底对比 ≥ 4.5），又当按钮底压白字
 //!   （≥ [`DARK_WHITE_MIN`]）。两条约束在相对亮度约 0.22–0.30 之间同时成立，任何色相都能
-//!   沿亮度调进去，所以前景始终是白字，与设置窗暗色默认配色（蓝底白字）一致。
+//!   沿亮度调进去，所以跟随输入法时前景始终是白字。设置窗自带的暗色方案单独配深色字，
+//!   三种按钮状态均要求 4.5:1，不经过本模块的白字修正。
 //!   悬停照 windui 0.29 暗档的习惯**变亮**，但压白字同样不能低于 3:1；区间上沿的颜色没有
 //!   变亮的余地，故基色再往区间下沿挪，直到悬停与基色拉开 [`HOVER_MIN_DELTA_E`]（或已贴下沿）。
 //! - **近灰**（饱和度 < [`MIN_SATURATION`]）：主题本意就是中性色，硬套会让整个界面没有
-//!   强调层次，回落设置窗默认蓝。
+//!   强调层次，回落设置窗默认配色。
 //!
 //! 取色源是 core `theme.accent`：每档优先 `accentText`（作者按该档底色调过可读性），没有再
 //! 用 `accent`。
@@ -39,7 +40,7 @@ const ACTIVE_DARKEN: f32 = 0.23;
 const DARK_HOVER_LIGHTEN: f32 = 0.14;
 /// 暗档按下的 HSL 亮度收缩比例（l × 0.90，同 windui 0.29 暗档 blue-600 → 700）。
 const DARK_ACTIVE_DARKEN: f32 = 0.10;
-/// 暗档悬停与基色的最小色差（CIELAB ΔE76）。约 2.3 刚可察觉；只夹 3:1 不挪基色时默认蓝仅
+/// 暗档悬停与基色的最小色差（CIELAB ΔE76）。约 2.3 刚可察觉；只夹 3:1 不挪基色时旧版蓝仅
 /// 3.9，按钮还带淡入动画，实际看不出悬停。取 7：约三倍可察觉阈，接近 0.28 手调值（9.8）。
 const HOVER_MIN_DELTA_E: f32 = 7.0;
 /// 暗档为悬停腾余量时基色每步下挪的 HSL 亮度。
@@ -138,8 +139,7 @@ pub fn derive(raw: Color, dark: bool) -> Derived {
             on_accent: Color::WHITE,
         }
     } else {
-        // 亮档悬停 / 按下一律加深（同 windui 0.29 亮档：blue-600 → 700 → 800；默认蓝上约
-        // −5.6 / −12.8 个百分点）。
+        // 亮档与设置窗默认色使用相同的悬停 / 按下加深比例。
         AccentSet {
             accent: at(l2),
             hover: from_hsl(h, s, l2 * (1.0 - HOVER_DARKEN)),
@@ -190,7 +190,7 @@ impl ThemeAccent {
 /// 设置窗主题色来源（`wind_setting.toml` 的 `ui.accent`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccentMode {
-    /// 设置窗自带的蓝。
+    /// 设置窗自带的强调色。
     Default,
     /// 跟随输入法主题。
     Ime,
@@ -393,8 +393,8 @@ mod tests {
                 "#{c:06X} 已达标，不该被改"
             );
         }
-        // 暗档：紫 #A78BFA 卡片上 5.8、压白字 2.7 不够；设置窗暗色默认蓝是 derive 的不动点。
-        let dark = crate::theme_def::dark_theme().palette.accent;
+        // 选一个同时满足深色卡片、白字和悬停色差的输入色，不依赖设置窗的默认色。
+        let dark = Color::hex(0x5487F5);
         assert!(matches!(derive(dark, true), Derived::AsIs(s) if s.accent == dark));
     }
 
@@ -442,19 +442,38 @@ mod tests {
         }
     }
 
-    /// 悬停 / 按下阶差与 `theme_def` 的两套默认值对得上（每通道误差 ≤ 2，只容 HSL 往返取整）。
+    /// 亮色默认方案和跟随输入法共用加深比例及白色前景。
     #[test]
     fn hover_and_active_steps_match_default_palette() {
-        let close = |a: Color, b: Color| {
-            let d = |x: u8, y: u8| (x as i32 - y as i32).abs();
-            d(a.r, b.r).max(d(a.g, b.g)).max(d(a.b, b.b)) <= 2
+        let p = crate::theme_def::light_theme().palette;
+        let s = set_of(derive(p.accent, false));
+        assert_eq!(s.accent, p.accent);
+        assert_eq!(s.hover, p.accent_hover);
+        assert_eq!(s.active, p.accent_active);
+        assert_eq!(s.on_accent, p.on_accent);
+    }
+
+    #[test]
+    fn default_dark_palette_and_followed_accent_use_their_own_foreground() {
+        let p = crate::theme_def::dark_theme().palette;
+        assert_eq!(p.on_accent, Color::hex(0x17132D));
+        assert!(luminance(p.accent_hover) > luminance(p.accent));
+        assert!(luminance(p.accent_active) < luminance(p.accent));
+        assert!(delta_e(p.accent, p.accent_hover) >= HOVER_MIN_DELTA_E);
+        assert!(delta_e(p.accent, p.accent_active) >= HOVER_MIN_DELTA_E);
+        for fill in [p.accent, p.accent_hover, p.accent_active] {
+            assert!(contrast(fill, p.on_accent) >= MIN_CONTRAST);
+            assert!(contrast(fill, p.surface) >= MIN_CONTRAST);
+        }
+
+        // 同一浅紫作为输入法主题色时，仍需适配跟随模式的白字。
+        let Derived::Adjusted(s) = derive(p.accent, true) else {
+            panic!("跟随模式须把浅紫调深，确保白字可读");
         };
-        for dark in [false, true] {
-            let p = crate::theme_def::theme_for(dark).palette;
-            let s = set_of(derive(p.accent, dark));
-            assert_eq!(s.accent, p.accent);
-            assert!(close(s.hover, p.accent_hover), "{dark}: {:?}", s.hover);
-            assert!(close(s.active, p.accent_active), "{dark}: {:?}", s.active);
+        assert_eq!(s.on_accent, Color::WHITE);
+        assert!(contrast(s.accent, p.surface) >= MIN_CONTRAST);
+        for fill in [s.accent, s.hover, s.active] {
+            assert!(contrast(fill, s.on_accent) >= DARK_WHITE_MIN);
         }
     }
 
@@ -523,11 +542,9 @@ mod tests {
                 delta_e(s.accent, s.hover)
             );
         }
-        // 默认暗档蓝本身必须拉得开，不能靠「贴下沿」豁免；它就是 0.28 默认蓝 #5B8CF5 按本规则
-        // 下挪的结果——下限被放宽时旧蓝不再需要挪，这里会红。
-        let p = crate::theme_def::dark_theme().palette;
-        assert!(delta_e(p.accent, p.accent_hover) >= HOVER_MIN_DELTA_E);
-        assert_eq!(set_of(derive(Color::hex(0x5B8CF5), true)).accent, p.accent);
+        // 这个输入色有足够余量，不能走「贴下沿」豁免。
+        let blue = set_of(derive(Color::hex(0x5B8CF5), true));
+        assert!(delta_e(blue.accent, blue.hover) >= HOVER_MIN_DELTA_E);
     }
 
     /// 近黑的强调色（HSL 亮度约 5%）悬停与按下仍分得开：减定值会把两态都夹到纯黑。

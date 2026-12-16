@@ -251,6 +251,8 @@ struct TooltipMouse {
     visible: Rc<Cell<bool>>,
     /// 「屏幕点处最上层是不是这个窗口」，默认 [`crate::window::window_at`]；测试换桩。
     window_at: fn(HWND, i32, i32) -> bool,
+    /// 鼠标屏幕坐标。测试与窗口命中一起注入，不依赖桌面上真实光标的位置。
+    cursor_pos: fn() -> Option<(i32, i32)>,
     /// 连续伪离开次数（见 [`MAX_SPURIOUS_LEAVES`]），真实 `WM_MOUSEMOVE` / 菜单关闭留下 /
     /// 隐藏时清零。
     spurious: u8,
@@ -264,11 +266,7 @@ struct TooltipMouse {
 impl TooltipMouse {
     /// 光标此刻是否在气泡上（问系统，不看 `mouse_over`）。
     fn cursor_on_tip(&self) -> bool {
-        let mut p = POINT::default();
-        if unsafe { GetCursorPos(&mut p) }.is_err() {
-            return false;
-        }
-        (self.window_at)(self.hwnd, p.x, p.y)
+        (self.cursor_pos)().is_some_and(|(x, y)| (self.window_at)(self.hwnd, x, y))
     }
 
     /// 是否有菜单请求在途（发出后协调器尚未回应，且未超时）。
@@ -310,16 +308,10 @@ impl TooltipMouse {
         self.arm_leave();
     }
 
-    /// 光标此刻是否在气泡所属的候选行上。
-    fn cursor_on_anchor(&self) -> bool {
-        let Some((l, t, r, b)) = self.anchor else {
-            return false;
-        };
-        let mut p = POINT::default();
-        if unsafe { GetCursorPos(&mut p) }.is_err() {
-            return false;
-        }
-        p.x >= l && p.x < r && p.y >= t && p.y < b
+    /// 气泡所属的候选行是左闭右开、上闭下开的屏幕矩形。
+    fn anchor_contains(&self, (x, y): (i32, i32)) -> bool {
+        self.anchor
+            .is_some_and(|(l, t, r, b)| x >= l && x < r && y >= t && y < b)
     }
 
     /// 启动复查定时器（`ms` 后到期，见 [`RECHECK_MS`] / [`LEAVE_GRACE_MS`]）。
@@ -438,10 +430,12 @@ impl WindowMouse for TooltipMouse {
                     return Some(LRESULT(0));
                 }
                 self.cancel_recheck();
+                // 在气泡与候选行间快速移动时，两次命中判断必须用同一时刻的坐标。
+                let cursor = (self.cursor_pos)();
                 let event = MenuEvent::Recheck {
                     suppress: self.suppress_hide.get(),
-                    on_tip: self.cursor_on_tip(),
-                    on_anchor: self.cursor_on_anchor(),
+                    on_tip: cursor.is_some_and(|(x, y)| (self.window_at)(self.hwnd, x, y)),
+                    on_anchor: cursor.is_some_and(|p| self.anchor_contains(p)),
                 };
                 let step = menu_step(event);
                 tracing::info!(
@@ -468,11 +462,7 @@ impl WindowMouse for TooltipMouse {
                     return None;
                 }
                 self.suppress_hide.set(true);
-                let (sx, sy) = unsafe {
-                    let mut p = POINT::default();
-                    let _ = GetCursorPos(&mut p);
-                    (p.x, p.y)
-                };
+                let (sx, sy) = (self.cursor_pos)().unwrap_or_default();
                 self.request_menu((sx, sy), client_point(lparam));
                 None
             }
@@ -547,6 +537,10 @@ impl Tooltip {
             requested_at: Cell::new(None),
             visible: visible.clone(),
             window_at: crate::window::window_at,
+            cursor_pos: || {
+                let mut p = POINT::default();
+                unsafe { GetCursorPos(&mut p) }.ok().map(|_| (p.x, p.y))
+            },
             spurious: 0,
             recheck_pending: false,
             anchor: None,
@@ -1399,11 +1393,8 @@ mod tests {
     fn tooltip_with_rx(on_tip: bool) -> (Tooltip, std::sync::mpsc::Receiver<UiEvent>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let t = Tooltip::new(tx).expect("mock 气泡");
-        t.mouse.borrow_mut().window_at = if on_tip {
-            |_, _, _| true
-        } else {
-            |_, _, _| false
-        };
+        t.mouse.borrow_mut().cursor_pos = || Some((0, 0));
+        t.stub_on_tip(on_tip);
         (t, rx)
     }
 
@@ -1788,19 +1779,34 @@ mod tests {
     }
 
     /// 从气泡移回它所属的候选行（穿过空隙）：宽限到期时光标在候选行上 → 气泡留下，不挂
-    /// 跟踪（此后去留跟着候选悬停走）。mock 光标恒在 (0,0)。
+    /// 跟踪（此后去留跟着候选悬停走）。覆盖左侧副屏的负坐标与矩形左上边界。
     #[test]
     fn grace_expiry_on_anchor_keeps_tip() {
         let (mut t, _rx) = tooltip_with_rx(false);
         t.visible.set(true);
-        t.set_anchor((-5, -5, 5, 5));
+        t.set_anchor((-120, 40, -20, 65));
         t.mouse_over.set(true);
         mouse_leave(&t);
+        t.mouse.borrow_mut().cursor_pos = || Some((-120, 40));
         recheck_fires(&t);
         assert!(t.shown(), "回到候选行：气泡留下");
         assert!(_rx.try_recv().is_err(), "回到候选行不清悬停");
         let m = t.mouse.borrow();
         assert!(!t.mouse_over.get() && !m.tracking && !m.recheck_pending);
+    }
+
+    #[test]
+    fn grace_expiry_at_anchor_right_edge_hides_tip() {
+        let (mut t, rx) = tooltip_with_rx(false);
+        t.visible.set(true);
+        t.set_anchor((-120, 40, -20, 65));
+        t.mouse_over.set(true);
+        mouse_leave(&t);
+        t.mouse.borrow_mut().cursor_pos = || Some((-20, 40));
+        recheck_fires(&t);
+        assert!(!t.shown());
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Hover(-1))));
+        assert!(!t.mouse.borrow().recheck_pending);
     }
 
     /// 宽限期内候选侧决定换走（悬停变了 → `hide()`）：当场隐藏并撤掉宽限。

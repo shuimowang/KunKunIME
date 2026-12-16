@@ -669,11 +669,6 @@ fn completion_penalized(weight: i32, extra: u32) -> i32 {
     ((weight as f64) * scale).round().max(1.0) as i32
 }
 
-/// 前缀补全的取数上限（见 convert 中 `completion_limit` 处的完整说明）。
-///
-/// 取 1000 是 `push_unique` 的 O(n²) 查重与「单字母可持续翻页」之间的平衡点：
-/// 实测 1000 条约 3.5ms，5000 条则达 54ms。1000 条按每页 9 项可翻 110 页，
-/// 远超实用范围；该上限只约束**补全**，精确匹配候选不受影响。
 /// 剥除手动分隔符 `'` 后的前 `n` 个字节，对应原始输入里的字节长度（不含紧随的分隔符）。
 fn raw_len_for_stripped(input: &str, n: usize) -> usize {
     let mut seen = 0usize;
@@ -689,7 +684,38 @@ fn raw_len_for_stripped(input: &str, n: usize) -> usize {
     input.len()
 }
 
+/// 限制补全取数和后续排序的开销，每页 9 项仍可翻 110 页。精确匹配不受影响。
 const MAX_COMPLETION_CANDIDATES: usize = 1000;
+
+/// 大批补全按原顺序决定每条是否入选。表只在这次扫描内借用文本，不复制字符串，
+/// 也不会跨越组句的 insert(0) 或后续 retain。保留原下标供近距离上浮名额使用。
+/// 小批量返回 None，沿用逐条比较，避免给短列表分配哈希表。
+fn completion_dedup<'a>(
+    existing: &'a [Candidate],
+    texts: impl ExactSizeIterator<Item = &'a str>,
+    admit: Option<&crate::engine::AdmitFn>,
+) -> Option<Vec<bool>> {
+    if texts.len() <= 8 || existing.len() + texts.len() <= 32 {
+        return None;
+    }
+    let mut seen = HashSet::with_capacity(existing.len() + texts.len());
+    seen.extend(existing.iter().map(|c| c.text.as_str()));
+    Some(
+        texts
+            .map(|text| {
+                if text.is_empty() || !seen.insert(text) {
+                    return false;
+                }
+                // 拒收的词不能占位，也不能影响后续同文词的准入调用顺序。
+                if admit.is_some_and(|f| !f(text)) {
+                    seen.remove(text);
+                    return false;
+                }
+                true
+            })
+            .collect(),
+    )
+}
 
 /// 查 `AbbrevSection` 时的取码上限。纯简拼（step 5 / 回退①）与混合简拼（step 5b / 回退②）
 /// **共用同一个值**——两条路径查的是同一张表、同一个键。
@@ -822,8 +848,7 @@ impl Default for AbbrevFallbackConfig {
 /// 全拼降级支路（双拼下按全拼解释击键）的召回条数上限，精确 + 子短语 + 前缀补全合计。
 ///
 /// 远小于主路径的 `completion_limit`（30 ~ [`MAX_COMPLETION_CANDIDATES`]）是刻意的：本支路
-/// 服务「偶尔来用一下的人」，产出恒沉在双拼候选之后，堆再多也只是把翻页拉长；而候选查重
-/// 是 O(n²) 线性扫描（见 step4 注释的实测：5000 条 54.5ms），支路不该往这个瓶颈上加码。
+/// 服务「偶尔来用一下的人」，产出恒沉在双拼候选之后，堆再多也只是把翻页拉长。
 const MAX_FULL_PINYIN_RECALL: usize = 24;
 
 /// 全拼降级闸门要求的**最少完整音节数**。
@@ -3331,31 +3356,26 @@ impl Engine for PinyinEngine {
         let trie = &self.trie;
         let mut candidates: Vec<Candidate> = Vec::new();
 
+        // 准入须在截断前执行，且不能让拒收的词占据去重名额。
+        let can_add = |cands: &[Candidate], text: &str| {
+            !text.is_empty()
+                && !cands.iter().any(|c| c.text == text)
+                && opts.admit.as_deref().is_none_or(|f| f(text))
+        };
         let push_unique = |cands: &mut Vec<Candidate>,
                            text: String,
                            code: String,
                            weight: i32,
                            order: i32,
                            is_fuzzy: bool,
-                           is_prefix: bool,
-                           boundary: u64,
-                           is_promoted: bool| {
-            if text.is_empty() || cands.iter().any(|c| c.text == text) {
-                return;
-            }
-            // 调用方指定的准入（`ConvertOptions::admit`）：**在这里判而不是让调用方事后
-            // retain**，理由见该字段文档——上限施加在过滤之前，事后过滤只能在被截断过的
-            // 那一段里筛。放在查重之后：不合格的候选连查重表都不该占位，而查重本身是
-            // O(n²) 的成本大头。
-            if let Some(f) = opts.admit.as_deref()
-                && !f(&text)
-            {
+                           boundary: u64| {
+            if !can_add(cands, &text) {
                 return;
             }
             // 子短语候选：code 是输入的真前缀（比输入短，如 baoan 的「报」(bao)）。
             // Viterbi 整句走 insert(0) 不经此闭包，故无需 weight 启发式即可排除整句。
             // 注：以剥除分隔符后的 query 为基准（无分隔符时 query==input，行为不变）。
-            let is_partial = !is_prefix && code.len() < query.len() && query.starts_with(&code);
+            let is_partial = code.len() < query.len() && query.starts_with(&code);
             cands.push(Candidate {
                 text,
                 code,
@@ -3363,10 +3383,8 @@ impl Engine for PinyinEngine {
                 natural_order: order,
                 source: CandidateSource::Pinyin,
                 is_fuzzy,
-                is_prefix,
                 is_partial,
                 boundary,
-                is_promoted_completion: is_promoted,
                 ..Default::default()
             });
         };
@@ -3479,9 +3497,7 @@ impl Engine for PinyinEngine {
                 h.weight,
                 h.order,
                 h.is_fuzzy,
-                false,
                 h.boundary,
-                false,
             );
             if candidates.len() > before {
                 candidates[before].meta.learn_code = learn;
@@ -4003,9 +4019,7 @@ impl Engine for PinyinEngine {
                         h.weight,
                         h.order,
                         h.is_fuzzy,
-                        false,
                         h.boundary,
-                        false,
                     );
                     if candidates.len() > before {
                         candidates[before].meta.learn_code = learn;
@@ -4023,7 +4037,7 @@ impl Engine for PinyinEngine {
         // 完整匹配层**（`is_promoted_completion=true`）。否则 is_prefix=true 会被协调器
         // build_candidates 的有效前缀层比较压到全部精确匹配之后，数百条单字「没/每/美/…」
         // 会淹掉「没有」（用户翻 15+ 页才见，与 "不处理" 无异）。提升后有效前缀层为 false，
-        // 且 code("meiyou") 长于 query("meiy") → is_partial=false（由 push_unique 自动计算），
+        // 且 code("meiyou") 长于 query("meiy") → is_partial=false，
         // 落进精确/子短语层、浮到 is_partial=true 的精确子串（没/每）之前。
         // is_prefix 本身恒表结构真值（码更长），排序提升与结构事实拆开，见
         // `wind_candidate::Candidate::is_promoted_completion`。
@@ -4062,11 +4076,7 @@ impl Engine for PinyinEngine {
         // 词库层按码长上限剪枝后约 1~3ms（`prefix_code_len_cap`）。单音节整音节输入（`xi` 曾
         // 38ms）结果注定只剩精确匹配，已由下方 `prefix_completion_is_exact_only` 整段跳过。
         //
-        // ⚠️ **上限不能去掉**，瓶颈已从词库层转移到本函数的 `push_unique`：它按
-        // `cands.iter().any(|c| c.text == text)` 线性查重，整体是 O(n²)。实测 `b`：
-        // 300 条 0.9ms → 1000 条 3.5ms → 5000 条 **54.5ms**（5 倍数据量、15 倍耗时）。
-        // 治本要把查重换成哈希索引，但 Viterbi 整句走 `insert(0)` 绕过该闭包、后续还有
-        // `retain`，两者都会让哈希集与实际列表失同步，须单独立项处理。
+        // 大批补全由 completion_dedup 单独查重。后续仍需分配候选并排序，保留取数上限。
         let completion_limit = max_candidates.clamp(30, MAX_COMPLETION_CANDIDATES);
         // **音节数过滤下推到词库层**（step 6.3 的闸门在此处提前施加，见
         // `STRICT_SYLLABLE_MATCH_MAX`）。若只在 6.3 那里事后 retain，`limit` 配额会被
@@ -4136,7 +4146,19 @@ impl Engine for PinyinEngine {
                 .take(COMPLETION_NEAR_PROMOTE_LIMIT)
                 .collect()
         };
+        let accepted = completion_dedup(
+            &candidates,
+            prefix_hits.iter().map(|(h, _)| h.text.as_str()),
+            opts.admit.as_ref(),
+        );
         for (hit_idx, (h, distance)) in prefix_hits.into_iter().enumerate() {
+            let keep = match &accepted {
+                Some(mask) => mask[hit_idx],
+                None => can_add(&candidates, &h.text),
+            };
+            if !keep {
+                continue;
+            }
             // `distance`（候选比已完成音节多出的音节数）已在上方连同 `effective_boundary`
             // 一起算好 —— 那里有一条要害注释：`boundary == 0`（导入词库 / 手输码 / 旧数据）
             // 时 `count_ones()` 也是 0，不过 `effective_boundary` 就会让多音节词冒充「完全对齐」。
@@ -4172,23 +4194,18 @@ impl Engine for PinyinEngine {
             // 而它的 distance 是 1。折扣那边用 distance 是对的（它衡量的是权重可信度衰减，
             // 残码位那个音节确实还没打完）。
             let extra = distance.saturating_sub(u32::from(trailing_partial));
-            let before = candidates.len();
-            push_unique(
-                &mut candidates,
-                h.text,
-                h.code,
-                completion_penalized(h.weight, distance),
-                h.order,
-                false,
-                true,
-                h.boundary,
-                !demote_to_prefix_layer,
-            );
-            // 同文已存在时 push_unique 不添加（如整句已 insert(0) 过），此时**不置位**——
-            // 那条候选不是补全，档位保持 0 才对。
-            if candidates.len() > before {
-                candidates[before].completion_extra_syllables = extra.min(u8::MAX as u32) as u8;
-            }
+            candidates.push(Candidate {
+                text: h.text,
+                code: h.code,
+                weight: completion_penalized(h.weight, distance),
+                natural_order: h.order,
+                source: CandidateSource::Pinyin,
+                is_prefix: true,
+                boundary: h.boundary,
+                is_promoted_completion: !demote_to_prefix_layer,
+                completion_extra_syllables: extra.min(u8::MAX as u32) as u8,
+                ..Default::default()
+            });
         }
 
         // 整串是否**纯简拼形态**（每字母均为某音节首字母、且非完整音节序列）。
@@ -4243,10 +4260,7 @@ impl Engine for PinyinEngine {
                             fuzzy_penalized(h.weight, edits),
                             999999,
                             edits > 0,
-                            // is_prefix=false：简拼不是前缀补全，层级由 is_abbrev 表达（见下）。
-                            false,
                             h.boundary,
-                            false,
                         );
                         // **简拼层标记，必须与 step6 的用户词简拼一致。**
                         //
@@ -4336,9 +4350,7 @@ impl Engine for PinyinEngine {
                             fuzzy_penalized(h.weight, edits),
                             999999,
                             edits > 0,
-                            false,
                             h.boundary,
-                            false,
                         );
                         // **并入 is_abbrev 层，不新造层级、更不借用别的层级键**（文档 §5 约束 2）：
                         // 混合简拼与纯简拼是同质候选，分属两层就会让其中一侧被硬闸门整层压住、
@@ -5078,9 +5090,7 @@ impl Engine for PinyinEngine {
                             h.weight,
                             h.order,
                             h.is_fuzzy,
-                            false,
                             h.boundary,
-                            false,
                         );
                         if candidates.len() > before {
                             candidates[before].meta.learn_code = learn;
@@ -5652,6 +5662,85 @@ mod tests {
             completion_min_syllables: 2,
             completion_max_extra_syllables: 3,
             ..Config::default()
+        }
+    }
+
+    #[test]
+    fn completion_dedup_thousand_hits_match_linear_scan() {
+        let words: Vec<_> = (0..1000).map(|i| format!("词{i:04}")).collect();
+        let mut prior = Vec::new();
+        let mut comparisons = 0;
+        let start = std::time::Instant::now();
+        let expected: Vec<_> = words
+            .iter()
+            .map(|word| {
+                if prior.iter().any(|&old| {
+                    comparisons += 1;
+                    old == word.as_str()
+                }) {
+                    return false;
+                }
+                prior.push(word.as_str());
+                true
+            })
+            .collect();
+        let linear = start.elapsed();
+        let start = std::time::Instant::now();
+        let actual = completion_dedup(&[], words.iter().map(String::as_str), None).unwrap();
+        let indexed = start.elapsed();
+        assert_eq!(comparisons, 499_500);
+        assert_eq!(actual, expected);
+        // 仅报告耗时，避免让机器负载决定测试结果。
+        eprintln!("1000 条补全去重，线性 {comparisons} 次比较 {linear:?}，哈希 {indexed:?}");
+    }
+
+    #[test]
+    fn completion_dedup_respects_existing_words_and_admission_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let existing = [Candidate {
+            text: "整句".into(),
+            is_sentence: true,
+            ..Default::default()
+        }];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let admit: crate::engine::AdmitFn = Arc::new(move |text| {
+            assert_eq!(text, "重复");
+            counter.fetch_add(1, Ordering::Relaxed) != 0
+        });
+        let mut words = ["整句"; 64];
+        words[..5].copy_from_slice(&["", "重复", "整句", "重复", "重复"]);
+        let mask = completion_dedup(&existing, words.into_iter(), Some(&admit)).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(mask[3]);
+        assert_eq!(mask.iter().filter(|&&keep| keep).count(), 1);
+        assert!(completion_dedup(&existing, words[..8].iter().copied(), None).is_none());
+    }
+
+    #[test]
+    fn completion_dedup_preserves_exact_hit_and_completion_metadata() {
+        let mut raw = CodetableDict::empty();
+        raw.merge_single("sikao".into(), "思考".into(), 500, 0);
+        raw.merge_single("sikaozhe".into(), "思考".into(), 9000, 0);
+        for i in 0..64 {
+            raw.merge_single("sikaozhe".into(), format!("词{i:02}"), 1000 - 10 * i, i);
+        }
+        let engine = PinyinEngine::new(relaxed_completion_config(), CachedDict::Memory(raw));
+        let result = engine.convert("sikao", 100).unwrap();
+        let hits = &result.candidates;
+        assert_eq!(hits.iter().filter(|c| c.text == "思考").count(), 1);
+        let exact = hits.iter().find(|c| c.text == "思考").unwrap();
+        assert_eq!(exact.code, "sikao");
+        assert!(!exact.is_prefix);
+        assert_eq!(exact.completion_extra_syllables, 0);
+        let completions: Vec<_> = hits.iter().filter(|c| c.is_prefix).collect();
+        assert_eq!(completions.len(), 64);
+        for (i, hit) in completions.iter().enumerate() {
+            assert_eq!(hit.text, format!("词{i:02}"));
+            assert_eq!(hit.code, "sikaozhe");
+            assert_eq!(hit.completion_extra_syllables, 1);
+            assert!(!hit.is_promoted_completion && !hit.is_partial);
         }
     }
 

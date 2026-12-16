@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Publish checked Windows archives, or prepare an Android signing draft.
+"""Publish the checked Windows application and Cargo source archives.
 
 Run only after the build/test jobs for the same commit have succeeded. The
 workflow grants this job contents:write; build and pull-request jobs stay read-only.
-Android's private signing key is intentionally not required by this script.
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\Z")
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
@@ -138,21 +137,20 @@ def verify_assets(repository: str, tag: str, release: dict,
 
 
 def publish(repository: str, tag: str, source_sha: str, title: str, notes: Path,
-            files: dict[str, dict], draft_only: bool, prerelease: bool) -> dict:
+            files: dict[str, dict]) -> dict:
+    if not tag.startswith("v") or not VERSION.fullmatch(tag[1:]) or not files:
+        raise ValueError("Expected a stable Windows tag and verified archives")
     ensure_tag(repository, tag, source_sha)
     release = find_release(repository, tag)
     if release and not release["draft"]:
         # A publish-job retry uses the original build artifact. A new/different
         # build cannot silently replace or impersonate the public version.
-        if files:
-            verify_assets(repository, tag, release, files)
+        verify_assets(repository, tag, release, files)
         return {"status": "already_published", "url": release["html_url"], "tag": tag}
     if release is None:
         command = ["release", "create", tag, "--repo", f"github.com/{repository}",
                    "--verify-tag", "--target", source_sha, "--draft", "--latest=false",
                    "--title", title, "--notes-file", str(notes)]
-        if prerelease:
-            command.append("--prerelease")
         gh(*command)
         release = find_release(repository, tag)
         # A successful create can precede visibility in the release list. Only
@@ -166,9 +164,8 @@ def publish(repository: str, tag: str, source_sha: str, title: str, notes: Path,
         raise ValueError("Expected an unpublished draft")
     if release["target_commitish"] != source_sha:
         raise ValueError("Existing draft targets a different commit")
-    if draft_only:
-        return {"status": "awaiting_signed_android_apk", "url": release["html_url"],
-                "tag": tag, "source_sha": source_sha}
+    if release.get("prerelease"):
+        raise ValueError("Expected a stable Windows release draft")
     unknown = {a["name"] for a in release["assets"]} - set(files)
     if unknown:
         raise ValueError("Draft has unexpected attachments; refusing to overwrite them")
@@ -185,7 +182,7 @@ def publish(repository: str, tag: str, source_sha: str, title: str, notes: Path,
     if tag_commit(repository, tag) != source_sha:
         raise ValueError("Tag changed while preparing the release")
     gh("release", "edit", tag, "--repo", f"github.com/{repository}",
-       "--verify-tag", "--draft=false", "--latest=true")
+       "--verify-tag", "--title", title, "--draft=false", "--latest=true")
     release = find_release(repository, tag)
     if not release or release["draft"]:
         raise ValueError("GitHub did not publish the release")
@@ -196,10 +193,8 @@ def publish(repository: str, tag: str, source_sha: str, title: str, notes: Path,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--platform", choices=("windows", "android"), required=True)
-    parser.add_argument("--assets", type=Path)
-    parser.add_argument("--metadata", type=Path)
-    parser.add_argument("--draft-only", action="store_true")
+    parser.add_argument("--platform", choices=("windows",), required=True)
+    parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument("--source-sha", default=os.environ.get("GITHUB_SHA"))
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"))
     args = parser.parse_args()
@@ -217,26 +212,11 @@ def main() -> None:
     checked_out = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if checked_out != args.source_sha:
         parser.error("Release source commit differs from the checked-out source")
-    if args.platform == "windows":
-        version = (ROOT / "WindInput/docs/VERSION").read_text().strip()
-        if not VERSION.fullmatch(version) or "-" in version or not args.assets or args.draft_only:
-            parser.error("Windows requires a stable version and verified release archives")
-        tag, title = f"v{version}", f"困困输入法 Windows v{version}"
-        files = windows_files(args.assets, version)
-    else:
-        if not args.metadata or not args.draft_only or args.assets:
-            parser.error("Android only prepares a draft; upload the fixed-key APK after local signing")
-        metadata = json.loads(args.metadata.read_text(encoding="utf-8"))
-        version = metadata["version_name"]
-        if metadata["git_commit"] != args.source_sha or not VERSION.fullmatch(version):
-            parser.error("Android release metadata does not match this built commit")
-        if (metadata.get("build_type") != "release" or
-                metadata.get("debuggable") is not False or metadata.get("test_only") is not False or
-                metadata.get("application_id") != "io.github.shuimowang.kunkunime" or
-                metadata.get("min_sdk") != 36 or metadata.get("target_sdk") != 36):
-            parser.error("Android metadata must describe the verified non-debuggable release")
-        tag, title = f"android-v{version}", f"困困输入法 Android {version}"
-        files = {}
+    version = (ROOT / "WindInput/docs/VERSION").read_text().strip()
+    if not VERSION.fullmatch(version):
+        parser.error("Windows requires a stable version")
+    tag, title = f"v{version}", f"困困输入法 Windows v{version}"
+    files = windows_files(args.assets, version)
     notes = ROOT / "releases" / f"{tag}.md"
     if not notes.is_file():
         parser.error(f"Missing release notes: {notes.name}")
@@ -248,14 +228,11 @@ def main() -> None:
         if run:
             body += f"\n[本次构建与检查](https://github.com/{args.repository}/actions/runs/{run})。\n"
         complete_notes.write_text(body, encoding="utf-8")
-        result = publish(args.repository, tag, args.source_sha, title, complete_notes,
-                         files, args.draft_only, "-" in version)
+        result = publish(args.repository, tag, args.source_sha, title, complete_notes, files)
     print(json.dumps(result, ensure_ascii=False))
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as out:
             out.write(f"\n### {title}\n\n[{result['status']}]({result['url']})\n")
-            if args.draft_only:
-                out.write("\nAndroid 草稿等待固定私钥签名的 APK、对应源码附件及最终 SHA256SUMS；CI 临时证书 APK 不自动发布。\n")
 
 
 if __name__ == "__main__":

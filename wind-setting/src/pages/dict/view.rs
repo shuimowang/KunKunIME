@@ -105,7 +105,7 @@ pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Vec<Element
     let help_vis = mgr.clone();
     let help = help.visible_when(move || category_help(&help_vis).is_some());
 
-    // ── 工具栏：批量操作（左）+ 搜索（右）──
+    // ── 工具栏：搜索 + 筛选 / 全选本页 ──
     // 系统词库表既没有批量操作也不搜索：整行收起，不留一条空行。
     let v_tb = mgr.clone();
     let toolbar =
@@ -117,15 +117,40 @@ pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Vec<Element
     let table_host = Element::host_signal(mgr.table_epoch, move |_| build_table(&mgr_tbl));
 
     // 空态提示覆盖层（无数据/未连接/无方案；empty_msg 非空时显示在表头下方）。
-    let v_empty = mgr.clone();
-    let empty_overlay = Element::label_signal(mgr.empty_msg)
+    let (empty, failed, search) = (mgr.empty_msg, mgr.list_load_failed.clone(), mgr.search);
+    let retry = mgr.clone();
+    let clear_filter = mgr.clone();
+    let empty_overlay = Element::col()
         .width_match()
         .align_xy(Align::Center, Align::Center)
-        .padding_xy(14, 0)
-        .font_size(14.0)
-        .fg_role(Role::TextMuted)
-        .text_align(Align::Center)
-        .visible_when(move || !v_empty.empty_msg.get().is_empty());
+        .cross(Align::Center)
+        .spacing(10)
+        .padding_edges(Insets::new(14, 38, 14, 0))
+        .child(
+            Element::label_signal(empty)
+                .width_match()
+                .font_size(14.0)
+                .fg_role(Role::TextMuted)
+                .text_align(Align::Center)
+                .max_lines(1)
+                .truncate(Truncate::End)
+                .tooltip(empty),
+        )
+        .child(
+            Element::button("清除搜索")
+                .small()
+                .outline_soft()
+                .on_click(move |_| search.set(String::new()))
+                .visible_when(move || !clear_filter.list_load_failed.get() && clear_filter.active_search().is_some()),
+        )
+        .child(
+            Element::button("重新加载")
+                .small()
+                .outline_soft()
+                .on_click(move |_| retry.reload())
+                .visible_when(move || failed.get()),
+        )
+        .visible_when(move || !empty.get().is_empty());
 
     // 外框与设置卡片同一套（圆角 / 边框 / 阴影随「界面细节」`card_edge`）。
     let card = crate::widgets::card_frame()
@@ -217,23 +242,7 @@ pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Vec<Element
     if crate::widgets::PAGE_HEADER_ENABLED {
         main_col = main_col.child(crate::widgets::page_header("词库", "管理词库与自定义词条"));
     }
-    let voice_toggle = mgr.clone();
-    let voice_visible = mgr.clone();
-    let voice_available = mgr.libs.voice_available;
-    main_col = main_col.child(title_row).child(help).child(
-        Element::checkbox("用于语音输入", mgr.libs.voice_checked)
-            .small()
-            .tooltip("听写结束后，用当前词库的人名和词语提供同音校对建议。")
-            .enabled_when(move || voice_available.get())
-            .visible_when(move || {
-                voice_visible.domain_kind() == DomainKind::Pinyin
-                    && matches!(
-                        voice_visible.current_category(),
-                        WordCategory::UserDict | WordCategory::UserLib
-                    )
-            })
-            .on_toggle(move |_| voice_toggle.toggle_voice_dictionary()),
-    );
+    main_col = main_col.child(title_row).child(help);
     for panel in controls {
         main_col = main_col.child(panel);
     }
@@ -255,6 +264,7 @@ pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Vec<Element
         .child(star_hint)
         .child(sys_hint)
         .child(card)
+        .child(build_selection_bar(&mgr))
         .child(pagination);
 
     // effect/toast 为不可见/浮层节点，叠在 stack 里避免占据 col 间距。
@@ -268,6 +278,17 @@ pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Vec<Element
         .child(io_format_effect)
         .child(edit_dialog_effect)
         .child(toast_sink(mgr.feedback))
+}
+
+pub(crate) fn voice_library_toggle(mgr: &DictManagerState) -> Element {
+    let (domain, voice) = (mgr.clone(), mgr.clone());
+    let available = mgr.libs.voice_available;
+    Element::checkbox("用于语音输入", mgr.libs.voice_checked)
+        .small()
+        .tooltip("听写结束后，用当前词库里的人名和词语提供同音校对建议。")
+        .visible_when(move || domain.domain_kind() == DomainKind::Pinyin)
+        .enabled_when(move || available.get())
+        .on_toggle(move |_| voice.toggle_voice_dictionary())
 }
 
 fn pane_header(mgr: &DictManagerState) -> Element {
@@ -332,17 +353,14 @@ fn scheme_import_in_menu(category: WordCategory) -> bool {
 
 fn library_actions(mgr: &DictManagerState) -> Vec<MenuItem> {
     let mut items = Vec::new();
-    if mgr.current_spec().ops.multi_select {
-        let rows = mgr.display_rows.borrow();
-        if !rows.is_empty() {
-            let label = if rows.iter().all(|row| mgr.is_selected(row)) {
-                "取消本页全选"
-            } else {
-                "全选本页"
-            };
-            let m = mgr.clone();
-            items.push(MenuItem::run(label, move |_| m.toggle_select_page(), false));
-        }
+    if mgr.current_spec().ops.multi_select && !mgr.display_rows.borrow().is_empty() {
+        let label = if mgr.page_fully_selected() {
+            "取消本页全选"
+        } else {
+            "全选本页"
+        };
+        let m = mgr.clone();
+        items.push(MenuItem::run(label, move |_| m.toggle_select_page(), false));
     }
     let mut tools = Vec::new();
     if matches!(mgr.current_category(), WordCategory::UserDict | WordCategory::UserLib) && mgr.has_lib_group() {
@@ -460,9 +478,8 @@ fn add_entry_button(mgr: &DictManagerState) -> Element {
         .visible_when(move || v_add.current_spec().ops.add)
 }
 
-/// 搜索与筛选共用一行；勾选词条后才展示批量操作。
-fn build_toolbar(mgr: &DictManagerState) -> Element {
-    let small_h = windui::theme::current().metrics.control_h_sm;
+/// 批量操作放在表格下沿，首个勾选不会把指针下的整张表推走。
+fn build_selection_bar(mgr: &DictManagerState) -> Element {
     let m_ds = mgr.clone();
     let delete_selected = Element::button("删除所选…")
         .small()
@@ -473,6 +490,7 @@ fn build_toolbar(mgr: &DictManagerState) -> Element {
     let cancel = Element::button("取消勾选")
         .small()
         .outline_soft()
+        .tooltip("取消所有页面的勾选")
         .on_click(move |_| {
             m_cancel.clear_selection();
             m_cancel.table_rows.update(|_| {});
@@ -488,6 +506,53 @@ fn build_toolbar(mgr: &DictManagerState) -> Element {
             ctx.show_dropdown_menu(ctx.bounds(), items);
         })
         .visible_when(move || e_mv.selected_count.get() > 0 && !v_mv.move_targets().is_empty());
+
+    let selected = mgr.selected_count;
+    let selection = mgr.clone();
+    let summary = mgr.table_rows.map(move |rows| {
+        let n = selected.get();
+        let here = selection.selected_on_page();
+        if here < n {
+            format!("已选 {n} 条 · 本页 {here}")
+        } else if selection.total_pages() <= 1 {
+            format!("已选 {n} / {} 条", rows.len())
+        } else {
+            format!("已选 {n} 条")
+        }
+    });
+    Element::row()
+        .width_match()
+        .padding_xy(8, 5)
+        .corner(6.0)
+        .bg_role_alpha(Role::Accent, windui::theme::SELECTED_ALPHA)
+        .cross(Align::Center)
+        .spacing(6)
+        .child(
+            Element::label_signal(summary)
+                .font_size(12.5)
+                .font_weight(600)
+                .max_lines(1)
+                .truncate(Truncate::End)
+                .tooltip(summary)
+                .weight(1.0),
+        )
+        .child(cancel)
+        .child(move_selected)
+        .child(delete_selected)
+        .visible_when(move || selected.get() > 0)
+}
+
+fn build_toolbar(mgr: &DictManagerState) -> Element {
+    let small_h = windui::theme::current().metrics.control_h_sm;
+    let (m_page, v_page, checked) = (mgr.clone(), mgr.clone(), mgr.clone());
+    let select_page = Element::checkbox(
+        "全选本页",
+        mgr.table_rows.map(move |_| checked.page_fully_selected()),
+    )
+    .small()
+    .tooltip("只切换本页勾选，翻页后保留已选词条。")
+    .visible_when(move || v_page.current_spec().ops.multi_select && !v_page.display_rows.borrow().is_empty())
+    .on_toggle(move |_| m_page.toggle_select_page());
 
     // 临时词库筛选（t63）：次数上限 + 闲置天数。筛选生效时「清空」只删筛选结果。
     let v_tf = mgr.clone();
@@ -608,27 +673,8 @@ fn build_toolbar(mgr: &DictManagerState) -> Element {
             matches!(label_mgr.current_category(), WordCategory::QuickFormat | WordCategory::MailSuffix | WordCategory::UrlHistory)))
         .child(search)
         .child(phrase_filter)
-        .child(only_modified);
-
-    let selected = mgr.selected_count;
-    let selection_status = Element::label_signal(selected.map(|n| format!("已选 {n} 条")))
-        .font_size(12.5)
-        .font_weight(600)
-        .fg_role(Role::Text)
-        .max_lines(1)
-        .weight(1.0);
-    let selection_bar = Element::row()
-        .width_match()
-        .padding_xy(8, 5)
-        .corner(6.0)
-        .bg_role_alpha(Role::Accent, windui::theme::SELECTED_ALPHA)
-        .cross(Align::Center)
-        .spacing(6)
-        .child(selection_status)
-        .child(cancel)
-        .child(move_selected)
-        .child(delete_selected)
-        .visible_when(move || selected.get() > 0);
+        .child(only_modified)
+        .child(select_page);
 
     // 第二行只剩临时词库的筛选（两个输入框加说明，一行放不下）。
     let v_row2 = mgr.clone();
@@ -645,7 +691,6 @@ fn build_toolbar(mgr: &DictManagerState) -> Element {
         .spacing(4)
         .child(row1)
         .child(row2)
-        .child(selection_bar)
 }
 
 /// 底栏：左侧计数文字 + 右侧翻页/跳页控件组。
@@ -658,8 +703,10 @@ fn build_toolbar(mgr: &DictManagerState) -> Element {
 /// 把自己截断。反过来写（label 自然宽 + `leaf().weight(1.0)` 当弹簧）时，六位数的
 /// 「第 123401-123500 / 共 234567 条」会把整行撑过父容器宽度，末页按钮被顶出可视区。
 fn build_pagination(mgr: &DictManagerState) -> Element {
+    let visible = mgr.clone();
     Element::row()
         .width_match()
+        .height(windui::theme::current().metrics.control_h_sm + 10)
         .cross(Align::Center)
         .spacing(8)
         .padding_xy(2, 4)
@@ -672,6 +719,7 @@ fn build_pagination(mgr: &DictManagerState) -> Element {
                 .truncate(Truncate::End),
         )
         .child(build_page_nav(mgr))
+        .visible_when(move || visible.selected_count.get() == 0 || visible.total_pages() > 1)
 }
 
 /// 翻页 + 跳页控件组（仅分页类别显示）：`« 首页 ‹ 上一页 | 第 [n] / N 页 | 下一页 › 末页 »`。
@@ -760,7 +808,14 @@ fn build_table(mgr: &DictManagerState) -> Element {
         .columns
         .iter()
         .map(|c| {
-            let weight = if compact && c.field == WordField::Code && spec.ops.multi_select {
+            // The first column has a fixed checkbox and a code badge. Leave room
+            // for a two-syllable spelling even at the minimum window width.
+            let personal = matches!(spec.category, WordCategory::UserDict | WordCategory::UserLib);
+            let weight = if personal && c.field == WordField::Code {
+                if compact { 2.0 } else { 1.28 }
+            } else if compact && personal && c.field == WordField::Weight {
+                1.26
+            } else if compact && c.field == WordField::Code && spec.ops.multi_select {
                 c.weight.max(1.5)
             } else if compact && c.field == WordField::Weight {
                 c.weight.max(1.55)
@@ -970,6 +1025,7 @@ fn render_cell(
                 .corner(4.0)
                 .bg_role(Role::Surface)
                 .border_role(Role::Border, 1)
+                .tooltip(text)
                 .max_lines(1)
                 // 编码过长时末尾省略（编码前缀…），不再无差别硬裁。
                 .truncate(Truncate::End);
@@ -1703,7 +1759,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
         let quick_row =
             (spec.category == super::spec::WordCategory::QuickFormat).then(|| row.clone());
         r = r.child(
-            Element::button("删除").small().outline().danger().on_click(
+            Element::button("删除").small().outline_soft().danger().on_click(
                 move |_| match &quick_row {
                     Some(rq) => m.request_quick_delete(rq),
                     None => m.request_delete_row(&c, &t),
@@ -1961,6 +2017,58 @@ mod tests {
             );
         }
         unsafe { std::env::remove_var("WIND_RPC_MOCK") };
+    }
+
+    #[test]
+    fn select_page_control_updates_rows_without_moving_the_first_result() {
+        use windui::event::{MouseButton, PointerEvent, PointerKind};
+        use windui::geometry::Point;
+        let mgr = DictManagerState::new();
+        *mgr.schemas.borrow_mut() = vec![SchemaInfo {
+            id: "pinyin".into(),
+            name: "拼音".into(),
+            kind: "pinyin".into(),
+            ..Default::default()
+        }];
+        mgr.domain.set(GLOBAL_DOMAINS);
+        mgr.apply_rows(&json!({"items":[
+            {"code":"ling","text":"凌","weight":80},
+            {"code":"ling","text":"铃","weight":60}
+        ],"total":2}));
+        let mut tree = Tree::new();
+        let root = Element::col()
+            .fill()
+            .child(build_toolbar(&mgr))
+            .child(build_table(&mgr).weight(1.0))
+            .child(build_selection_bar(&mgr))
+            .child(build_pagination(&mgr))
+            .build(&mut tree);
+        tree.root = Some(root);
+        let layout = |tree: &mut Tree| {
+            tree.layout_root(Size::new(394, 330), &mut windui::text::NullTextEngine);
+        };
+        layout(&mut tree);
+        let children = tree.get(root).unwrap().children.clone();
+        let toolbar = tree.get(children[0]).unwrap().children[0];
+        let select_page = *tree.get(toolbar).unwrap().children.last().unwrap();
+        let start = tree.abs_bounds(children[1]).y;
+        for count in [2, 0] {
+            let rect = tree.abs_bounds(select_page);
+            assert!(rect.w > 0 && rect.x + rect.w <= 394);
+            let point = Point::new(rect.x + 5, rect.y + rect.h / 2);
+            let (mut hover, mut capture) = (None, None);
+            for kind in [PointerKind::Down, PointerKind::Up] {
+                tree.dispatch_pointer(
+                    PointerEvent::single(kind, point, MouseButton::Left),
+                    &mut hover,
+                    &mut capture,
+                );
+            }
+            layout(&mut tree);
+            assert_eq!(mgr.selected_count.get(), count);
+            assert_eq!(tree.get(children[2]).unwrap().effective_visible(), count > 0);
+            assert_eq!(tree.abs_bounds(children[1]).y, start);
+        }
     }
 
     /// 分库问题提示：选中有问题的分库才占一行，其余时候不占位。

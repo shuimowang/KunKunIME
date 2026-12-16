@@ -8,6 +8,8 @@ sentence_max_count = 6
 
 [schema.pinyin.completion]
 min_syllables = 2
+# 只补已经开始的音节。保留整词和逐字选词，避免未输入的后缀占满候选页。
+max_extra_syllables = 0
 
 [schema.pinyin.grammar]
 enabled = true
