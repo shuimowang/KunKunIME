@@ -105,6 +105,24 @@ fn check_phrase_presets(config: &Config, data: &Path, fixture: &Path) {
     let currency = rows.iter().find(|r| r["code"] == "huobi").unwrap();
     assert_eq!(currency["preview"], "￥ · $ · € · …");
     assert!(!type_candidates("zzhb").iter().any(|s| s == "￥"));
+    // The full spelling must not predict extra syllables, yet the exact
+    // word must still keep the competing currency group collapsed.
+    assert_eq!(config.schema.pinyin.completion.max_extra_syllables, 0);
+    let words = type_candidates("wenxue");
+    assert_eq!(words.first().map(String::as_str), Some("文学"));
+    assert!(!words.iter().any(|s| s == "文学家" || s == "文学史"));
+    let wen = words.iter().take(7).position(|s| s == "稳").unwrap();
+    tap(&c, u32::from(b'1') + wen as u32);
+    let rest = c.debug_all_candidate_texts();
+    let blood = rest.iter().take(7).position(|s| s == "血").unwrap();
+    match tap(&c, u32::from(b'1') + blood as u32) {
+        KeyAction::InsertText { text, .. }
+        | KeyAction::CommitThenDeferComposition { commit_text: text, .. } => {
+            assert_eq!(text, "稳血");
+        }
+        other => panic!("unexpected segmented selection: {other:?}"),
+    }
+    assert!(type_candidates("wenxuej").iter().take(7).any(|s| s == "文学家"));
     let ordinary = type_candidates("huobi");
     assert!(ordinary.iter().any(|s| s == "货币"));
     assert!(ordinary.iter().any(|s| s == "货币符号"));

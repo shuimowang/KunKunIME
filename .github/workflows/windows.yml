@@ -94,6 +94,18 @@ jobs:
       - name: Load the 64-bit and 32-bit COM components without registering
         run: ./scripts/test-tsf.ps1 -Package (Join-Path $PWD 'dist/困困输入法')
 
+      # Keep the application and its smoke tests on the release binaries built above.
+      # Avoid whole-program LTO on each additional Rust test executable.
+      - name: Configure Rust test linking
+        run: |
+          "CARGO_PROFILE_RELEASE_LTO=off" >> $env:GITHUB_ENV
+          "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> $env:GITHUB_ENV
+
+      - name: Test Pinyin, direct English typing and completions
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
+          cargo test --locked --manifest-path WindInput/wind_input/Cargo.toml --profile $env:KUNKUN_CARGO_PROFILE -p wind-coordinator --test kunkun_bilingual --test group_expansion_rule --test manual_completions --test phrase_catalog_upgrade
+
       - name: Test the local MCP protocol and management tools
         run: |
           python -X utf8 tests/windows/mcp_stdio.py "dist/困困输入法/KunKunIME.exe"
@@ -116,10 +128,6 @@ jobs:
           cargo test --locked --manifest-path WindInput/wind_input/Cargo.toml --profile $env:KUNKUN_CARGO_PROFILE -p wind-cmdbar -p wind-store -p wind-coordinator --lib voice_
 
 
-      - name: Test Pinyin, direct English typing and completions
-        run: |
-          $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
-          cargo test --locked --manifest-path WindInput/wind_input/Cargo.toml --profile $env:KUNKUN_CARGO_PROFILE -p wind-coordinator --test kunkun_bilingual --test manual_completions --test phrase_catalog_upgrade
       - name: Test candidate z-order without stealing input focus
         run: |
           $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
@@ -150,6 +158,8 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       KUNKUN_SETTINGS_PROFILE: ${{ needs.changes.outputs.release == 'true' && 'release' || 'dev' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
