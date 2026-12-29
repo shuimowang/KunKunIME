@@ -13,6 +13,8 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod anim;
+#[cfg(target_os = "windows")]
+pub use accesskit;
 pub mod app;
 pub mod core;
 pub mod event;

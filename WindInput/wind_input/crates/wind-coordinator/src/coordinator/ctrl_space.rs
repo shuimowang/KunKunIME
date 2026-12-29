@@ -221,12 +221,16 @@ mod tests {
     ///
     /// 拒绝块必须排在 `cancel_caps_on_switch` 与 `take_input_on_mode_switch` **之前**——挪到
     /// 后面的话，用户按了一个已关闭的键，大写被关掉、正在打的编码被上屏/丢弃，模式却没切。
-    /// 取消大写的可观测量是注入防抖戳 `last_caps_inject`：它在真正注入**之前**落下，Linux 上
-    /// 注入失败也照样有戳，因此对照组（开关开着）在本机同样能看到它被置位。
+    /// Windows 上注入防抖戳仅在请求已投递到指定编辑会话后更新。
     #[test]
     fn rejected_switch_leaves_caps_and_composition_alone() {
         use wind_bridge::handler::MessageHandler;
         let c = caps_and_composing(false);
+        #[cfg(windows)]
+        let _client = {
+            c.state.lock().unwrap().commit_document = Some((7, 1));
+            c.push_server.attach_capture_client(7)
+        };
         let (status, commit) = c.handle_system_mode_switch(false, Src::CompartmentOpenClose, true);
         assert!(status.expect("拒绝也回包").chinese_mode);
         assert!(commit.is_empty(), "拒绝时不得上屏编码");
@@ -245,6 +249,11 @@ mod tests {
     fn accepted_switch_does_cancel_caps_and_take_input() {
         use wind_bridge::handler::MessageHandler;
         let c = caps_and_composing(true);
+        #[cfg(windows)]
+        let _client = {
+            c.state.lock().unwrap().commit_document = Some((7, 1));
+            c.push_server.attach_capture_client(7)
+        };
         c.handle_system_mode_switch(false, Src::CompartmentOpenClose, true);
         assert!(
             c.last_caps_inject.lock().unwrap().is_some(),

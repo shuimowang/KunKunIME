@@ -347,6 +347,40 @@ impl Grammar for OctagramGrammar {
         let hit = self.best_collocation(context, word, is_rear);
         // 未命中时 `hit == 0`，于是本式给出 `−weight × baseline`——**未命中必须是负的**，
         // 理由见类型注释「两条约束」。分寸完全由 `weight` 控制。
-        self.config.weight * (hit - self.config.baseline)
+        let evidence = hit - self.config.baseline;
+        let adjust = if context.is_empty() || hit <= 0.0 {
+            0.0
+        } else {
+            terminal_evidence(word, is_rear, evidence)
+        };
+        self.config.weight * (evidence + adjust)
     }
+}
+
+/// A single character at the end has no right-hand transition to balance its
+/// lexical prior. Let strong left-context evidence offset at most one third of
+/// that character's fixed penalty at the default model weight. Empty contexts,
+/// misses and neutral or weak hits keep their existing score.
+fn terminal_evidence(word: &str, rear: bool, evidence: f64) -> f64 {
+    if rear
+        && evidence > 0.0
+        && word.chars().nth(1).is_none()
+        && !word.is_empty()
+        // Closed-class words already have a separate prior in the lattice.
+        && super::lattice::function_word_readings(word).is_none()
+    {
+        (evidence / 4.0).min(2.0)
+    } else {
+        0.0
+    }
+}
+
+#[test]
+fn terminal_evidence_is_bounded_and_requires_a_matching_single_character() {
+    assert_eq!(terminal_evidence("词", true, -8.34), 0.0);
+    assert_eq!(terminal_evidence("词", false, 10.0), 0.0);
+    assert_eq!(terminal_evidence("词语", true, 10.0), 0.0);
+    assert_eq!(terminal_evidence("我", true, 10.0), 0.0);
+    assert_eq!(terminal_evidence("词", true, 2.0), 0.5);
+    assert_eq!(terminal_evidence("词", true, 20.0), 2.0);
 }

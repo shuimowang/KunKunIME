@@ -28,7 +28,8 @@ public static class KunkunTsfStatus
                 using (var key = machine.OpenSubKey(ComPath))
                 {
                     string active = key?.GetValue("") as string;
-                    if (String.IsNullOrEmpty(active)) continue;
+                    if (String.IsNullOrEmpty(active) || !File.Exists(active))
+                        return "Windows 输入法组件的注册不完整。可立即修复，或稍后在设置 → 关于 → 系统组件中检查。";
                     string name = view == RegistryView.Registry64 ? "kunkun_tsf.dll" : "kunkun_tsf_x86.dll";
                     string package = Path.Combine(root, name);
                     if (!SamePath(active, package) && !SameComponent(active, package))
@@ -40,7 +41,7 @@ public static class KunkunTsfStatus
         catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is SecurityException
                                    || e is ArgumentException || e is BadImageFormatException)
         {
-            return "主程序已升级。未能核对 Windows 登记的输入法组件，可用困困输入法的注册命令刷新。";
+            return "主程序已升级。未能核对 Windows 登记的输入法组件，请在设置 → 关于 → 系统组件中检查。";
         }
     }
 

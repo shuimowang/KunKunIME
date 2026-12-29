@@ -511,48 +511,19 @@ impl MessageHandler for Coordinator {
         }
     }
 
-    /// host 候选框的鼠标滚轮。
-    ///
-    /// 语义 = **上下方向键调整高亮项**（`move_up`/`move_down`），到页边界自然翻到相邻页，
-    /// 不是整页翻动。这是 Windows 上既有的行为，两平台共用本实现。
-    ///
-    /// 此前是 trait 上的空实现（"统一接入点便于后续按配置实现"），于是 Windows 的
-    /// host-render DLL 一直在发这个帧、服务端收下什么也不做——滚轮在**两个平台**都无效。
-    /// 不加配置项：滚动候选框就是要动高亮，没有第二种合理解释。
-    ///
-    /// `delta` 是 `WHEEL_DELTA`(120) 的倍数、正=上滚（Win32 约定，macOS 侧按同一约定折算）。
-    /// 一次事件可能跨多格（高速滚轮/触控板惯性），故按格数循环。上限 `MAX_NOTCHES` 防
-    /// 惯性滚动一次跳过几十项——那既不是用户意图，也会让候选窗疯狂重绘。
+    /// Host and local windows consume the same wheel units and page through
+    /// the same code. A zero-delta message clears a cancelled gesture.
     fn handle_candidate_scroll(&self, delta: i32) {
-        const WHEEL_DELTA: i32 = 120;
-        const MAX_NOTCHES: i32 = 5;
-        if delta == 0 {
-            return;
-        }
-        // 不足一格也算一格：触控板的单次轻扫 delta 可能小于 120，直接整除会得 0（滚不动）。
-        let notches = (delta.abs() / WHEEL_DELTA).clamp(1, MAX_NOTCHES);
-        let up = delta > 0;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.candidates.is_empty() {
-            return;
-        }
-        let mut changed = false;
-        for _ in 0..notches {
-            // 展开态滚一行（同 `mouse_page`）：网格里逐个移动高亮，滚一格只挪一个字，太慢。
-            let moved = if Self::grid_active(&state) {
-                self.grid_scroll(&mut state, !up)
-            } else if up {
-                self.move_up(&mut state)
-            } else {
-                self.move_down(&mut state)
-            };
-            if !moved {
-                break; // 已到首/末项，继续滚也没有更多可动
+        let pages = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if delta == 0 || state.candidates.is_empty() {
+                state.host_wheel_delta = 0;
+                return;
             }
-            changed = true;
-        }
-        if changed {
-            self.notify_ui_update(&state);
+            wind_ui_types::candidate_wheel_pages(&mut state.host_wheel_delta, delta)
+        };
+        for _ in 0..pages.abs() {
+            self.mouse_page(pages.signum());
         }
     }
 
@@ -584,6 +555,28 @@ impl MessageHandler for Coordinator {
     fn handle_ext(&self, kind: &str, body: &[u8]) {
         use wind_ipc::protocol::ext_kind;
         match kind {
+            ext_kind::CAPS_SNAPSHOT => {
+                if !matches!(body.len(), 9 | 13) {
+                    return;
+                }
+                let token = u64::from_le_bytes(body[..8].try_into().unwrap());
+                let Some(caps) = wind_ipc::codec::decode_caps_lock(&body[8..]) else {
+                    return;
+                };
+                if token == 0 || token != self.push_server.active_token() {
+                    return;
+                }
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(epoch) = wind_ipc::codec::decode_document_epoch(&body[8..]) {
+                    state.commit_document = Some((token, epoch));
+                }
+                if state.caps_lock != caps {
+                    state.caps_lock = caps;
+                    drop(state);
+                    self.push_state_update();
+                    self.notify_toolbar_async();
+                }
+            }
             // 拖动落点回报。落不落盘由 save_* 按当前定位方式自行判定：固定位置=重新摆放，
             // 跟随光标=只是临时挪开，不写配置。
             ext_kind::POS_CANDIDATE | ext_kind::POS_STATUS_TIP => {
@@ -1198,6 +1191,9 @@ impl MessageHandler for Coordinator {
         {
             let caps_now = (data.toggles & 0x01) != 0;
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if data.event_type == EVENT_KEY_DOWN {
+                s.host_wheel_delta = 0;
+            }
             if s.caps_lock != caps_now {
                 debug!(
                     "CapsLock mirror recalibrated from key toggles: {}",
@@ -1937,7 +1933,7 @@ impl MessageHandler for Coordinator {
                         self.notify_ui_hide();
                         return KeyAction::ClearComposition;
                     }
-                    let prefix = self.take_committed(&mut state);
+                    let prefix = self.take_committed_for_raw(&mut state);
                     // 上屏的是**用户所打的形态**：Shift+字母的大写存在影子串里，缓冲恒小写。
                     let raw_code = preedit_cursor::cased_or_buffer(
                         &state.input_buffer,
@@ -2015,7 +2011,7 @@ impl MessageHandler for Coordinator {
                         self.notify_ui_hide();
                         return KeyAction::ClearComposition;
                     }
-                    let prefix = self.take_committed(&mut state);
+                    let prefix = self.take_committed_for_raw(&mut state);
                     // 上屏的是**用户所打的形态**：Shift+字母的大写存在影子串里，缓冲恒小写。
                     let raw_code = preedit_cursor::cased_or_buffer(
                         &state.input_buffer,
@@ -2548,7 +2544,13 @@ impl MessageHandler for Coordinator {
                             let discard_empty_code =
                                 self.punct_empty_code_policy(&state) == PunctEmptyCodePolicy::Clear;
                             self.learn_on_main_punct_top_commit(&mut state);
-                            let committed = self.take_committed(&mut state);
+                            let committed = if discard_empty_code {
+                            Self::take_segment_text(&mut state)
+                        } else if state.candidates.is_empty() {
+                            self.take_committed_for_raw(&mut state)
+                        } else {
+                            self.take_committed(&mut state)
+                        };
                             let mut commit_text = if discard_empty_code {
                                 String::new()
                             } else {
@@ -2635,7 +2637,13 @@ impl MessageHandler for Coordinator {
                     let discard_empty_code =
                         self.punct_empty_code_policy(&state) == PunctEmptyCodePolicy::Clear;
                     self.learn_on_main_punct_top_commit(&mut state);
-                    let committed = self.take_committed(&mut state);
+                    let committed = if discard_empty_code {
+                            Self::take_segment_text(&mut state)
+                        } else if state.candidates.is_empty() {
+                            self.take_committed_for_raw(&mut state)
+                        } else {
+                            self.take_committed(&mut state)
+                        };
                     let mut out = if discard_empty_code {
                         String::new()
                     } else {
@@ -2809,6 +2817,15 @@ impl MessageHandler for Coordinator {
         }
     }
 
+    fn handle_focus_document(&self, token: u64, epoch: Option<u32>) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.commit_document = epoch.map(|n| (token, n));
+    }
+
+    fn handle_caps_snapshot(&self, caps: bool) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).caps_lock = caps;
+    }
+
     fn handle_focus_gained(&self, data: &FocusData) -> Option<StatusUpdateData> {
         self.note_word_boundary();
         // 与 handle_focus_lost 的 token 日志配对：只有两边都记 token，才能从日志算出
@@ -2950,6 +2967,7 @@ impl MessageHandler for Coordinator {
             // 不依赖 IME_ACTIVATED 的到达时机，确保工具栏在焦点到达时即可显示。
             state.ime_active = true;
             state.ime_deactivated = false;
+            state.host_wheel_delta = 0;
             // DLL 只对「有可编辑上下文」的 DocMgr 发 focus_gained（无上下文走 NoEditCtx
             // 分支），故收到本命令即等价于"焦点在可编辑控件里"。这是 has_edit_context
             // 唯一的置真路径之一，另一处是 handle_ime_activated 的兜底。
@@ -3425,6 +3443,7 @@ impl MessageHandler for Coordinator {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.ime_active = false;
             s.ime_deactivated = true;
+            s.host_wheel_delta = 0;
             self.sync_capslock_idle_gate(&s);
             s.has_edit_context = false; // 切走本输入法：谈不上焦点在不在可编辑控件里
             s.focus_no_edit_ctx = false; // 同上：不表态（input_block 也会因 ime_active 早退）
@@ -4059,7 +4078,12 @@ impl MessageHandler for Coordinator {
         // 压根不会发出来，于是等满 600ms 才显示，比改动前慢 575ms。取这条是因为改动前那
         // 25ms 显示的**也是错位置**——慢而同样错，不是慢换对。
         self.caret_cache_verified.store(
-            data.source != wind_ipc::protocol::caret_source::TSF_DEFAULT_POS,
+            !matches!(
+                data.source,
+                wind_ipc::protocol::caret_source::TSF_DEFAULT_POS
+                    | wind_ipc::protocol::caret_source::WINDOW_ESTIMATE
+                    | wind_ipc::protocol::caret_source::LAST_KNOWN
+            ),
             std::sync::atomic::Ordering::Relaxed,
         );
         // 缓存自此装的是**本次组合**的位置，不再是「组合前的空闲上报」——那条判据的前提
@@ -5059,88 +5083,56 @@ mod ext_envelope_tests {
         );
     }
 
-    /// 滚轮 = 上下键调整高亮项，到页边界翻到相邻页。
-    ///
-    /// 回归意义：`handle_candidate_scroll` 长期是 trait 上的空实现，Windows 的
-    /// host-render DLL 一直在发这个帧、服务端收下什么也不做——滚轮在两个平台都无效。
     #[test]
-    fn scroll_moves_highlight_and_crosses_pages() {
-        use wind_candidate::Candidate;
+    fn only_current_thread_resyncs_caps_between_focus_events() {
         let c = coord();
-        let per_page = {
-            let mut s = c.state.lock().unwrap();
-            s.candidates = (0..12)
-                .map(|i| Candidate {
-                    text: i.to_string(),
-                    ..Default::default()
-                })
-                .collect();
-            s.selected_index = 0;
-            s.current_page = 0;
-            drop(s);
-            c.per_page(None)
-        };
-        assert!((2..12).contains(&per_page), "本用例要求每页 2..12 项");
-
-        // 下滚一格 → 高亮下移一项（不是翻一页）
-        c.handle_candidate_scroll(-120);
-        assert_eq!(c.state.lock().unwrap().selected_index, 1);
-
-        // 一路滚到页尾再一格 → 跨到下一页首项
-        for _ in 0..(per_page - 1) {
-            c.handle_candidate_scroll(-120);
-        }
-        {
-            let s = c.state.lock().unwrap();
-            assert_eq!(s.current_page, 1, "页尾再下滚应翻到下一页");
-            assert_eq!(s.selected_index, 0, "跨页后高亮落在首项");
-        }
-
-        // 上滚回卷到上一页末项
-        c.handle_candidate_scroll(120);
-        {
-            let s = c.state.lock().unwrap();
-            assert_eq!(s.current_page, 0);
-            assert_eq!(s.selected_index, per_page - 1);
-        }
+        let token = 0x1234_0000_0001u64;
+        c.push_server.set_active_token(token);
+        c.handle_caps_snapshot(true);
+        let mut stale = (token + 1).to_le_bytes().to_vec();
+        stale.push(0);
+        c.handle_ext(wind_ipc::protocol::ext_kind::CAPS_SNAPSHOT, &stale);
+        assert!(c.state.lock().unwrap().caps_lock);
+        stale[..8].copy_from_slice(&token.to_le_bytes());
+        c.handle_ext(wind_ipc::protocol::ext_kind::CAPS_SNAPSHOT, &stale);
+        assert!(!c.state.lock().unwrap().caps_lock);
     }
 
-    /// 触控板一次轻扫的 delta 可能不足一格（<120）——整除会得 0，滚轮就"滚不动"。
     #[test]
-    fn scroll_with_sub_notch_delta_still_moves_one() {
+    fn host_wheel_uses_the_same_page_action_as_local_wheel() {
         use wind_candidate::Candidate;
-        let c = coord();
-        {
-            let mut s = c.state.lock().unwrap();
-            s.candidates = (0..5)
-                .map(|i| Candidate {
-                    text: i.to_string(),
-                    ..Default::default()
-                })
-                .collect();
-        }
-        c.handle_candidate_scroll(-13);
-        assert_eq!(c.state.lock().unwrap().selected_index, 1);
-    }
-
-    /// 惯性滚动一次可能带来极大的 delta；不设上限会一口气跳过几十项并疯狂重绘。
-    #[test]
-    fn scroll_is_capped_per_event() {
-        use wind_candidate::Candidate;
-        let c = coord();
-        {
+        let host = coord();
+        let local = coord();
+        for c in [&host, &local] {
             let mut s = c.state.lock().unwrap();
             s.candidates = (0..200)
-                .map(|i| Candidate {
-                    text: i.to_string(),
-                    ..Default::default()
-                })
+                .map(|i| Candidate { text: i.to_string(), ..Default::default() })
                 .collect();
         }
-        c.handle_candidate_scroll(-120 * 50);
-        let s = c.state.lock().unwrap();
-        let moved = s.current_page * c.per_page(None) + s.selected_index;
-        assert_eq!(moved, 5, "单次事件最多移动 MAX_NOTCHES 项");
+        let location = |c: &Coordinator| {
+            let s = c.state.lock().unwrap();
+            (s.current_page, s.selected_index, s.grid_top)
+        };
+        for _ in 0..3 {
+            host.handle_candidate_scroll(-30);
+            assert_eq!(location(&host), location(&local));
+        }
+        host.handle_candidate_scroll(-30);
+        local.mouse_page(1);
+        assert_eq!(location(&host), location(&local));
+        assert_ne!(location(&host), (0, 0, None));
+        host.handle_candidate_scroll(-120 * 50);
+        for _ in 0..5 {
+            local.mouse_page(1);
+        }
+        assert_eq!(location(&host), location(&local));
+        host.handle_candidate_scroll(90);
+        host.handle_candidate_scroll(0);
+        host.handle_candidate_scroll(30);
+        assert_eq!(location(&host), location(&local));
+        host.handle_candidate_scroll(90);
+        local.mouse_page(-1);
+        assert_eq!(location(&host), location(&local));
     }
 
     /// 无候选时不得有任何动作（也不该 panic）。

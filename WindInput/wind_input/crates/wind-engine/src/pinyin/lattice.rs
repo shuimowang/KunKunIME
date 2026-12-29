@@ -36,7 +36,7 @@ use wind_dict::manager::DictManager;
 /// （结构助词）与 `dé`（得到）共码，只能一并放行，这是无调码的固有上界，不是疏漏。
 ///
 /// 单读音的字（我/你/是/不…）登记其唯一读音即可，判据对它们等价于旧的「只问字形」。
-fn function_word_readings(w: &str) -> Option<&'static [&'static str]> {
+pub(super) fn function_word_readings(w: &str) -> Option<&'static [&'static str]> {
     Some(match w {
         // —— 助词 ——
         "了" => &["le"],
@@ -327,6 +327,30 @@ pub(crate) const DICT_TOTAL: f64 = 242_154_693.0;
 // 同时考察单字序列，避免专用词偶然少占一个节点便压倒日常句子。
 const UNCOMMON_PAIR_WEIGHT: i32 = 128;
 const COMMON_WORD_WEIGHT: i32 = 1024;
+
+/// For a rare two-syllable word crossing a common word, back off towards
+/// its two characters. Keep the full backoff for genuinely sparse pairs,
+/// tapering continuously across the last octave of the frequency range.
+fn overlapping_pair_score(word: f64, split: f64, weight: i32) -> f64 {
+    let proportion =
+        (2.0 * (1.0 - f64::from(weight) / f64::from(UNCOMMON_PAIR_WEIGHT))).clamp(0.0, 1.0);
+    let discount = (word - split).clamp(0.0, DICT_TOTAL.ln());
+    word - proportion * discount
+}
+
+#[test]
+fn overlapping_pairs_approach_their_lexical_score_continuously() {
+    let threshold = UNCOMMON_PAIR_WEIGHT;
+    let score = |w| overlapping_pair_score(-9.0, -21.0, w);
+    assert_eq!(score(0), -21.0);
+    assert_eq!(score(threshold / 2), -21.0);
+    assert_eq!(score(threshold), -9.0);
+    for w in 1..=threshold + 1 {
+        assert!((0.0..=0.25).contains(&(score(w) - score(w - 1))));
+    }
+    assert_eq!(overlapping_pair_score(-12.0, -9.0, 8), -12.0);
+    assert_eq!(overlapping_pair_score(-9.0, -200.0, 3), -9.0 - DICT_TOTAL.ln());
+}
 
 /// 节点对数概率打分（对齐 Go lattice calcLogProb + 惩罚/加成）。
 ///
@@ -658,7 +682,7 @@ impl LatticeBuilder {
                         && q < input_len
                         && hit.weight < UNCOMMON_PAIR_WEIGHT
                     {
-                        uncommon_pairs.push((q, nodes[q].len()));
+                        uncommon_pairs.push((q, nodes[q].len(), hit.weight));
                     }
                     let log_prob = score_node(&hit.text, code, hit.weight)
                         - AMBIGUOUS_PENALTY * graph.ambiguous_count(p, q, &offsets) as f64;
@@ -743,7 +767,7 @@ impl LatticeBuilder {
             }
         }
 
-        for (end, index) in uncommon_pairs {
+        for (end, index, weight) in uncommon_pairs {
             let node = &nodes[end][index];
             let split = node.start + node.syllables[0].len();
             if !common_suffixes.contains(&(node.start, split))
@@ -773,8 +797,7 @@ impl LatticeBuilder {
             };
             let split_score = char_score(node.start, split, first) + char_score(split, end, second);
             // 回退有下限，避免一个生僻字抹掉整词；仍用同一个节点参与语法模型的搭配打分。
-            let backed_off = split_score.clamp(node.log_prob - DICT_TOTAL.ln(), node.log_prob);
-            nodes[end][index].log_prob = backed_off;
+            nodes[end][index].log_prob = overlapping_pair_score(node.log_prob, split_score, weight);
         }
         nodes
     }

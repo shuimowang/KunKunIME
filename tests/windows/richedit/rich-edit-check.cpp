@@ -78,11 +78,24 @@ static std::vector<std::wstring> candidateList(ITfUIElementMgr *ui) {
     }
     return words;
 }
+// Keep this mode separate from installed-visible. Only the process-local TSF
+// manager sees test key events. All input queues must be detached before testing.
+static HWND localWindow = nullptr, localEditor = nullptr;
+static DWORD idleStamp = 0;
+static bool localFocus() {
+    LASTINPUTINFO last{sizeof(last)};
+    GUITHREADINFO gui{sizeof(gui)};
+    return GetLastInputInfo(&last) && last.dwTime == idleStamp &&
+           GetForegroundWindow()==localWindow && GetFocus()==localEditor &&
+           GetGUIThreadInfo(0,&gui) && gui.hwndFocus==localEditor;
+}
 static bool key(ITfKeystrokeMgr *keys, UINT vk) {
+    if (localWindow) need(localFocus(), "User active or local test no longer focused");
     const LPARAM down = 1 | (static_cast<LPARAM>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)) << 16);
     BOOL handled=FALSE;
     check(keys->TestKeyDown(vk,down,&handled), "TestKeyDown");
     if (!handled) return false;
+    if (localWindow) need(localFocus(), "Focus moved before KeyDown");
     check(keys->KeyDown(vk,down,&handled), "KeyDown");
     const LPARAM up = down | static_cast<LPARAM>(0xc0000000u);
     BOOL release=FALSE; check(keys->TestKeyUp(vk,up,&release), "TestKeyUp");
@@ -131,22 +144,36 @@ static void checkText(ITfKeystrokeMgr *keys, ITfUIElementMgr *ui, HWND editor,
     pump(180);
     // Dismiss the next-word suggestion composition before inspecting the persisted text.
     guardedKey(keys,VK_ESCAPE,true);pump(150);
+    if(localWindow)need(localFocus(),"User active before document verification");
     const auto live=editorText(editor);
     std::printf("actual_RichEdit_text=%s\n",utf8(live).c_str());
     need(live==previous+expected,"Committed RichEdit document does not match expected text");
 }
 int wmain(int argc,wchar_t **argv) {
-    if(argc!=3){std::puts("usage: rich-edit-check <KunKunIME.exe> local|direct|installed|installed-visible");return 2;}
+    if(argc!=3){std::puts("usage: rich-edit-check <KunKunIME.exe> local|local-foreground|direct|installed|installed-visible");return 2;}
     setvbuf(stdout,nullptr,_IONBF,0);
     try {
         checkServer(fs::absolute(argv[1]));
         const std::wstring mode=argv[2];
         const bool visible=mode==L"installed-visible";
-        need(mode==L"local" || mode==L"installed" || visible || mode==L"direct","Unknown test mode");
+        const bool interactive = mode==L"local-foreground";
+        need(mode==L"local" || interactive || mode==L"installed" || visible || mode==L"direct","Unknown test mode");
+        const auto privateDll = fs::absolute(argv[0]).parent_path()/L"kunkun_tsf.dll";
+        if (interactive) {
+            need(fs::is_regular_file(privateDll), "Missing process-local TSF component");
+            need(fs::is_regular_file(fs::absolute(argv[1]).parent_path()/L"portable_mode"),"A portable test service is required");
+            LASTINPUTINFO last{sizeof(last)};
+            need(GetLastInputInfo(&last) && GetTickCount() - last.dwTime >= 15000,
+                 "Not idle, no test window opened");
+            idleStamp = last.dwTime;
+            for (int vk : {VK_SHIFT,VK_CONTROL,VK_MENU,VK_LWIN,VK_RWIN})
+                need(!(GetAsyncKeyState(vk)&0x8000), "User is holding a modifier");
+            need(!(GetKeyState(VK_CAPITAL)&1), "Caps Lock is on, not changing it for this test");
+        }
         RestoreWindow restore;
-        previousWindow=visible ? GetForegroundWindow() : nullptr;
+        previousWindow=(visible || interactive) ? GetForegroundWindow() : nullptr;
         std::wstring desktopName=L"KunKunIME-QA-"+std::to_wstring(GetCurrentProcessId());
-        if (!visible) {
+        if (!visible && !interactive) {
             HDESK desk=CreateDesktopW(desktopName.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);
             need(desk && SetThreadDesktop(desk), "Could not create isolated non-input desktop");
         }
@@ -167,12 +194,26 @@ int wmain(int argc,wchar_t **argv) {
         need(wnd && ed,"Create RichEdit window");
         SendMessageW(ed,EM_SETEDITSTYLE,SES_USECTF,SES_USECTF);
         const auto current=GetCurrentThreadId();
-        const auto other=visible && previousWindow ? GetWindowThreadProcessId(previousWindow,nullptr):0;
-        const bool attach=other && other!=current && AttachThreadInput(current,other,TRUE);
+        const auto other=previousWindow ? GetWindowThreadProcessId(previousWindow,nullptr):0;
         if(visible){realWindow=wnd; realEditor=ed;}
+        if(interactive) {
+            LASTINPUTINFO last{sizeof(last)};
+            need(GetLastInputInfo(&last) && last.dwTime == idleStamp, "User became active");
+            localWindow=wnd; localEditor=ed;
+            SetWindowTextW(wnd,L"困困输入法 · 本机上屏验证（操作鼠标或键盘会停止）");
+        }
+        // Restore independent dispatch before any TSF callbacks from the test.
+        const bool attach=other && other!=current && AttachThreadInput(current,other,TRUE);
         ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);SetActiveWindow(wnd);SetFocus(ed);
-        if(attach)AttachThreadInput(current,other,FALSE);
+        if(attach)need(!!AttachThreadInput(current,other,FALSE),"Failed to detach before testing");
         pump(320);
+        if(interactive) {
+            GUITHREADINFO info{sizeof(info)};
+            const bool currentEditor=GetGUIThreadInfo(0,&info) && info.hwndFocus==ed;
+            std::printf("owned_foreground=%d owned_focus=%d gui_focus=%d idle=%d\n",
+                       GetForegroundWindow()==wnd,GetFocus()==ed,currentEditor,localFocus());
+            need(localFocus(), "Owned edit box was not granted foreground or user resumed");
+        }
         if(visible)need(GetForegroundWindow()==wnd && GetFocus()==ed,"Could not focus designated RichEdit; no input sent");
         ComPtr<ITfDocumentMgr> focused;check(mgr->GetFocus(&focused),"GetFocus");
         std::printf("editor_focus=%d tsf_document=%d mode=%s\n",GetFocus()==ed,!!focused,utf8(mode).c_str());
@@ -187,8 +228,8 @@ int wmain(int argc,wchar_t **argv) {
             TfClientId tipId;check(clients->GetClientId(cls,&tipId),"GetClientId");
             check(tip->Activate(mgr.Get(),tipId),"TIP Activate");
         } else {
-            if(mode==L"local") {
-                const wchar_t label[]=L"困困输入法";const auto dll=fs::absolute(argv[1]).parent_path()/L"kunkun_tsf.dll";
+            if(mode==L"local" || interactive) {
+                const wchar_t label[]=L"困困输入法";const auto dll=interactive ? privateDll : fs::absolute(argv[1]).parent_path()/L"kunkun_tsf.dll";
                 check(pm->RegisterProfile(cls,0x0804,profile,label,ARRAYSIZE(label)-1,dll.c_str(),
                                           static_cast<ULONG>(dll.native().size()),0,nullptr,0,TRUE,TF_RP_LOCALPROCESS),
                       "RegisterProfile(LOCALPROCESS)");
@@ -203,6 +244,10 @@ int wmain(int argc,wchar_t **argv) {
         pump(550);
         HMODULE loaded=GetModuleHandleW(L"kunkun_tsf.dll");
         wchar_t modulePath[32768];need(loaded && GetModuleFileNameW(loaded,modulePath,ARRAYSIZE(modulePath)), "KunKunIME text service DLL was not loaded");
+        if (interactive) {
+            need(fs::equivalent(privateDll,modulePath),"The linked DLL must be the private test component");
+            need(localFocus(),"Focus moved after process-local registration");
+        }
         if(mode==L"installed" || visible) {
             wchar_t installed[32768]; DWORD bytes=sizeof(installed);
             const auto reg = RegGetValueW(HKEY_LOCAL_MACHINE,
@@ -217,6 +262,11 @@ int wmain(int argc,wchar_t **argv) {
         HRESULT foregroundResult=keys->GetForeground(&foregroundClass);
         std::printf("TSF_foreground_class_result=%08lx matches=%d OS_foreground_is_test=%d\n",
                     long(foregroundResult),foregroundClass==cls,GetForegroundWindow()==wnd);
+        BOOL threadFocus=FALSE;
+        check(mgr->IsThreadFocus(&threadFocus),"IsThreadFocus");
+        std::printf("TSF_thread_focus=%d local_dispatch=%d\n",threadFocus,interactive);
+        if(interactive)need(threadFocus && SUCCEEDED(foregroundResult) && foregroundClass==cls,
+                            "TSF foreground service is not the expected one");
         const std::pair<const wchar_t*,const wchar_t*> inputs[]={
             {L"beijingdaxue", L"北京大学"}, {L"shurufa",L"输入法"},
             {L"yongpinyinxieyipianwenzhang",L"用拼音写一篇文章"}, {L"bailixuance",L"百里玄策"}
@@ -227,7 +277,7 @@ int wmain(int argc,wchar_t **argv) {
             expected += input.second;
         }
         if(tip)check(tip->Deactivate(),"TIP Deactivate");
-        if(visible && GetForegroundWindow()==wnd && IsWindow(previousWindow))SetForegroundWindow(previousWindow);
+        if((visible || (interactive && localFocus())) && GetForegroundWindow()==wnd && IsWindow(previousWindow))SetForegroundWindow(previousWindow);
         DestroyWindow(wnd);pump(80);check(mgr->Deactivate(),"ThreadMgr Deactivate");
         std::puts("PASS: four full-Pinyin commits delivered through the new TSF DLL to RichEdit");
         return 0;

@@ -19,6 +19,18 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// 一次导入涉及的完整集合。空字段表示保留该分段。
+#[derive(Default)]
+pub struct DictionaryReplacement {
+    pub user: Vec<UserWord>,
+    pub temp: Vec<TempWord>,
+    pub freq: Vec<(String, String, FreqRec)>,
+    pub shadow: Option<(
+        Arc<crate::text::table::TextTable>,
+        crate::text::table::TableImport,
+    )>,
+}
+
 pub struct Runtime {
     ud: Arc<UserData>,
     words_gen: Mutex<HashMap<String, u64>>,
@@ -43,6 +55,73 @@ impl Runtime {
 
     pub fn data(&self) -> &Arc<UserData> {
         &self.ud
+    }
+
+    pub fn replace_dictionary(
+        &self,
+        schema: &str,
+        input: DictionaryReplacement,
+    ) -> anyhow::Result<UserImportCounts> {
+        self.import_dictionary(schema, input, true)
+    }
+
+    pub fn import_dictionary(
+        &self,
+        schema: &str,
+        input: DictionaryReplacement,
+        replace: bool,
+    ) -> anyhow::Result<UserImportCounts> {
+        use crate::engine::ImportRows;
+        use crate::record::Target;
+        let mut counts = UserImportCounts::default();
+        let mut tables = Vec::new();
+        if !input.user.is_empty() {
+            let (rows, stats) = Self::replacement_user_rows(&input.user)?;
+            let plan = if replace {
+                counts = stats;
+                ImportRows::Replace(rows)
+            } else {
+                ImportRows::MergeWords {
+                    rows,
+                    classify: Box::new(|base| {
+                        let effects = Self::classify_against(&input.user, |code, text| {
+                            base.binary_search_by(|e| {
+                                (e.code.as_str(), e.text.as_str()).cmp(&(code, text))
+                            })
+                            .ok()
+                            .map(|i| (base[i].weight, base[i].boundary))
+                        });
+                        for effect in effects {
+                            counts.add(effect);
+                        }
+                    }),
+                }
+            };
+            tables.push((Target::User, plan));
+        }
+        if !input.temp.is_empty() {
+            let merge = |base| Self::merged_temp_rows(base, &input.temp);
+            let plan = if replace {
+                ImportRows::Replace(merge(vec![]))
+            } else {
+                ImportRows::MergeTable(Box::new(merge))
+            };
+            tables.push((Target::Temp, plan));
+        }
+        if !input.freq.is_empty() {
+            let merge = |base| Self::merged_freq_rows(base, &input.freq);
+            let plan = if replace {
+                ImportRows::Replace(merge(vec![]))
+            } else {
+                ImportRows::MergeTable(Box::new(merge))
+            };
+            tables.push((Target::Freq, plan));
+        }
+        self.ud.commit_import(schema, tables, input.shadow)?;
+        if !input.user.is_empty() || !input.temp.is_empty() {
+            self.bump_words(schema);
+        }
+        Ok(counts)
     }
 
     /// 设置页的批量删除走一次文本提交；只有用户词和临时词影响候选索引代次。

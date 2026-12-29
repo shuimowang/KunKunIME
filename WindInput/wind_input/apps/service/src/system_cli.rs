@@ -19,6 +19,7 @@ const USAGE: &str = "\
   register-ime                     注册困困输入法 TSF 组件（需管理员权限）
   register-ime enable              把困困加入当前用户的输入法列表
   register-ime status --json       检查当前构建的注册和启用状态
+  register-ime component-status --json  核对已注册的 64 位和 32 位组件
   register-ime default-status --json   查看当前用户的 Windows 登录默认输入法
   register-ime set-default --json      将已注册并启用的困困设为登录默认
   register-ime reset-default --json    恢复按语言列表自动选择

@@ -231,8 +231,15 @@ impl Store {
         rows: &[wdict::WordIo],
     ) -> anyhow::Result<usize> {
         self.check_learned_not_held(wind_userdata::record::Target::Temp, schema)?;
-        let rows: Vec<wind_userdata::runtime::TempWord> = rows
-            .iter()
+        let n = self
+            .runtime()
+            .import_temp_rows(schema, &Self::temp_rows(rows))?;
+        self.bump_words_gen(schema);
+        Ok(n)
+    }
+
+    pub(crate) fn temp_rows(rows: &[wdict::WordIo]) -> Vec<wind_userdata::runtime::TempWord> {
+        rows.iter()
             .map(|r| {
                 // code 列可能是带空格的音节码 → 拆成扁平码 + 边界。
                 // ★ `WordIo::boundary` 优先于空格载体：导入闸口的求解结果走这个字段送进来，
@@ -247,10 +254,7 @@ impl Store {
                     boundary: r.boundary.unwrap_or(spaced_b),
                 }
             })
-            .collect();
-        let n = self.runtime().import_temp_rows(schema, &rows)?;
-        self.bump_words_gen(schema);
-        Ok(n)
+            .collect()
     }
 
     /// 清空某方案全部临时词（单写事务），返回删除条数。

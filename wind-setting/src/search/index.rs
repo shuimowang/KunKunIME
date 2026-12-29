@@ -465,6 +465,8 @@ const HANDWRITTEN: &[Handwritten] = &[
     #[cfg(windows)]
     Handwritten { id: "about:update", anchor: "about:update", page: "about", title: "检查更新", section: "软件更新", keywords: "升级 Windows 正式版 新版本 下载 GitHub", feature: "update_check" },
     #[cfg(windows)]
+    Handwritten { id: "about:components", anchor: "about:components", page: "about", title: "检查系统组件", section: "关于", keywords: "修复组件 重新注册 输入法 32位 64位 DLL TSF 升级", feature: "" },
+    #[cfg(windows)]
     Handwritten { id: "about:uninstall", anchor: "about:uninstall", page: "about", title: "卸载困困输入法", section: "关于", keywords: "删除 移除 注册 卸载向导 Windows", feature: "" },
     Handwritten { id: "mcp:main", anchor: "mcp:main", page: "mcp", title: "AI 助手接入（MCP）", section: "接入指南", keywords: "Codex Agent 智能体 客户端 配置 命令 stdio 词库管理 管理词库 更改设置", feature: "" },
     #[cfg(windows)]

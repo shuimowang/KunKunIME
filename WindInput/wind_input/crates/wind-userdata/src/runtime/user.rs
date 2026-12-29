@@ -56,7 +56,7 @@ pub struct UserImportCounts {
 }
 
 impl UserImportCounts {
-    fn add(&mut self, e: RowEffect) {
+    pub(super) fn add(&mut self, e: RowEffect) {
         match e {
             RowEffect::Added => self.added += 1,
             RowEffect::Updated => self.updated += 1,
@@ -231,21 +231,66 @@ impl Runtime {
 
     /// 逐行分类（导入预览与导入共用）：同批重复的键，第二次出现按「本批已合并」的结果判定。
     pub fn classify_user_rows(&self, schema: &str, rows: &[UserWord]) -> Vec<RowEffect> {
-        let mut seen: std::collections::HashMap<(&str, &str), (i32, u64)> =
-            std::collections::HashMap::new();
+        Self::classify_against(rows, |code, text| {
+            self.ud
+                .get(U, schema, code, text)
+                .map(|e| (e.weight, e.boundary))
+        })
+    }
+
+    pub(super) fn classify_against(
+        rows: &[UserWord],
+        lookup: impl Fn(&str, &str) -> Option<(i32, u64)>,
+    ) -> Vec<RowEffect> {
+        let mut seen = std::collections::HashMap::new();
         rows.iter()
             .map(|r| {
                 let key = (r.code.as_str(), r.text.as_str());
-                let existing = seen.get(&key).copied().or_else(|| {
-                    self.ud
-                        .get(U, schema, &r.code, &r.text)
-                        .map(|e| (e.weight, e.boundary))
-                });
+                let existing = seen.get(&key).copied().or_else(|| lookup(key.0, key.1));
                 let (effect, merged) = merge_row(existing, r);
                 seen.insert(key, merged);
                 effect
             })
             .collect()
+    }
+
+    /// 先在空集合中执行与合并相同的去重规则，再一次写入完整的新词表。
+    /// 旧词条不参与权重比较，重复输入以首次出现的顺序为准。
+    pub(super) fn replacement_user_rows(
+        rows: &[UserWord],
+    ) -> anyhow::Result<(Vec<SnapshotEntry>, UserImportCounts)> {
+        anyhow::ensure!(!rows.is_empty(), "没有有效词条，已取消替换");
+        let mut counts = UserImportCounts::default();
+        let mut by_key = std::collections::HashMap::with_capacity(rows.len());
+        let mut next: Vec<SnapshotEntry> = Vec::with_capacity(rows.len());
+        for row in rows {
+            check_len(&row.code, &row.text)?;
+            anyhow::ensure!(
+                !row.code.is_empty() && !row.text.is_empty(),
+                "编码或词条为空，已取消替换"
+            );
+            let key = (row.code.as_str(), row.text.as_str());
+            let index = *by_key.entry(key).or_insert(next.len());
+            let prev = next.get(index).map(|r| (r.weight, r.boundary));
+            let (effect, (weight, boundary)) = merge_row(prev, row);
+            counts.add(effect);
+            if let Some(entry) = next.get_mut(index) {
+                (entry.boundary, entry.weight) = (boundary, weight);
+            } else {
+                next.push(SnapshotEntry {
+                    code: row.code.clone(),
+                    text: row.text.clone(),
+                    boundary,
+                    weight,
+                    count: 0,
+                    created_at: 0,
+                    last_used: 0,
+                    flags: 0,
+                    order: 0,
+                });
+            }
+        }
+        Ok((next, counts))
     }
 
     /// 导入（合并）：已存在取 max 权重、补 0 边界；新词按行序追加。已绑定文本时立即折回进文本——

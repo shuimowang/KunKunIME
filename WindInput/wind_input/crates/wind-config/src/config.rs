@@ -9035,6 +9035,24 @@ fn load_custom_manifest() -> Option<CustomManifest> {
 }
 
 impl Config {
+    /// 升级器原样保留手动改过的随包配置。对困困发行版，从编译时的
+    /// 产品默认值补齐旧文件未定义的键。现有键（包括数组）和用户层优先，
+    /// 无需改写 TOML 或另存备份。运行时与恢复默认/剪枝必须走同一通路。
+    fn merge_custom_layer(
+        merged: &mut toml::Value,
+        manifest: Option<&CustomManifest>,
+        layer: toml::Value,
+    ) -> anyhow::Result<()> {
+        if manifest.is_some_and(|m| m.custom.id == "kunkun-pinyin") {
+            let mut defaults: toml::Value =
+                toml::from_str(include_str!("../../../../data_custom/config.toml"))?;
+            Self::migrate_user_layer_value(&mut defaults);
+            merge_value(merged, defaults);
+        }
+        merge_value(merged, layer);
+        Ok(())
+    }
+
     /// 四层合并加载：默认值 → `data/config.toml` → `data_custom/config.toml` → 用户配置。
     ///
     /// 合并方式：把各层的 `toml::Value`（默认值序列化得到）深合并（表递归、标量/数组后者覆盖），
@@ -9066,7 +9084,7 @@ impl Config {
                 Self::read_toml_value_reporting(&custom_config, "custom", &mut unparsable)
             {
                 Self::migrate_user_layer_value(&mut v);
-                merge_value(&mut merged, v);
+                Self::merge_custom_layer(&mut merged, Self::custom_manifest(), v)?;
                 info!("Loaded custom config: {}", custom_config.display());
             }
         }
@@ -9696,7 +9714,7 @@ impl Config {
                 // 出厂基线里仍是 22，剪枝会把用户显式设的 22 当成「等于默认」删掉，
                 // 违反「清理前后 load 结果逐键相同」。
                 Self::migrate_user_layer_value(&mut v);
-                merge_value(&mut merged, v);
+                Self::merge_custom_layer(&mut merged, Self::custom_manifest(), v)?;
             }
         }
         Ok(merged)
@@ -10807,7 +10825,12 @@ impl Config {
         //
         // 故走三步：容错解析救回尽量多的内容 → **先把原件备份出去** → 拿救回的部分当种子写回。
         // 备份是这条路径能成立的前提：写回会永久丢掉被跳过的那几行，没有备份就是数据损毁。
-        let existing = std::fs::read_to_string(&file).unwrap_or_default();
+        // 当前文件可能被锁定、不可读或编码异常。只有本就不存在时才允许从空配置起步。
+        let existing = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => anyhow::bail!("无法读取现有配置 {}，已取消写入。{e}", file.display()),
+        };
         let parsed = parse_toml_lenient(&existing);
         if !parsed.is_clean() {
             // ★ 备份**失败就拒绝写回**，不是记一句日志接着写。
@@ -11212,6 +11235,31 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kunkun_upgrade_preserves_edits_and_inherits_missing_defaults() {
+        let edition: CustomManifest =
+            toml::from_str(include_str!("../../../../data_custom/custom.toml")).unwrap();
+        let base = "[schema.pinyin.completion]\nmax_extra_syllables = 5\n";
+        let previous = "[schema.pinyin.completion]\nmin_syllables = 3\n# 本地的说明\n";
+        let mut settings: toml::Value = toml::from_str(base).unwrap();
+        let layer: toml::Value = toml::from_str(previous).unwrap();
+        Config::merge_custom_layer(&mut settings, Some(&edition), layer.clone()).unwrap();
+        let completion = &settings["schema"]["pinyin"]["completion"];
+        assert_eq!(completion["max_extra_syllables"].as_integer(), Some(0));
+        assert_eq!(completion["min_syllables"].as_integer(), Some(3));
+
+        let explicit: toml::Value =
+            toml::from_str("[schema.pinyin.completion]\nmax_extra_syllables=2").unwrap();
+        Config::merge_custom_layer(&mut settings, Some(&edition), explicit).unwrap();
+        assert_eq!(settings["schema"]["pinyin"]["completion"]["max_extra_syllables"].as_integer(), Some(2));
+        merge_value(&mut settings, toml::from_str(base).unwrap());
+        assert_eq!(settings["schema"]["pinyin"]["completion"]["max_extra_syllables"].as_integer(), Some(5));
+
+        let mut external: toml::Value = toml::from_str(base).unwrap();
+        Config::merge_custom_layer(&mut external, Some(&CustomManifest::default()), layer).unwrap();
+        assert_eq!(external["schema"]["pinyin"]["completion"]["max_extra_syllables"].as_integer(), Some(5));
+    }
 
     /// 语法模型的平台覆盖只在取用时挑：桌面看基线（出厂关），移动端看 [mobile.grammar]
     /// （出厂开随包小模型），且挑的时候不改动 Config 本身。

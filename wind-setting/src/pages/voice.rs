@@ -45,12 +45,15 @@ fn summary(st: &AppState) -> String {
     if keys.is_empty() {
         "已关闭".into()
     } else {
-        let shortcuts = keys.iter()
+        let shortcuts = keys
+            .iter()
             .map(|key| key_label(key))
             .collect::<Vec<_>>()
             .join("、");
         if keys.iter().any(|key| is_voice_ctrl_win(key)) {
-            format!("{shortcuts} · 使用困困输入法时，同时轻按两键，半秒内松开。避免与其他软件的全局快捷键重复。")
+            format!(
+                "{shortcuts} · 使用困困输入法时，同时轻按两键，半秒内松开。避免与其他软件的全局快捷键重复。"
+            )
         } else {
             format!("{shortcuts} · 使用困困输入法时生效")
         }
@@ -72,6 +75,44 @@ impl Review {
             prefix,
             result,
             selected,
+        }
+    }
+
+    fn context_label(&self, index: usize) -> String {
+        let item = &self.result.corrections[index];
+        let text = &self.result.original;
+        let before = &text[..item.start];
+        let after = &text[item.end..];
+        let start = before.char_indices().rev().nth(4).map_or(0, |(pos, _)| pos);
+        let end = after
+            .char_indices()
+            .nth(5)
+            .map_or(after.len(), |(pos, _)| pos);
+        let excerpt = format!(
+            "{}「{}」{}",
+            &before[start..],
+            &text[item.start..item.end],
+            &after[..end]
+        );
+        format!(
+            "第 {} 处 · {}",
+            index + 1,
+            excerpt.replace(['\n', '\r', '\t'], " ")
+        )
+    }
+
+    fn choice_label(&self, index: usize, replacement: Option<&str>) -> String {
+        let item = &self.result.corrections[index];
+        let original = &self.result.original[item.start..item.end];
+        let choice = match replacement {
+            None => format!("保留「{original}」"),
+            Some(word) => format!("{original} → {word}"),
+        };
+        // 用方向键选择会跳过上下文标题，每个可聚焦项也要能单独辨认。
+        if self.result.corrections.len() > 1 {
+            format!("第 {} 处 · {choice}", index + 1)
+        } else {
+            choice
         }
     }
 
@@ -333,7 +374,7 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
         );
 
     let sample = signal(String::new());
-    let test_hint = signal("点入下方输入框开始试说，每次聚焦只运行一次命令。".to_owned());
+    let test_hint = signal(String::new());
     let test_attempt = signal(0u64);
     let tasks = state.net.clone();
     let running = signal(None);
@@ -350,14 +391,32 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
         .spacing(8)
         .padding_xy(0, 8)
         .child(
-            Element::label("先在上方选择 Quicker 动作或填写命令，再点下面的输入框试说。")
-                .width_match().font_size(12.5).max_lines(2).fg_role(Role::TextMuted)
+            Element::label("先在上方选择 Quicker 动作或填写命令，再到这里试说。")
+                .width_match()
+                .font_size(12.5)
+                .max_lines(2)
+                .fg_role(Role::TextMuted)
                 .visible_when(move || command_text.with(|cmd| cmd.trim().is_empty())),
         )
         .child(
+            Element::label(
+                "点击或按 Tab 移入试说框都会运行一次上方命令，移出后再次进入会重新启动。",
+            )
+            .width_match()
+            .font_size(12.5)
+            .max_lines(2)
+            .fg_role(Role::TextMuted)
+            .visible_when(move || command_text.with(|cmd| !cmd.trim().is_empty())),
+        )
+        .child(
             Element::label_signal(test_hint)
-                .width_match().font_size(12.5).max_lines(3).fg_role(Role::TextMuted)
-                .visible_when(move || command_text.with(|cmd| !cmd.trim().is_empty())),
+                .width_match()
+                .font_size(12.5)
+                .max_lines(3)
+                .fg_role(Role::TextMuted)
+                .visible_when(move || {
+                    !test_hint.get().is_empty() && command_text.with(|cmd| !cmd.trim().is_empty())
+                }),
         )
         .child(
             Element::text_input(sample, "识别结果会显示在这里")
@@ -405,13 +464,15 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                                 "本次听写没有返回文字。".into()
                             }
                             Some(Ok(result)) => {
-                                let message = if let Some(error) = &result.warning {
-                                    format!("已填入原文。校对暂不可用：{error}")
-                                } else if result.corrections.is_empty() {
-                                    "已填入识别原文。".into()
+                                let message = if result.corrections.is_empty() {
+                                    "已填入识别原文。"
                                 } else {
-                                    "已填入原文，可以从「校对建议」选择词库中的写法。".into()
+                                    "原文已填入，可从「校对建议」逐处选择。"
                                 };
+                                let message = format!(
+                                    "{message}{}",
+                                    result.warning.as_deref().unwrap_or_default()
+                                );
                                 let next = Review::new(sample.get(), result);
                                 sample.set(next.text());
                                 review_revision.set(sample.version());
@@ -449,18 +510,20 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                             let state = review.get();
                             let mut items = Vec::new();
                             for (index, item) in state.result.corrections.iter().enumerate() {
-                                let original = &state.result.original[item.start..item.end];
                                 let selected = state.selected[index].as_deref();
                                 if index > 0 {
                                     items.push(MenuItem::separator());
                                 }
+                                if state.result.corrections.len() > 1 {
+                                    items.push(
+                                        MenuItem::run(state.context_label(index), |_| {}, false)
+                                            .enabled(false),
+                                    );
+                                }
                                 for option in std::iter::once(None)
                                     .chain(item.alternatives.iter().map(|s| Some(s.as_str())))
                                 {
-                                    let label = option.map_or_else(
-                                        || format!("保留「{original}」"),
-                                        |word| format!("{original} → {word}"),
-                                    );
+                                    let label = state.choice_label(index, option);
                                     let is_selected = selected == option;
                                     let replacement = option.map(str::to_owned);
                                     items.push(MenuItem::run(
@@ -498,7 +561,7 @@ pub(crate) fn build(app: &Rc<RefCell<AppState>>) -> Element {
                             test_attempt.update(|n| *n = n.wrapping_add(1));
                             review.set(Review::default());
                             sample.set(String::new());
-                            test_hint.set("点入下方输入框开始试说，每次聚焦只运行一次命令。".into());
+                            test_hint.set(String::new());
                         }),
                 ),
         );
@@ -567,11 +630,37 @@ mod tests {
             },
         );
         assert_eq!(review.text(), "试说：沈燕遇见沈燕");
+        assert_eq!(review.context_label(0), "第 1 处 · 「沈燕」遇见沈燕");
+        assert_eq!(review.context_label(1), "第 2 处 · 沈燕遇见「沈燕」");
         review.selected[1] = Some("沈彦之".into());
         review.selected[0] = Some("沈砚".into());
         assert_eq!(review.text(), "试说：沈砚遇见沈彦之");
         review.selected[0] = None;
         assert_eq!(review.text(), "试说：沈燕遇见沈彦之");
+    }
+
+    #[test]
+    fn voice_review_choices_identify_repeated_spans_without_numbering_one_span() {
+        let correction = |start| crate::voice_launch::Correction {
+            start,
+            end: start + "沈燕".len(),
+            alternatives: vec!["沈砚".into()],
+        };
+        let mut review = Review::new(
+            String::new(),
+            PracticeResult {
+                original: "沈燕又见沈燕".into(),
+                corrections: vec![correction(0), correction("沈燕又见".len())],
+                warning: None,
+            },
+        );
+        assert_eq!(review.choice_label(0, None), "第 1 处 · 保留「沈燕」");
+        assert_eq!(review.choice_label(1, None), "第 2 处 · 保留「沈燕」");
+        assert_eq!(review.choice_label(0, Some("沈砚")), "第 1 处 · 沈燕 → 沈砚");
+        assert_eq!(review.choice_label(1, Some("沈砚")), "第 2 处 · 沈燕 → 沈砚");
+        review.result.corrections.truncate(1);
+        assert_eq!(review.choice_label(0, None), "保留「沈燕」");
+        assert_eq!(review.choice_label(0, Some("沈砚")), "沈燕 → 沈砚");
     }
 
     #[test]

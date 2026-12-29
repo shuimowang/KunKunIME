@@ -63,6 +63,67 @@ pub fn build(
     max_seq: u64,
     entries: impl Iterator<Item = SnapshotEntry>,
 ) -> anyhow::Result<Snapshot> {
+    let (head, generation) = encode(dir, name, max_seq, entries)?;
+    crate::state::atomic_write(&meta_path(dir, name), &head)?;
+    remove_stale_wdats(dir, name, generation);
+    open(dir, name)?.ok_or_else(|| anyhow::anyhow!("刚建好的段打不开"))
+}
+
+/// 已经验证的新段。其 wdat 在独立代号路径，正式 sidecar 指向旧段直至全部文本就绪。
+/// 只在提交后清理旧段。回滚时若无法确认新段已不再被引用，留给下次换段清理。
+pub(crate) struct PendingGeneration {
+    dir: PathBuf,
+    name: String,
+    generation: Option<u64>,
+}
+
+impl PendingGeneration {
+    pub(crate) fn finish(mut self) {
+        remove_stale_wdats(&self.dir, &self.name, self.generation.take());
+    }
+}
+
+impl Drop for PendingGeneration {
+    fn drop(&mut self) {
+        let Some(generation) = self.generation else {
+            return;
+        };
+        match std::fs::read(meta_path(&self.dir, &self.name)) {
+            Ok(bytes)
+                if bytes
+                    .get(20..28)
+                    .is_some_and(|g| g != generation.to_le_bytes()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return,
+        }
+        let _ = std::fs::remove_file(wdat_path(&self.dir, &self.name, generation));
+    }
+}
+
+pub(crate) fn prepare(
+    dir: &Path,
+    name: &str,
+    max_seq: u64,
+    entries: impl Iterator<Item = SnapshotEntry>,
+) -> anyhow::Result<(Snapshot, crate::text::fold::StagedWrite, PendingGeneration)> {
+    let (head, generation) = encode(dir, name, max_seq, entries)?;
+    let pending = PendingGeneration {
+        dir: dir.to_path_buf(),
+        name: name.into(),
+        generation,
+    };
+    let sidecar = crate::text::fold::StagedWrite::metadata(meta_path(dir, name), head)?;
+    let snap = open_at(dir, name, sidecar.staged_path())?
+        .ok_or_else(|| anyhow::anyhow!("暂存的导入快照无法打开"))?;
+    Ok((snap, sidecar, pending))
+}
+
+fn encode(
+    dir: &Path,
+    name: &str,
+    max_seq: u64,
+    entries: impl Iterator<Item = SnapshotEntry>,
+) -> anyhow::Result<(Vec<u8>, Option<u64>)> {
     std::fs::create_dir_all(dir)?;
     let mut sw = WdatStreamWriter::new();
     let mut meta: Vec<u8> = Vec::new();
@@ -133,9 +194,7 @@ pub fn build(
 
     if n == 0 {
         // 零段也是快照：只有 sidecar（带水位），没有 wdat。
-        crate::state::atomic_write(&meta_path(dir, name), &meta_header(max_seq, 0, 0))?;
-        remove_stale_wdats(dir, name, None);
-        return open(dir, name)?.ok_or_else(|| anyhow::anyhow!("刚建好的空段打不开"));
+        return Ok((meta_header(max_seq, 0, 0), None));
     }
     let mut generation = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -145,17 +204,22 @@ pub fn build(
         generation += 1;
     }
     let wdat = wdat_path(dir, name, generation);
-    sw.build().emit(&wdat)?;
-    crate::state::fsync_file(&wdat)?;
-    #[cfg(test)]
-    if FAIL_BEFORE_META.with(|f| f.replace(false)) {
-        bail!("故障注入：wdat 已写、sidecar 未写");
+    let result = (|| -> anyhow::Result<()> {
+        sw.build().emit(&wdat)?;
+        crate::state::fsync_file(&wdat)?;
+        #[cfg(test)]
+        if FAIL_BEFORE_META.with(|f| f.replace(false)) {
+            bail!("故障注入：wdat 已写、sidecar 未写");
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&wdat);
+        return Err(error);
     }
     let mut head = meta_header(max_seq, n, generation);
     head.extend_from_slice(&meta);
-    crate::state::atomic_write(&meta_path(dir, name), &head)?;
-    remove_stale_wdats(dir, name, Some(generation));
-    open(dir, name)?.ok_or_else(|| anyhow::anyhow!("刚建好的段打不开"))
+    Ok((head, Some(generation)))
 }
 
 fn meta_header(max_seq: u64, n: u32, generation: u64) -> Vec<u8> {
@@ -205,11 +269,14 @@ fn remove_stale_wdats(dir: &Path, name: &str, keep: Option<u64>) {
 /// sidecar 不存在 ⇒ `Ok(None)`（零段）；在但头坏、指向的 wdat 不在或条目数对不上 ⇒ `Err`
 /// （调用方当零段，并对该目标整份回放日志）。
 pub fn open(dir: &Path, name: &str) -> anyhow::Result<Option<Snapshot>> {
-    let meta_path = meta_path(dir, name);
+    open_at(dir, name, &meta_path(dir, name))
+}
+
+fn open_at(dir: &Path, name: &str, meta_path: &Path) -> anyhow::Result<Option<Snapshot>> {
     if !meta_path.is_file() {
         return Ok(None);
     }
-    let meta = wind_dict::mapping::map_file(&std::fs::File::open(&meta_path)?)?;
+    let meta = wind_dict::mapping::map_file(&std::fs::File::open(meta_path)?)?;
     if meta.len() < META_HEADER
         || &meta[..4] != META_MAGIC
         || u16::from_le_bytes([meta[4], meta[5]]) != META_VERSION

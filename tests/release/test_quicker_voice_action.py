@@ -57,6 +57,21 @@ class QuickerVoiceActionTests(unittest.TestCase):
         self.assertEqual(stop["StepRunnerKey"], "sys:stop")
         self.assertEqual(stop["InputParams"]["return"]["Value"], '$="KKVOICE/2:" + {voiceText}')
 
+    def test_customization_notice_is_wired_separately_from_upgrade_failures(self):
+        action = BUILDER["build"](launcher_export())
+        payload = action["OperationPayload"]
+        self.assertTrue(any(v["Key"] == "upgradeNotice" for v in payload["Variables"]))
+        self.assertTrue(any(v["Key"] == "upgradeNotice" and v["IsOutput"]
+                            for v in payload["SubPrograms"][0]["Variables"]))
+        offer = payload["Steps"][-1]["IfSteps"][1]
+        upgrade = offer["IfSteps"][1]
+        apply, outcome = upgrade["IfSteps"][-2:]
+        self.assertEqual(apply["OutputParams"]["var:upgradeNotice"], "upgradeNotice")
+        self.assertEqual(apply["OutputParams"]["var:result"], "upgradeError")
+        notice = outcome["IfSteps"][1]
+        self.assertEqual(notice["IfSteps"][0]["InputParams"]["message"], {"VarKey": "upgradeNotice"})
+        self.assertEqual(BUILDER["build"](deepcopy(action)), action)
+
     def test_upgrade_previous_text_return_preserves_recorder_and_normal_steps(self):
         action = BUILDER["build"](launcher_export())
         steps = action["OperationPayload"]["Steps"]

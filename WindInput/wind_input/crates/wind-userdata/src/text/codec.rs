@@ -283,6 +283,13 @@ pub fn patch_decoded(
         .is_some_and(|i| i > 0 && body.as_bytes()[i - 1] == b'\r');
     let nl = if crlf { "\r\n" } else { "\n" };
     let idx = column_index(&doc, spec);
+    // 条目的值更新后也保留用户附加列，包括其中的制表符转义。
+    let extra: Vec<_> = doc
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, name)| (!spec.columns.iter().any(|(n, _)| n == name)).then_some(i))
+        .collect();
     // 新行：按文件列序的已转义字段
     let render_fields = |e: &SnapshotEntry| -> Vec<String> {
         doc.columns
@@ -343,12 +350,18 @@ pub fn patch_decoded(
                 } else {
                     ""
                 };
+                let old = lines[first].take().unwrap_or_default();
                 for &i in ls {
                     lines[i] = None;
                     line_entry[i] = None;
                 }
                 if let Some(e) = new {
-                    let f = render_fields(e);
+                    let mut f = render_fields(e);
+                    for &index in &extra {
+                        if let Some(raw) = old.trim_end_matches('\r').split('\t').nth(index) {
+                            f[index] = raw.to_owned();
+                        }
+                    }
                     let text = f.join("\t");
                     // 换上的行落在注释区里且以 # 开头 ⇒ 读回来是注释
                     let comment = text.starts_with('#') && cutoff_line.is_none_or(|c| first <= c);
@@ -577,6 +590,17 @@ mod tests {
             Some(e("a", "啊", 0, 7, 0, 9, 0)),
         );
         assert!(p(src, &FREQ, &edits).ends_with("啊\ta\t9\t7\n"));
+    }
+
+    #[test]
+    fn import_patch_retains_custom_fields_on_changed_frequency_rows() {
+        let src = "---\ncolumns: [text, code, note, last_used, count]\nwind: {kind: freq, escape: true}\n...\n啊\ta\t字\\t段\t1\t1\n";
+        let mut edits = BTreeMap::new();
+        edits.insert(
+            ("a".to_owned(), "啊".to_owned()),
+            Some(e("a", "啊", 0, 7, 0, 9, 0)),
+        );
+        assert!(p(src, &FREQ, &edits).ends_with("啊\ta\t字\\t段\t9\t7\n"));
     }
 
     #[test]

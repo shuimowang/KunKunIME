@@ -1070,9 +1070,41 @@ static void _AppendUtf8Section(std::vector<uint8_t>& frame, const wchar_t* text)
     frame.insert(frame.end(), utf8.begin(), utf8.end());
 }
 
+// Called on the owning TSF thread only. Never infer an OFF state from a
+// background thread, where GetKeyState reflects a different input queue.
+static bool ForegroundCapsSnapshot(uint8_t& caps)
+{
+    HWND foreground = GetForegroundWindow();
+    if (!foreground || GetWindowThreadProcessId(foreground, nullptr) != GetCurrentThreadId())
+        return false;
+    caps = static_cast<uint8_t>(GetKeyState(VK_CAPITAL) & 1);
+    return true;
+}
+
+void CIPCClient::SendCapsLockSnapshot(uint32_t documentEpoch)
+{
+    uint8_t caps = 0;
+    if (!IsConnected() || !ForegroundCapsSnapshot(caps))
+        return;
+
+    // CMD_EXT "caps.snapshot": token identifies the active TSF instance.
+    constexpr char kind[] = "caps.snapshot";
+    constexpr uint32_t kindLen = sizeof(kind) - 1;
+    constexpr uint32_t bodyLen = sizeof(_clientToken) + 1 + sizeof(documentEpoch);
+    uint8_t bytes[sizeof(kindLen) + kindLen + sizeof(bodyLen) + bodyLen] = {};
+    memcpy(bytes, &kindLen, sizeof(kindLen));
+    memcpy(bytes + 4, kind, kindLen);
+    memcpy(bytes + 4 + kindLen, &bodyLen, sizeof(bodyLen));
+    memcpy(bytes + 8 + kindLen, &_clientToken, sizeof(_clientToken));
+    bytes[8 + kindLen + sizeof(_clientToken)] = caps;
+    memcpy(bytes + sizeof(bytes) - sizeof(documentEpoch), &documentEpoch, sizeof(documentEpoch));
+    SendAsync(CMD_EXT, bytes, sizeof(bytes));
+}
+
 BOOL CIPCClient::SendFocusGained(int caretX, int caretY, int caretHeight, UINT64 inputScopeMask,
                                   bool disabled, uint8_t reason, int caretSource,
-                                  const wchar_t* windowClass, const wchar_t* windowTitle)
+                                  const wchar_t* windowClass, const wchar_t* windowTitle,
+                                  uint32_t documentEpoch)
 {
     if (!_ShouldAttemptOperation())
     {
@@ -1096,10 +1128,10 @@ BOOL CIPCClient::SendFocusGained(int caretX, int caretY, int caretHeight, UINT64
     payload.inputScopeMask = inputScopeMask;
     payload.disabled = disabled ? 1 : 0;
     payload.reason = reason;
-    // CARET_SRC_* 值域 0~7，压进 1 字节。越界值（不该出现）钳到 UNKNOWN 而不是截断，
+    // CARET_SRC_* 值域 0~10，压进 1 字节。越界值（不该出现）钳到 UNKNOWN 而不是截断，
     // 免得高位被切掉后恰好落在某个**有效**来源上，把「未知」伪装成「可信」。
     // ⚠ 上界跟着枚举走：写死成某个中间值，新增来源就会被这里静默钳成 UNKNOWN。
-    payload.caretSource = (caretSource >= 0 && caretSource <= CARET_SRC_PRE_REFLOW)
+    payload.caretSource = (caretSource >= 0 && caretSource <= CARET_SRC_WINDOW_ESTIMATE)
                               ? (uint8_t)caretSource
                               : (uint8_t)CARET_SRC_UNKNOWN;
 
@@ -1119,6 +1151,11 @@ BOOL CIPCClient::SendFocusGained(int caretX, int caretY, int caretHeight, UINT64
                  (const uint8_t*)&kNoBundleId + sizeof(kNoBundleId));
     _AppendUtf8Section(frame, windowClass);
     _AppendUtf8Section(frame, windowTitle);
+    uint8_t caps = 0xff; // Unknown is distinct from OFF.
+    ForegroundCapsSnapshot(caps);
+    frame.push_back(caps);
+    const auto* generation = reinterpret_cast<const uint8_t*>(&documentEpoch);
+    frame.insert(frame.end(), generation, generation + sizeof(documentEpoch));
 
     if (!_SendBinaryMessage(CMD_FOCUS_GAINED, frame.data(), (uint32_t)frame.size(), false /* sync */))
     {
@@ -1239,7 +1276,7 @@ BOOL CIPCClient::SendIMEDeactivated()
     return _SendBinaryMessage(CMD_IME_DEACTIVATED, &payload, sizeof(payload), true /* async */);
 }
 
-BOOL CIPCClient::SendIMEActivated()
+BOOL CIPCClient::SendIMEActivated(uint32_t documentEpoch)
 {
     if (!_ShouldAttemptOperation())
     {
@@ -1257,7 +1294,12 @@ BOOL CIPCClient::SendIMEActivated()
     // 异步化（见 BinaryProtocol.h::CMD_ACTIVATION_STATUS_PUSH 注释）：
     // Go 端 server.go::handleClient 收到 IME_ACTIVATED 立即回 Ack，HandleIMEActivated
     // 在 Ack 之后才执行，结果通过 push pipe 回送 CMD_ACTIVATION_STATUS_PUSH。
-    if (!_SendBinaryMessage(CMD_IME_ACTIVATED, &payload, sizeof(payload), true /* async */))
+    uint8_t frame[sizeof(payload) + 1 + sizeof(documentEpoch)] = {};
+    memcpy(frame, &payload, sizeof(payload));
+    frame[sizeof(payload)] = 0xff;
+    ForegroundCapsSnapshot(frame[sizeof(payload)]);
+    memcpy(frame + sizeof(payload) + 1, &documentEpoch, sizeof(documentEpoch));
+    if (!_SendBinaryMessage(CMD_IME_ACTIVATED, frame, sizeof(frame), true /* async */))
         return FALSE;
     _stateEstablished = TRUE;
     return TRUE;
@@ -2752,6 +2794,33 @@ void CIPCClient::_AsyncReaderLoop()
 
             _LogDebug(L"Async reader: received message cmd=0x%04X, len=%d", header.command, header.length);
 
+            // Only commit/update packets may be routed through an editor envelope.
+            // Never interpret other nested commands. Lengths include the inner header.
+            uint32_t documentEpoch = 0;
+            if (header.command == CMD_EXT)
+            {
+                constexpr char kind[] = "editor.action";
+                constexpr size_t kindLen = sizeof(kind) - 1;
+                constexpr size_t bodyOff = sizeof(IpcHeader) + 8 + kindLen;
+                constexpr size_t innerOff = bodyOff + sizeof(documentEpoch);
+                if (bytesRead < innerOff + sizeof(IpcHeader) || header.length != bytesRead - sizeof(IpcHeader))
+                    continue;
+                uint32_t n = 0;
+                memcpy(&n, buffer.data() + sizeof(IpcHeader), sizeof(n));
+                if (n != kindLen || memcmp(buffer.data() + sizeof(IpcHeader) + 4, kind, kindLen) != 0)
+                    continue;
+                memcpy(&n, buffer.data() + bodyOff - sizeof(n), sizeof(n));
+                if (n != bytesRead - bodyOff)
+                    continue;
+                memcpy(&documentEpoch, buffer.data() + bodyOff, sizeof(documentEpoch));
+                memcpy(&header, buffer.data() + innerOff, sizeof(header));
+                if (documentEpoch == 0 || header.version != PROTOCOL_VERSION ||
+                    (header.command != CMD_COMMIT_TEXT && header.command != CMD_UPDATE_COMPOSITION) ||
+                    header.length != bytesRead - innerOff - sizeof(header))
+                    continue;
+                bytesRead -= static_cast<DWORD>(innerOff);
+                memmove(buffer.data(), buffer.data() + innerOff, bytesRead);
+            }
             if (header.command == CMD_STATE_PUSH)
             {
                 // Parse state push
@@ -2931,7 +3000,7 @@ void CIPCClient::_AsyncReaderLoop()
 
                     if (callback && !response.text.empty())
                     {
-                        callback(response.text);
+                        callback(response.text, documentEpoch);
                     }
                 }
             }
@@ -3032,7 +3101,7 @@ void CIPCClient::_AsyncReaderLoop()
 
                     if (callback)
                     {
-                        callback(response.composition, response.caretPos);
+                        callback(response.composition, response.caretPos, documentEpoch);
                     }
                 }
             }

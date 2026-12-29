@@ -715,6 +715,7 @@ mod tests {
             "前置：无分段时码长内照常通配"
         );
         st.committed_segs.push(crate::coordinator::CommittedSeg {
+            pending: None,
             raw_code: "wo".into(),
             code: "wo".into(),
             text: "我".into(),

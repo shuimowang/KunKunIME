@@ -100,7 +100,7 @@ private:
     // ── Mouse interaction (UI thread) ───────────────────────────────────────
     // Hit-test client coords against the latest rect table. Returns the candidate
     // index (>=0), a page button (-1 up / -2 down), or INT_MIN for no hit.
-    int  _HitTest(int clientX, int clientY);
+    int  _HitTest(int clientX, int clientY, uint32_t* revision = nullptr);
     // Left click acts on RELEASE (HostClickPolicy.h): down records the hit, up selects
     // only if it is still over the same item.
     void _OnMouseDown(int clientX, int clientY);
@@ -191,6 +191,8 @@ private:
     // updates the baseline). All accesses are guarded by _rectLock.
     int  _lastHoverIndex;
     BOOL _trackingMouse;  // WM_MOUSELEAVE tracking armed (UI thread only)
+    uint32_t _contentRevision = 0; // Protected by _rectLock alongside _hitRects.
+    uint32_t _pressRevision = 0;   // UI thread only.
     int  _pressedHit;     // hit under the left-button press; INT_MIN = none (UI thread only)
 
     // Synthetic-move filter (UI thread only). When the candidate window repaints or

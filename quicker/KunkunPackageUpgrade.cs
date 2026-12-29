@@ -162,13 +162,32 @@ public static class KunkunPackageUpgrade
         return files;
     }
 
-    static List<Change> Plan(string root, Dictionary<string,string> incoming)
+    // Track skipped files separately from the journal. It must never own
+    // locally edited files, even when a later step rolls back.
+    sealed class UpgradePlan : List<Change>
+    {
+        public readonly List<string> Preserved = new List<string>();
+
+        public string Notice()
+        {
+            if (Preserved.Count == 0) return "";
+            var lines = new List<string> {
+                "已保留以下与原安装清单不同的文件。新版不会覆盖其中的现有设置："
+            };
+            if (Preserved.Any(n => Same(n, "data_custom/config.toml") || Same(n, "data/config.toml")))
+                lines.Add("拼音补全、快捷键等默认值可能受影响。请在设置中核对「词组最多超出」等选项。");
+            lines.AddRange(Preserved.Select(name => "• " + name));
+            return String.Join(Environment.NewLine, lines);
+        }
+    }
+
+    static UpgradePlan Plan(string root, Dictionary<string,string> incoming)
     {
         string manifestPath = Path.Combine(root, Inventory);
         bool hasManifest = File.Exists(manifestPath);
         var old = hasManifest ? ReadManifest(manifestPath) : new Dictionary<string,string>(Names);
         if (hasManifest) old[Inventory] = SumIfPresent(manifestPath);
-        var changes = new List<Change>();
+        var changes = new UpgradePlan();
         foreach (var name in old.Keys.Union(incoming.Keys, Names)
             .OrderBy(n => Same(n, Exe) ? 2 : Same(n, Inventory) ? 1 : 0).ThenBy(n => n, Names))
         {
@@ -180,7 +199,11 @@ public static class KunkunPackageUpgrade
             {
                 // Older bundles had no inventory. Their three fixed program images
                 // can be upgraded; existing data with uncertain ownership is kept.
-                if (!IsBinary(name)) continue;
+                if (!IsBinary(name))
+                {
+                    changes.Preserved.Add(name);
+                    continue;
+                }
                 if (hasManifest) throw Invalid("安装目录的程序组件曾被修改，已保留原文件：" + name);
                 if (FileVersionInfo.GetVersionInfo(Path.Combine(root, name)).ProductName != "困困输入法")
                     throw Invalid("安装目录含有无法确认归属的组件：" + name);
@@ -532,14 +555,14 @@ public static class KunkunPackageUpgrade
         }
     }
 
-    static void ApplyLocked(string program, string root, string archive, Version wanted, string digest, long length)
+    static string ApplyLocked(string program, string root, string archive, Version wanted, string digest, long length)
     {
         NoLinks(root);
         bool ready = RecoverLocked(root, false, out _);
         string txn = Path.Combine(root, Workspace);
         Version installed = ProductVersion(program);
         if (installed > wanted) throw Invalid("已安装的困困输入法版本更高，已取消降级。");
-        if (installed == wanted) return;
+        if (installed == wanted) return "";
         if (!ready) throw new IOException("上次升级的暂存文件仍无法清理，请检查安装目录的文件占用和权限。");
         if (Directory.Exists(txn)) txn += ".txn-" + Guid.NewGuid().ToString("N");
         // An interrupted or denied marker write must never leave an unowned
@@ -570,7 +593,7 @@ public static class KunkunPackageUpgrade
             Directory.CreateDirectory(stage);
             var incoming = Extract(archive, stage, wanted, digest, length);
             var changes = Plan(root, incoming);
-            WriteCommitFile(Path.Combine(txn, "plan.json"), JsonSerializer.SerializeToUtf8Bytes(changes));
+            WriteCommitFile(Path.Combine(txn, "plan.json"), JsonSerializer.SerializeToUtf8Bytes<List<Change>>(changes));
             service = MatchingService(program);
             CloseSettings(program, service == null ? -1 : service.Id);
             if (service != null)
@@ -589,6 +612,7 @@ public static class KunkunPackageUpgrade
                 if (change.After != null) Move(Path.Combine(stage, change.Path), file);
             }
             WriteCommitFile(Path.Combine(txn, "done"), new byte[] { 1 });
+            return changes.Notice();
         }
         finally
         {
@@ -634,11 +658,18 @@ public static class KunkunPackageUpgrade
 
     public static void Apply(string programPath, string archivePath, string newVersion, string sha256, long expectedBytes)
     {
+        ApplyWithNotice(programPath, archivePath, newVersion, sha256, expectedBytes);
+    }
+
+    public static string ApplyWithNotice(string programPath, string archivePath, string newVersion, string sha256, long expectedBytes)
+    {
         string root = InstalledRoot(programPath);
         Version wanted = ReleaseVersion(newVersion);
         try
         {
-            WithLock(root, () => ApplyLocked(Path.GetFullPath(programPath), root, archivePath, wanted, sha256, expectedBytes));
+            string notice = "";
+            WithLock(root, () => notice = ApplyLocked(Path.GetFullPath(programPath), root, archivePath, wanted, sha256, expectedBytes));
+            return notice;
         }
         catch (UnauthorizedAccessException)
         {

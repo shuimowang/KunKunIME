@@ -125,10 +125,11 @@ fn assert_partial_top_commit(
     assert_eq!(
         coord.debug_take_stat_events(),
         vec![
+            (source, "你".to_string()),
             (source, "好".to_string()),
             (CommitSource::Punctuation, "，".to_string()),
         ],
-        "被顶的高亮候选按本模式来源记一段，标点单独记"
+        "前缀、高亮候选按提交顺序各计一次，标点单独记"
     );
     assert_eq!(
         store.get_temp_word("pinyin", "nihao", "你好").unwrap(),

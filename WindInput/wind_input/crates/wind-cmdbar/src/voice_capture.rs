@@ -3,8 +3,12 @@ use crate::{Expr, Phrase, ast::StringPart};
 use anyhow::{Result, anyhow, bail, ensure};
 use std::path::{Path, PathBuf};
 
-#[cfg(any(windows, test))]
-const MAX_TEXT_BYTES: usize = 64 * 1024;
+/// Budget the 64 KiB frame for the bound editor action, not just the inner
+/// commit. The coordinator checks this limit against the actual wire encoder.
+pub const MAX_COMMIT_BYTES: usize = 64 * 1024;
+const EDITOR_ENVELOPE_BYTES: usize = 8 + 4 + "editor.action".len() + 4 + 4;
+pub const MAX_TEXT_BYTES: usize = MAX_COMMIT_BYTES - EDITOR_ENVELOPE_BYTES - 8 - 12;
+pub const TEXT_TOO_LONG: &str = "听写文本过长，请分段听写。校对后每段最多 65,483 个 UTF-8 字节。";
 #[cfg(any(windows, test))]
 const QUICKER_PREFIX: &[u8] = b"KKVOICE/2:";
 #[cfg(any(windows, test))]
@@ -147,10 +151,7 @@ impl VoiceCommand {
                     }
                 }
                 if available > 0 {
-                    ensure!(
-                        available as usize <= limit - bytes.len(),
-                        "语音识别返回的文本超过 64 KiB。"
-                    );
+                    ensure!(available as usize <= limit - bytes.len(), "{TEXT_TOO_LONG}");
                     let mut chunk = [0u8; 8192];
                     let len = chunk.len().min(available as usize);
                     let n = pipe.read(&mut chunk[..len])?;
@@ -201,10 +202,7 @@ fn decode(bytes: &[u8], quicker_action: bool) -> Result<String> {
             .map_err(|_| anyhow!("自定义语音命令需要以 UTF-8 返回文本。"))?
             .to_owned()
     };
-    ensure!(
-        text.len() <= MAX_TEXT_BYTES,
-        "语音识别返回的文本超过 64 KiB。"
-    );
+    ensure!(text.len() <= MAX_TEXT_BYTES, "{TEXT_TOO_LONG}");
     ensure!(!text.contains('\0'), "语音识别返回了无效文本。");
     Ok(if text.trim().is_empty() {
         String::new()
@@ -280,7 +278,10 @@ mod tests {
     #[test]
     fn voice_capture_bounds_apply_to_the_decoded_transcript() {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
+        assert_eq!(MAX_TEXT_BYTES, 65_483);
         for n in [MAX_TEXT_BYTES, MAX_TEXT_BYTES + 1] {
+            let raw = "x".repeat(n);
+            assert_eq!(decode(raw.as_bytes(), false).is_ok(), n == MAX_TEXT_BYTES);
             let payload = STANDARD.encode("x".repeat(n));
             let record = [UTF8_BOM, QUICKER_PREFIX, payload.as_bytes(), b"\r\n"].concat();
             if n == MAX_TEXT_BYTES {

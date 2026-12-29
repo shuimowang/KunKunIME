@@ -1198,8 +1198,18 @@ STDAPI CKeyEventSink::OnKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM lPar
             WIND_LOG_DEBUG_FMT(L"AsyncCommitTrigger: committing via synchronous edit session, textLen=%zu\n",
                                pending.text.length());
             BOOL asyncDeferred = FALSE;
-            _pTextService->CommitText(pending.text, /*nonKeyContext=*/FALSE, pending.replacingHeld,
-                                      &asyncDeferred);
+            if (pContext != pending.context.get() ||
+                !_pTextService->IsCommitTarget(pending.epoch, pending.context.get()))
+            {
+                WIND_LOG_WARN(L"Async commit discarded after input context changed\n");
+                return S_OK;
+            }
+            if (!_pTextService->CommitText(pending.text, /*nonKeyContext=*/FALSE, pending.replacingHeld,
+                                           &asyncDeferred))
+            {
+                WIND_LOG_WARN(L"Async commit failed, skipping paired cursor operation\n");
+                return S_OK;
+            }
 
             // 提交真正发生在这一刻，下面三件事都必须跟在它后面、而不是入队时：
             //
@@ -1226,7 +1236,8 @@ STDAPI CKeyEventSink::OnKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM lPar
                                   L"随后的 %u 格左移可能抢在文本落定之前\n",
                                   pending.moveLeft);
             }
-            _ApplyPairCommitTail(pending.pairCommit, pending.moveLeft);
+            if (!asyncDeferred && _pTextService->IsCommitTarget(pending.epoch, pending.context.get()))
+                _ApplyPairCommitTail(pending.pairCommit, pending.moveLeft);
             if (!_pendingAsyncCommits.empty())
             {
                 // 队列里还有后续提交（连续快速点选）：再次自注入触发键，让它在自己的
@@ -2737,19 +2748,22 @@ BOOL CKeyEventSink::_HandleServiceResponse(ResponseType* outType)
                 // No new composition, commit text atomically (end composition + insert in one EditSession)
                 // replacingHeld：智能符号 press2 要覆盖 hold 预览态里的中文符号；其余提交
                 // 路径为 FALSE，held 符号并入前缀一起上屏（见 CTextService::CommitText）。
-                _pTextService->CommitText(response.text, _inHotkeyDispatch,
+                const bool accepted = _pTextService->CommitText(response.text, _inHotkeyDispatch,
                                           response.replacingHeld ? TRUE : FALSE);
                 QueryPerformanceCounter(&ctMid1);
 
                 // 上屏文本末位即新的「光标前一字符」，据此维护输入序列记账（见 header 注释）。
                 // 只在这条「提交后不留组合」的分支记：restartComposition 分支提交后立刻又起了
                 // 组合，光标前是组合内容而非 response.text 末位，记了就是错的。
-                _TrackCommittedTextForSmartPunct(response.text);
+                if (accepted)
+                    _TrackCommittedTextForSmartPunct(response.text);
+                else
+                    WIND_LOG_WARN(L"Commit was not accepted; suppressing continuation\n");
 
                 _isComposing = FALSE;
                 _hasCandidates = FALSE;
                 _EndAssocBareSession();
-                if (response.assocSession)
+                if (accepted && response.assocSession)
                 {
                     // 无占位的联想会话：宿主里没有组合，转发资格只能在这里**同步**记下
                     // （服务端的 STATUS_HOTKEY_SESSION 推送是异步的，赢不了下一键）。
@@ -2879,7 +2893,16 @@ BOOL CKeyEventSink::_HandleServiceResponse(ResponseType* outType)
         _EndAssocBareSession(); // 这类应答会写宿主/开组合，联想会话随之结束
         {
             WIND_LOG_DEBUG(L"Processing InsertTextWithCursor response\n");
-            _pTextService->CommitText(response.text, _inHotkeyDispatch);
+            BOOL deferred = FALSE;
+            const bool accepted = _pTextService->CommitText(
+                response.text, _inHotkeyDispatch, FALSE, &deferred);
+            if (!accepted || deferred)
+            {
+                _isComposing = FALSE;
+                _hasCandidates = FALSE;
+                _pTextService->NotifyCandidatesVisibilityChanged(FALSE);
+                return TRUE; // consume once, do not move the caret before text is written
+            }
             // 输入序列记账：cursorOffset==0 时末位就是光标前一字符；cursorOffset>0（配对
             // 插入后光标回退到中间）时光标前其实是左符号，末位取的是右符号——但两者都是
             // 配对符号、都不是数字，结论同为清零，故无须为配对单独分支。
@@ -2991,7 +3014,13 @@ BOOL CKeyEventSink::_HandleServiceResponse(ResponseType* outType)
                                response.text.c_str(), response.newComposition.c_str(),
                                response.holdTimeoutMs);
             _EndAssocBareSession();
-            _pTextService->CommitText(response.text, _inHotkeyDispatch);
+            if (!_pTextService->CommitText(response.text, _inHotkeyDispatch))
+            {
+                _isComposing = FALSE;
+                _hasCandidates = FALSE;
+                _pTextService->NotifyCandidatesVisibilityChanged(FALSE);
+                return TRUE;
+            }
             // 数字记账不记：余码组合随后就开，光标前是组合内容而非 response.text 末位
             // （同 restartComposition 分支的理由）。seqChar 照记，理由同那个分支。
             NoteCommittedSeqChar(response.text);
@@ -3630,7 +3659,9 @@ void CKeyEventSink::HandlePairCommitPush(const std::wstring& text, uint32_t move
     // ——两种时序都不保证，这是这条降级路的已知残留竞态，不是"回到改前的行为"（改前是
     // 在非按键上下文里请求**同步**会话，问题面不同）。
     WIND_LOG_WARN(L"HandlePairCommitPush: 合成提交键注入失败，退回非按键上下文直接提交\n");
-    _pTextService->CommitText(text, /*nonKeyContext=*/TRUE);
+    BOOL deferred = FALSE;
+    if (!_pTextService->CommitText(text, /*nonKeyContext=*/TRUE, FALSE, &deferred) || deferred)
+        return;
     _TrackCommittedTextForSmartPunct(text);
     _isComposing = FALSE;
     _hasCandidates = FALSE;
@@ -3850,7 +3881,16 @@ BOOL CKeyEventSink::QueueAsyncCommitViaSyntheticKey(const std::wstring& text, BO
         WIND_LOG_WARN(L"QueueAsyncCommitViaSyntheticKey: pending queue full, dropping all pending commits\n");
         _DropPendingAsyncCommits();
     }
-    _pendingAsyncCommits.push_back(PendingAsyncCommit{text, replacingHeld, pairCommit, moveLeft});
+    const uint32_t epoch = _pTextService->DocumentEpoch();
+    ITfContext* current = _pTextService->AcquireCommitContext(epoch);
+    if (!current)
+    {
+        WIND_LOG_WARN(L"Async commit discarded: no foreground editor\n");
+        return TRUE; // never redirect via the direct fallback
+    }
+    std::shared_ptr<ITfContext> target(current, [](ITfContext* value) { value->Release(); });
+    _pendingAsyncCommits.push_back(
+        PendingAsyncCommit{text, epoch, std::move(target), replacingHeld, pairCommit, moveLeft});
 
     if (!_SendAsyncCommitTriggerKey())
     {

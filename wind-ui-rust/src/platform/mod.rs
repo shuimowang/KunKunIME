@@ -923,6 +923,19 @@ impl Renderer {
 
 /// 平台驱动的应用逻辑：渲染一帧 + 处理输入。返回 true 表示需要重绘。
 pub trait AppHandler {
+    /// Only hosts that own a widget tree install a Windows UIA provider.
+    #[cfg(target_os = "windows")]
+    fn supports_accessibility(&self) -> bool {
+        false
+    }
+    #[cfg(target_os = "windows")]
+    fn accessibility_tree(&self) -> accesskit::TreeUpdate {
+        unreachable!("only semantic hosts are queried")
+    }
+    #[cfg(target_os = "windows")]
+    fn on_accessibility(&mut self, _request: accesskit::ActionRequest) -> bool {
+        false
+    }
     fn render(&mut self, target: &mut dyn crate::render::RenderTarget, size: Size);
     fn on_pointer(&mut self, _ev: PointerEvent) -> bool {
         false

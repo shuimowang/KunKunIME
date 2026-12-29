@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <atomic>
 #include <deque>
+#include <memory>
 #include <map>
 #include <set>
 #include <vector>
@@ -98,6 +99,7 @@ public:
     // 配对里打完字再跳出）。真正让前提失效的是焦点/文档切换与组合被清，那些路径按默认值全清。
     void ResetComposingState(BOOL keepPairState = FALSE) {
         _EndAssocBareSession();
+        if (!keepPairState) _DropPendingAsyncCommits();
         _isComposing = FALSE; _hasCandidates = FALSE; _needsCompositionResync = FALSE; _resyncDeadline = 0; _resyncFailStreak = 0; _skipKeys.Clear(); _pendingPairAction = {};
         _passthrough.Reset();  // 与 skip 表同处清：跨文档带一个陈旧的透传事实过去没有意义
         // seqChar 同配对状态：中英切换不清（用户定：切换后紧接着打的仍算「英文后」），
@@ -789,6 +791,8 @@ private:
     // 一个待执行的提交：文本原样保留（含内嵌换行），到 OnKeyDown 里一次性同步提交。
     struct PendingAsyncCommit {
         std::wstring text;
+        uint32_t epoch = 0;
+        std::shared_ptr<ITfContext> context;
         BOOL replacingHeld = FALSE;
         // 本次是配对上屏（直通 ime.pair）：提交完成后要记一层待跳出深度。**与 moveLeft
         // 分开**——`jump="0"` 时 core 照样压栈而这边一格都不走，按 moveLeft 判会漏记；

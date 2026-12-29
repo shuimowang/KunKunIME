@@ -215,11 +215,13 @@ public:
     //
     // windowTitle: 同一个顶层窗口的标题（可为 nullptr / 空）。调用方只在 core 推开了
     // CONFIG_KEY_COMPAT_TITLE_MATCH 时才取并传入（见 WindowTitlePolicy.h）；用户数据，日志只记长度。
+    void SendCapsLockSnapshot(uint32_t documentEpoch);
     BOOL SendFocusGained(int caretX = 0, int caretY = 0, int caretHeight = 0, UINT64 inputScopeMask = 0,
                          bool disabled = false, uint8_t reason = 0,
                          int caretSource = CARET_SRC_UNKNOWN,
                          const wchar_t* windowClass = nullptr,
-                         const wchar_t* windowTitle = nullptr);
+                         const wchar_t* windowTitle = nullptr,
+                         uint32_t documentEpoch = 0);
 
     // Send input state report (async, fire-and-forget): standalone disabled/reason change
     // for the currently focused control, e.g. a GUID_COMPARTMENT_KEYBOARD_DISABLED flip that
@@ -246,7 +248,7 @@ public:
     BOOL SendIMEDeactivated();
 
     // Send IME activated notification (when user switches back to this IME)
-    BOOL SendIMEActivated();
+    BOOL SendIMEActivated(uint32_t documentEpoch = 0);
 
     // Send host render request (after activation with HOST_RENDER_AVAIL flag)
     // Gets back shared memory and event names for host rendering
@@ -311,7 +313,7 @@ public:
     using ActivationPushCallback = std::function<void(const ServiceResponse&)>;
 
     // Callback type for commit text from Go (mouse click on candidate)
-    using CommitTextCallback = std::function<void(const std::wstring&)>;
+    using CommitTextCallback = std::function<void(const std::wstring&, uint32_t)>;
 
     // Callback type for clear composition from Go (mode toggle via menu)
     using ClearCompositionCallback = std::function<void()>;
@@ -325,7 +327,7 @@ public:
     using PairCommitCallback = std::function<void(const std::wstring&, uint32_t)>;
 
     // Callback type for update composition from Go (mouse click partial confirm)
-    using UpdateCompositionCallback = std::function<void(const std::wstring& text, int caretPos)>;
+    using UpdateCompositionCallback = std::function<void(const std::wstring& text, int caretPos, uint32_t)>;
 
     // Callback type for config sync from Go (generic key/value push)
     using SyncConfigCallback = std::function<void(const std::string& key, const std::vector<uint8_t>& value)>;

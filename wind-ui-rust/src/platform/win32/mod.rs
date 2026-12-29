@@ -1021,7 +1021,10 @@ impl WinRenderBackend for SkiaBackend {
 // ────────────────────────────────────────────────────────────────────────────
 
 /// 窗口端运行时状态，指针挂在 HWND 的 GWLP_USERDATA 上。
+mod accessibility;
+
 struct WindowState {
+    accessibility: Option<accessibility::WindowAccess>,
     handler: Box<dyn AppHandler>,
     bg: Color,
     /// 当前是否已对窗口调用 OS SetCapture（与 handler 逻辑捕获态同步）。
@@ -1196,6 +1199,7 @@ impl WindowState {
             ime_field: None,
             ime_enabled: None,
             ime_pos: None,
+            accessibility: None,
             min_w: 0,
             min_h: 0,
             in_size_move: false,
@@ -1430,6 +1434,15 @@ unsafe fn create_window(
     // 放在 CreateWindowExW **返回之后**而非 WM_NCCREATE 里：创建期间的消息还够不到消息
     // 循环，而创建失败的那条路径上根本没有窗口需要注销。
     register_window(hwnd, cfg.single.clone());
+    if state_from(hwnd).is_some_and(|s| s.handler.supports_accessibility())
+        && !IsWindowVisible(hwnd).as_bool()
+    {
+        // Initializing UIA may pump messages. Don't hold a WindowState reference across it.
+        let adapter = accessibility::WindowAccess::new(hwnd);
+        if let Some(state) = state_from(hwnd) {
+            state.accessibility = Some(adapter);
+        }
+    }
 
     // 无边框标记要赶在下面的 DPI 校正**之前**：那次 `SetWindowPos` 会经 `WM_GETMINMAXINFO`
     // 按最小尺寸钳制，标记还没置时最小尺寸按带框口径算（多出标题栏与边框），`min_size`
@@ -2015,9 +2028,18 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        accessibility::WM_ACCESS => {
+            accessibility::dispatch(hwnd);
+            LRESULT(0)
+        }
         WM_PAINT => {
-            if let Some(state) = state_from(hwnd) {
+            let events = state_from(hwnd).and_then(|state| {
                 state.paint(hwnd);
+                state.accessibility.as_mut()?.update(state.handler.as_ref())
+            });
+            if let Some(events) = events {
+                // UIA can send WM_GETOBJECT synchronously.
+                events.raise();
             }
             // 焦点文本控件的光标是**绘制时**才算出来的：输入法相关的同步放在绘制之后，
             // 读到的才是本帧的值。

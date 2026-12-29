@@ -81,6 +81,14 @@ impl MessageHandler for DeferredHandler {
         self.with_handler((), |h| h.handle_client_connected(pid))
     }
 
+    fn handle_focus_document(&self, token: u64, epoch: Option<u32>) {
+        self.with_handler((), |h| h.handle_focus_document(token, epoch))
+    }
+
+    fn handle_caps_snapshot(&self, caps: bool) {
+        self.with_handler((), |h| h.handle_caps_snapshot(caps))
+    }
+
     fn handle_focus_gained(&self, data: &FocusData) -> Option<StatusUpdateData> {
         self.with_handler(None, |h| h.handle_focus_gained(data))
     }

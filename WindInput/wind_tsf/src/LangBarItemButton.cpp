@@ -654,7 +654,8 @@ LRESULT CALLBACK CLangBarItemButton::_MsgWndProc(HWND hwnd, UINT msg, WPARAM wPa
         CommitTextData* pData = reinterpret_cast<CommitTextData*>(lParam);
         CLangBarItemButton* pThis = reinterpret_cast<CLangBarItemButton*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
-        if (pThis != nullptr && pData != nullptr && pThis->_pTextService != nullptr)
+        if (pThis != nullptr && pData != nullptr && pThis->_pTextService != nullptr
+            && pThis->_pTextService->IsCommitTarget(static_cast<uint32_t>(wParam)))
         {
             WIND_LOG_DEBUG_FMT(L"MsgWndProc: Processing WM_COMMIT_TEXT, textLen=%zu\n", pData->text.length());
 
@@ -692,7 +693,8 @@ LRESULT CALLBACK CLangBarItemButton::_MsgWndProc(HWND hwnd, UINT msg, WPARAM wPa
         ReplaceBackwardData* pData = reinterpret_cast<ReplaceBackwardData*>(lParam);
         CLangBarItemButton* pThis = reinterpret_cast<CLangBarItemButton*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
-        if (pThis != nullptr && pData != nullptr && pThis->_pTextService != nullptr)
+        if (pThis != nullptr && pData != nullptr && pThis->_pTextService != nullptr
+            && pThis->_pTextService->IsCommitTarget(static_cast<uint32_t>(wParam)))
         {
             WIND_LOG_DEBUG_FMT(L"MsgWndProc: Processing WM_REPLACE_BACKWARD, count=%d, textLen=%zu\n",
                                pData->count, pData->text.length());
@@ -711,7 +713,8 @@ LRESULT CALLBACK CLangBarItemButton::_MsgWndProc(HWND hwnd, UINT msg, WPARAM wPa
         PairCommitData* pData = reinterpret_cast<PairCommitData*>(lParam);
         CLangBarItemButton* pThis = reinterpret_cast<CLangBarItemButton*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
-        if (pThis != nullptr && pData != nullptr && pThis->_pTextService != nullptr)
+        if (pThis != nullptr && pData != nullptr && pThis->_pTextService != nullptr
+            && pThis->_pTextService->IsCommitTarget(static_cast<uint32_t>(wParam)))
         {
             WIND_LOG_DEBUG_FMT(L"MsgWndProc: Processing WM_PAIR_COMMIT, textLen=%zu, moveLeft=%u\n",
                                pData->text.length(), pData->moveLeft);
@@ -728,7 +731,8 @@ LRESULT CALLBACK CLangBarItemButton::_MsgWndProc(HWND hwnd, UINT msg, WPARAM wPa
     {
         CLangBarItemButton* pThis = reinterpret_cast<CLangBarItemButton*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
-        if (pThis != nullptr && pThis->_pTextService != nullptr)
+        if (pThis != nullptr && pThis->_pTextService != nullptr
+            && pThis->_pTextService->IsCommitTarget(static_cast<uint32_t>(wParam)))
         {
             // 部署指纹（勿删）：本分支的改动是「把一个默认参数改成 TRUE」，二进制里不产生
             // 任何新符号，光看时间戳无法区分「编进去了」与「增量跳过了」。这句话里的
@@ -760,7 +764,8 @@ LRESULT CALLBACK CLangBarItemButton::_MsgWndProc(HWND hwnd, UINT msg, WPARAM wPa
         UpdateCompositionData* pData = reinterpret_cast<UpdateCompositionData*>(lParam);
         CLangBarItemButton* pThis = reinterpret_cast<CLangBarItemButton*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
-        if (pThis != nullptr && pData != nullptr && pThis->_pTextService != nullptr)
+        if (pThis != nullptr && pData != nullptr && pThis->_pTextService != nullptr
+            && pThis->_pTextService->IsCommitTarget(static_cast<uint32_t>(wParam)))
         {
             WIND_LOG_DEBUG_FMT(L"MsgWndProc: Processing WM_UPDATE_COMPOSITION, textLen=%zu, caret=%d\n",
                                pData->text.length(), pData->caretPos);
@@ -1145,46 +1150,23 @@ void CLangBarItemButton::PostUpdateFullStatus(BOOL bChineseMode, BOOL bFullWidth
     }
 }
 
-void CLangBarItemButton::PostCommitText(const std::wstring& text)
+void CLangBarItemButton::PostCommitText(const std::wstring& text, uint32_t epoch)
 {
-    // Thread-safe commit: post message to message window which runs on UI thread
-    // This ensures EndComposition is called before InsertText on the correct thread
-    if (_hMsgWnd == NULL)
+    if (!_hMsgWnd || !_pTextService) return;
+    if (!epoch) epoch = _pTextService->DocumentEpoch();
+    auto* data = new CommitTextData{text};
+    if (!PostMessageW(_hMsgWnd, WM_COMMIT_TEXT, epoch, reinterpret_cast<LPARAM>(data)))
     {
-        WIND_LOG_WARN(L"PostCommitText: No message window, using direct InsertText\n");
-        // Fallback to direct InsertText (composition won't be ended properly)
-        if (_pTextService != nullptr)
-        {
-            _pTextService->InsertText(text);
-        }
-        return;
-    }
-
-    // Allocate data on heap (will be freed by message handler)
-    CommitTextData* pData = new CommitTextData();
-    pData->text = text;
-
-    // Post message to UI thread
-    if (!PostMessageW(_hMsgWnd, WM_COMMIT_TEXT, 0, reinterpret_cast<LPARAM>(pData)))
-    {
-        // PostMessage failed, free data and fallback
-        delete pData;
-        WIND_LOG_WARN(L"PostCommitText: PostMessage failed, using direct InsertText\n");
-        if (_pTextService != nullptr)
-        {
-            _pTextService->InsertText(text);
-        }
-    }
-    else
-    {
-        WIND_LOG_DEBUG_FMT(L"PostCommitText: Message posted to UI thread, textLen=%zu\n", text.length());
+        delete data;
+        // The pipe reader has no editing context. Never write from it.
+        WIND_LOG_WARN(L"Commit push: no TSF dispatcher, dropped\n");
     }
 }
 
 void CLangBarItemButton::PostPairCommit(const std::wstring& text, uint32_t moveLeft)
 {
     // 同 PostReplaceBackward：必须回到 UI（TSF）线程，没有消息窗就只能丢弃并记日志。
-    if (_hMsgWnd == NULL)
+    if (_hMsgWnd == NULL || !_pTextService)
     {
         WIND_LOG_WARN(L"PostPairCommit: No message window, dropping pair push\n");
         return;
@@ -1195,7 +1177,7 @@ void CLangBarItemButton::PostPairCommit(const std::wstring& text, uint32_t moveL
     pData->text = text;
     pData->moveLeft = moveLeft;
 
-    if (!PostMessageW(_hMsgWnd, WM_PAIR_COMMIT, 0, reinterpret_cast<LPARAM>(pData)))
+    if (!PostMessageW(_hMsgWnd, WM_PAIR_COMMIT, _pTextService->DocumentEpoch(), reinterpret_cast<LPARAM>(pData)))
     {
         delete pData;
         WIND_LOG_WARN(L"PostPairCommit: PostMessage failed, dropping pair push\n");
@@ -1212,7 +1194,7 @@ void CLangBarItemButton::PostReplaceBackward(int count, const std::wstring& text
     // the UI (TSF) thread. Unlike PostCommitText there is no meaningful direct
     // fallback — ReplacePrecedingChars needs the TSF thread — so without a
     // message window the push is dropped (logged).
-    if (_hMsgWnd == NULL)
+    if (_hMsgWnd == NULL || !_pTextService)
     {
         WIND_LOG_WARN(L"PostReplaceBackward: No message window, dropping undo push\n");
         return;
@@ -1223,7 +1205,7 @@ void CLangBarItemButton::PostReplaceBackward(int count, const std::wstring& text
     pData->count = count;
     pData->text = text;
 
-    if (!PostMessageW(_hMsgWnd, WM_REPLACE_BACKWARD, 0, reinterpret_cast<LPARAM>(pData)))
+    if (!PostMessageW(_hMsgWnd, WM_REPLACE_BACKWARD, _pTextService->DocumentEpoch(), reinterpret_cast<LPARAM>(pData)))
     {
         delete pData;
         WIND_LOG_WARN(L"PostReplaceBackward: PostMessage failed, dropping undo push\n");
@@ -1236,60 +1218,20 @@ void CLangBarItemButton::PostReplaceBackward(int count, const std::wstring& text
 
 void CLangBarItemButton::PostClearComposition()
 {
-    // Thread-safe: post message to message window which runs on UI thread
-    if (_hMsgWnd == NULL)
-    {
-        WIND_LOG_WARN(L"PostClearComposition: No message window, using direct EndComposition\n");
-        if (_pTextService != nullptr)
-        {
-            _pTextService->EndComposition();
-        }
-        return;
-    }
-
-    if (!PostMessageW(_hMsgWnd, WM_CLEAR_COMPOSITION, 0, 0))
-    {
-        WIND_LOG_WARN(L"PostClearComposition: PostMessage failed, using direct EndComposition\n");
-        if (_pTextService != nullptr)
-        {
-            _pTextService->EndComposition();
-        }
-    }
-    else
-    {
-        WIND_LOG_DEBUG(L"PostClearComposition: Message posted to UI thread\n");
-    }
+    if (!_hMsgWnd || !_pTextService) return;
+    if (!PostMessageW(_hMsgWnd, WM_CLEAR_COMPOSITION, _pTextService->DocumentEpoch(), 0))
+        WIND_LOG_WARN(L"Clear composition push: no TSF dispatcher, dropped\n");
 }
 
-void CLangBarItemButton::PostUpdateComposition(const std::wstring& text, int caretPos)
+void CLangBarItemButton::PostUpdateComposition(const std::wstring& text, int caretPos, uint32_t epoch)
 {
-    if (_hMsgWnd == NULL)
+    if (!_hMsgWnd || !_pTextService) return;
+    if (!epoch) epoch = _pTextService->DocumentEpoch();
+    auto* data = new UpdateCompositionData{text, caretPos};
+    if (!PostMessageW(_hMsgWnd, WM_UPDATE_COMPOSITION, epoch, reinterpret_cast<LPARAM>(data)))
     {
-        WIND_LOG_WARN(L"PostUpdateComposition: No message window, using direct UpdateComposition\n");
-        if (_pTextService != nullptr)
-        {
-            _pTextService->UpdateComposition(text, caretPos);
-        }
-        return;
-    }
-
-    UpdateCompositionData* pData = new UpdateCompositionData();
-    pData->text = text;
-    pData->caretPos = caretPos;
-
-    if (!PostMessageW(_hMsgWnd, WM_UPDATE_COMPOSITION, 0, reinterpret_cast<LPARAM>(pData)))
-    {
-        delete pData;
-        WIND_LOG_WARN(L"PostUpdateComposition: PostMessage failed, using direct UpdateComposition\n");
-        if (_pTextService != nullptr)
-        {
-            _pTextService->UpdateComposition(text, caretPos);
-        }
-    }
-    else
-    {
-        WIND_LOG_DEBUG_FMT(L"PostUpdateComposition: Message posted to UI thread, textLen=%zu, caret=%d\n",
-                           text.length(), caretPos);
+        delete data;
+        WIND_LOG_WARN(L"Update composition push: no TSF dispatcher, dropped\n");
     }
 }
 

@@ -468,6 +468,12 @@ pub trait MessageHandler: Send + Sync {
         );
     }
 
+    /// Optional foreground keyboard state accompanying a focus or activation event.
+    fn handle_caps_snapshot(&self, _caps: bool) {}
+
+    /// A Windows client announces this on activation and document focus.
+    fn handle_focus_document(&self, _token: u64, _epoch: Option<u32>) {}
+
     /// 处理焦点获取（返回状态用于 ActivationStatusPush）
     fn handle_focus_gained(&self, data: &FocusData) -> Option<StatusUpdateData>;
 

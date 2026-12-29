@@ -126,9 +126,10 @@ private static string UpgradeInstalled(IStepContext context, string actionRoot)
     {
         if (!context.GetVarValue<bool>("downloaded", false))
             return "下载已取消或未完成，可以稍后重新打开动作再试。";
-        KunkunPackageUpgrade.Apply(context.GetVarValue<string>("selectedFile", ""), Path.Combine(stage, "package.zip"),
+        string notice = KunkunPackageUpgrade.ApplyWithNotice(context.GetVarValue<string>("selectedFile", ""), Path.Combine(stage, "package.zip"),
             context.GetVarValue<string>("newVersion", ""), context.GetVarValue<string>("updateSha", ""),
             Int64.Parse(context.GetVarValue<string>("updateSize", ""), System.Globalization.CultureInfo.InvariantCulture));
+        context.SetVarValue("upgradeNotice", notice);
         return "";
     }
     catch (Exception error)
@@ -157,12 +158,12 @@ private static string RefreshComponents(string exe)
         {
             process.WaitForExit();
             if (process.ExitCode == 0) return "";
-            return "系统组件更新未完成。可稍后在困困设置中重新注册输入法。";
+            return "系统组件更新未完成。可稍后到设置 → 关于 → 系统组件中检查并重试。";
         }
     }
     catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
     {
-        return "已取消系统授权。主程序已升级，旧系统组件仍在使用。";
+        return "已取消系统授权。主程序已升级，可稍后到设置 → 关于 → 系统组件中重试。";
     }
     catch (Exception ex) { return ex.GetBaseException().Message; }
 }

@@ -398,6 +398,27 @@ fn is_edit_key(k: Key) -> bool {
 }
 
 impl Widget for ComboField {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node = self.inner.accessibility_node()?;
+        let empty = match &*self.state.options.borrow() {
+            ComboOptions::Static(v) => v.is_empty(),
+            ComboOptions::Bound(v) => v.with(Vec::is_empty),
+        };
+        if !empty && node.role() != accesskit::Role::PasswordInput {
+            let open = self.state.is_open();
+            node.set_role(accesskit::Role::EditableComboBox);
+            node.set_has_popup(accesskit::HasPopup::Listbox);
+            node.set_expanded(open);
+            node.add_action(if open {
+                accesskit::Action::Collapse
+            } else {
+                accesskit::Action::Expand
+            });
+        }
+        Some(node)
+    }
+
     fn frame_corner(&self, bounds: Rect) -> Option<f32> {
         self.inner.frame_corner(bounds)
     }

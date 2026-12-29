@@ -189,6 +189,228 @@ struct BeamEntry {
 /// **活跃状态数恒 ≤ 7，与词表大小无关**——这正是 bigram 解码不会状态爆炸的原因。
 const BEAM_WIDTH: usize = 7;
 
+/// 同一切分中替换一词，保留首选的前后文。先借用词图节点筛选，入选后再复制路径。
+struct Homophone<'a> {
+    index: usize,
+    word: &'a str,
+    lexical_delta: f64,
+}
+
+/// 首选按语法模型解码，纯词频 N-best 却可能连这条切分都没有。补入相同跨度、
+/// 相同读音的替代词；一个位置最多一条，总数不超过备选位数和 beam 宽度。
+fn add_homophones(
+    first: &ViterbiResult,
+    nodes: &[Vec<WordNode>],
+    input_len: usize,
+    limit: usize,
+    grammar: &dyn Grammar,
+    alternatives: &mut Vec<ViterbiResult>,
+    context: &mut String,
+) {
+    if limit == 0
+        || first.words.len() < 2
+        || input_len > 64
+        || first.boundary & 1 == 0
+        || first.pieces.is_some()
+        || !first.lexical_log_prob.is_finite()
+    {
+        return;
+    }
+    // 全精确路径不持有逐词跨度。只接受词图能逐段证实的一字一音切分，
+    // 找不到原始节点（例如自定义非汉字词）时整条放弃，绝不猜造词边界。
+    let mut pending: Vec<Homophone<'_>> = Vec::new();
+    let mut terminal_peer = None;
+    let mut remaining = first.boundary;
+    for (index, word) in first.words.iter().enumerate() {
+        let start = remaining.trailing_zeros() as usize;
+        let before = remaining;
+        let n = word.chars().count();
+        for _ in 0..n {
+            if remaining == 0 {
+                return;
+            }
+            remaining &= remaining - 1;
+        }
+        let end = if remaining == 0 {
+            input_len
+        } else {
+            remaining.trailing_zeros() as usize
+        };
+        let Some(bucket) = nodes.get(end) else { return };
+        if start >= end {
+            return;
+        }
+        let mask = (before ^ remaining) >> start;
+        let mut original = f64::NEG_INFINITY;
+        let mut best: Option<&WordNode> = None;
+        let mut peer: Option<&WordNode> = None;
+        let rear = index + 1 == first.words.len();
+        for node in bucket {
+            if node.start != start
+                || node.end != end
+                || node.syl_mask != mask
+                || node.canon.is_some()
+                || !node.log_prob.is_finite()
+            {
+                continue;
+            }
+            if node.word == *word {
+                original = original.max(node.log_prob);
+            } else if best.is_none_or(|b| node.log_prob > b.log_prob)
+                && node.word.chars().count() == n
+            {
+                if rear && best.is_some_and(|b| b.word != node.word) {
+                    peer = best;
+                }
+                best = Some(node);
+            } else if rear
+                && best.is_some_and(|b| b.word != node.word)
+                && peer.is_none_or(|p| node.log_prob > p.log_prob)
+                && node.word.chars().count() == n
+            {
+                peer = Some(node);
+            }
+        }
+        if !original.is_finite() {
+            return;
+        }
+        let Some(mut best) = best else { continue };
+        // 路径以全文去重，不能让另一种切分的同文再占一格。
+        let present = |replacement: &str| {
+            alternatives.iter().any(|alt| {
+                alt.words.iter().flat_map(|s| s.bytes()).eq(first
+                    .words
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, s)| (if i == index { replacement } else { s.as_str() }).bytes()))
+            })
+        };
+        // 句末两词先验相差不足一倍，留给下文的单次模型查询择优，仍只新增一条。
+        let peer = peer
+            .filter(|p| best.log_prob - p.log_prob <= std::f64::consts::LN_2 && !present(&p.word));
+        if present(&best.word) {
+            let Some(other) = peer else { continue };
+            best = other;
+        } else if let Some(other) = peer {
+            terminal_peer = Some((other.word.as_str(), other.log_prob - original));
+        }
+        let lexical_delta = best.log_prob - original;
+        let replacement = best.word.as_str();
+        let pos = pending.partition_point(|v| v.lexical_delta >= lexical_delta);
+        if pos < limit {
+            if pending.len() == limit {
+                pending.pop();
+            }
+            pending.insert(
+                pos,
+                Homophone {
+                    index,
+                    word: replacement,
+                    lexical_delta,
+                },
+            );
+        }
+    }
+    if remaining != 0 {
+        return;
+    }
+
+    for mut change in pending {
+        // query 只看前两词，改一个节点至多影响三个转移。保持首选的原始分数，
+        // 只在这几条边上计算差量，避免把前后文整条再跑一遍模型。
+        let mut score = first.log_prob + change.lexical_delta;
+        for i in change.index..(change.index + 3).min(first.words.len()) {
+            let mut query = |replaced: bool| {
+                context.clear();
+                for j in i.saturating_sub(2)..i {
+                    context.push_str(if replaced && j == change.index {
+                        change.word
+                    } else {
+                        &first.words[j]
+                    });
+                }
+                let word = if replaced && i == change.index {
+                    change.word
+                } else {
+                    &first.words[i]
+                };
+                grammar.query(context, word, i + 1 == first.words.len())
+            };
+            let new_edge = query(true);
+            let old_edge = query(false);
+            score += new_edge - old_edge;
+            if change.index + 1 == first.words.len()
+                && let Some((word, delta)) = terminal_peer
+            {
+                let other = first.log_prob + delta + grammar.query(context, word, true) - old_edge;
+                if other.is_finite() && other > score {
+                    change.word = word;
+                    change.lexical_delta = delta;
+                    score = other;
+                }
+            }
+        }
+        if !score.is_finite() {
+            continue;
+        }
+        let mut path = first.clone();
+        let word = &mut path.words[change.index];
+        word.clear();
+        word.push_str(change.word);
+        path.log_prob = score;
+        path.lexical_log_prob += change.lexical_delta;
+        alternatives.push(path);
+    }
+}
+
+/// 第一备选仍按真实模型分保留。第二备选优先照顾另一个位置上的单词歧义，
+/// 避免一处替换因同时缺少三个重叠上下文而被重复压低。仅影响候选名次，
+/// 不改变任何路径分、词典分或拼写。不同切分及同位置重复改写没有这项补偿。
+fn diversify_runner_up(first: &ViterbiResult, alternatives: &mut [ViterbiResult]) {
+    if first.pieces.is_some() || first.boundary == 0 || alternatives.len() < 3 {
+        return;
+    }
+    let different = |path: &ViterbiResult| {
+        let mut diff = first
+            .words
+            .iter()
+            .zip(&path.words)
+            .enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some(i));
+        (diff.next(), diff.next().is_some())
+    };
+    let runner = different(&alternatives[0]).0;
+    let mut chosen = 1;
+    let mut best = alternatives[chosen].log_prob;
+    for (idx, alt) in alternatives.iter().enumerate().skip(1) {
+        if alt.pieces.is_some()
+            || alt.boundary != first.boundary
+            || alt.words.len() != first.words.len()
+        {
+            continue;
+        }
+        let (Some(at), false) = different(alt) else {
+            continue;
+        };
+        if Some(at) == runner || first.words[at].chars().count() != alt.words[at].chars().count() {
+            continue;
+        }
+        let lexical = alt.lexical_log_prob - first.lexical_log_prob;
+        let context_delta = alt.log_prob - first.log_prob - lexical;
+        let affected = (first.words.len() - at).min(3) as f64;
+        // 只折减重复的上下文损失。节点先验相差一个数量级内用满补偿，
+        // 再落后一个数量级时逐步退回原模型分，避免罕见词只因位置靠前而获益。
+        let support = (2.0 + lexical * std::f64::consts::LOG10_E).clamp(0.0, 1.0);
+        let divisor = 1.0 + (affected - 1.0) * support;
+        let rank_score = alt.log_prob - context_delta.min(0.0) * (1.0 - 1.0 / divisor);
+        if rank_score > best {
+            best = rank_score;
+            chosen = idx;
+        }
+    }
+    alternatives[1..=chosen].rotate_right(1);
+}
+
 /// Viterbi 解码器
 ///
 /// 节点权重（含单字惩罚/虚词加成/实体词加成）在 lattice 构建阶段由 `score_node`
@@ -364,7 +586,7 @@ impl ViterbiDecoder {
     }
 
     /// 返回至多 `k` 条不同的整句。语法模型仍决定首选。备选从词频 N-best
-    /// 召回，再按同一模型的逐词转移分排序，让末词相同、前面不同的解释也能入选。
+    /// 和首选同切分替换召回，再按模型分及候选差异排序，让末词相同的解读也能入选。
     /// 单候选和语法首选为整词的情况无需额外解码。
     pub fn decode_nbest(
         &self,
@@ -419,7 +641,20 @@ impl ViterbiDecoder {
                 path.log_prob += grammar.query(&context, word, index + 1 == path.words.len());
             }
         }
+        alternatives.retain(|r| r.log_prob.is_finite());
+        add_homophones(
+            &first,
+            nodes,
+            input_len,
+            (k - 1).min(BEAM_WIDTH),
+            grammar,
+            &mut alternatives,
+            &mut context,
+        );
         alternatives.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));
+        if k >= 3 {
+            diversify_runner_up(&first, &mut alternatives);
+        }
         let mut results = vec![first];
         results.extend(alternatives.into_iter().take(k - 1));
         results
@@ -891,6 +1126,187 @@ mod tests {
         );
         // 两个节点分别起于 0 与 2，回溯若走错线，boundary 也会跟着错。
         assert_eq!(ctx.boundary, 0b101);
+    }
+
+    #[test]
+    fn same_span_variant_outside_the_lexical_pool_can_diversify_the_third_slot() {
+        struct Sparse;
+        impl Grammar for Sparse {
+            fn query(&self, context: &str, word: &str, _rear: bool) -> f64 {
+                match (context, word) {
+                    ("甲", "戊" | "己") => -5.0,
+                    ("乙", "丁") => -7.0,
+                    _ => 0.0,
+                }
+            }
+        }
+        let nodes = vec![
+            vec![],
+            vec![node(0, 1, "甲", 10.0), node(0, 1, "乙", 9.0)],
+            vec![
+                node(1, 2, "丁", 5.0),
+                node(1, 2, "戊", 4.9),
+                node(1, 2, "己", 4.8),
+            ],
+        ];
+        let decoder = ViterbiDecoder::with_grammar(Arc::new(Sparse));
+        let lexical = decoder.decode_nbest_lexical(&nodes, 2, 3);
+        assert!(lexical.iter().all(|p| p.words[0] == "甲"));
+        let paths = decoder.decode_nbest(&nodes, 2, 3);
+        let best = decoder.decode(&nodes, 2);
+        assert_eq!(paths[0].words, best.words);
+        assert_eq!(paths[0].log_prob, best.log_prob);
+        assert_eq!(
+            paths.iter().map(|r| r.words.concat()).collect::<Vec<_>>(),
+            ["甲丁", "甲戊", "乙丁"]
+        );
+        assert_eq!(paths[2].lexical_log_prob, 14.0);
+        assert_eq!(paths[2].log_prob, 7.0);
+        assert_eq!(paths[2].boundary, 0b11);
+        assert!(paths[2].pieces.is_none());
+    }
+
+    #[test]
+    fn local_edit_uses_three_transitions_and_keeps_the_original_unchanged() {
+        struct Chain;
+        impl Grammar for Chain {
+            fn query(&self, context: &str, word: &str, rear: bool) -> f64 {
+                match (context, word, rear) {
+                    ("甲", "乙", false) => 1.0,
+                    ("甲", "戊", false) => -1.0,
+                    ("甲乙", "丙", false) => 2.0,
+                    ("甲戊", "丙", false) => -2.0,
+                    ("乙丙", "丁", true) => 3.0,
+                    ("戊丙", "丁", true) => -3.0,
+                    _ => 0.0,
+                }
+            }
+        }
+        let mut nodes = vec![vec![]; 5];
+        for (i, w) in ["甲", "乙", "丙", "丁"].into_iter().enumerate() {
+            nodes[i + 1].push(node(i, i + 1, w, 4.0));
+        }
+        nodes[2].push(node(1, 2, "戊", 3.0));
+        nodes[2].push(WordNode {
+            canon: Some(("y".into(), 1)),
+            ..node(1, 2, "庚", 3.9)
+        });
+        nodes[2].push(WordNode {
+            syl_mask: 0,
+            ..node(1, 2, "辛", 3.8)
+        });
+        let decoder = ViterbiDecoder::with_grammar(Arc::new(Chain));
+        let first = decoder.decode(&nodes, 4);
+        let mut pool = Vec::new();
+        add_homophones(&first, &nodes, 4, 3, &Chain, &mut pool, &mut String::new());
+        assert_eq!(first.log_prob, 22.0);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].words.concat(), "甲戊丙丁");
+        assert_eq!(pool[0].lexical_log_prob, 15.0);
+        assert_eq!(pool[0].log_prob, 9.0);
+        add_homophones(&first, &nodes, 4, 3, &Chain, &mut pool, &mut String::new());
+        assert_eq!(
+            pool.len(),
+            1,
+            "the same sentence must not fill multiple slots"
+        );
+    }
+
+    #[test]
+    fn final_near_tie_uses_one_more_query_and_keeps_a_single_alternative() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Context(AtomicUsize);
+        impl Grammar for Context {
+            fn query(&self, context: &str, word: &str, rear: bool) -> f64 {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                match (context, word, rear) {
+                    ("甲", "丁", true) => 1.5,
+                    ("甲", "戊", true) => 9.0,
+                    _ => 0.0,
+                }
+            }
+        }
+        let mut nodes = vec![
+            vec![],
+            vec![node(0, 1, "甲", 10.0)],
+            vec![
+                node(1, 2, "乙", 7.0),
+                node(1, 2, "丁", 4.5),
+                node(1, 2, "丙", 5.0),
+            ],
+        ];
+        let first = ViterbiDecoder::new().decode(&nodes, 2);
+        let mut pool = Vec::new();
+        let grammar = Context(AtomicUsize::new(0));
+        add_homophones(
+            &first,
+            &nodes,
+            2,
+            3,
+            &grammar,
+            &mut pool,
+            &mut String::new(),
+        );
+        assert_eq!(grammar.0.load(Ordering::Relaxed), 3);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].words.concat(), "甲丁");
+        assert_eq!(pool[0].lexical_log_prob, 14.5);
+        assert_eq!(pool[0].log_prob, 16.0);
+
+        nodes[2][1] = node(1, 2, "戊", 3.0);
+        pool.clear();
+        add_homophones(
+            &first,
+            &nodes,
+            2,
+            3,
+            &grammar,
+            &mut pool,
+            &mut String::new(),
+        );
+        assert_eq!(grammar.0.load(Ordering::Relaxed), 5);
+        assert_eq!(pool[0].words.concat(), "甲丙");
+    }
+
+    #[test]
+    fn rare_prefix_does_not_win_simply_because_it_has_more_following_words() {
+        let path = |words: [&str; 3], log_prob, lexical_log_prob| ViterbiResult {
+            words: words.into_iter().map(str::to_owned).collect(),
+            log_prob,
+            lexical_log_prob,
+            boundary: 0b111,
+            pieces: None,
+        };
+        let first = path(["甲", "乙", "丙"], 0.0, 0.0);
+        let mut others = [
+            path(["甲", "乙", "丁"], -11.0, -3.0),
+            path(["戊", "乙", "丙"], -13.0, -5.0),
+            path(["甲", "己", "丙"], -16.0, -2.0),
+        ];
+        diversify_runner_up(&first, &mut others);
+        assert_eq!(others[0].words[2], "丁");
+        assert_eq!(others[1].words[1], "己");
+        assert_eq!(others[1].log_prob, -16.0);
+        assert_eq!(others[1].lexical_log_prob, -2.0);
+        assert_eq!(others[2].words[0], "戊");
+    }
+
+    #[test]
+    fn same_span_recall_preserves_whole_words_and_unreachable_tails() {
+        let mut nodes = vec![vec![]; 4];
+        nodes[1].push(node(0, 1, "甲", 1.0));
+        nodes[2].push(node(1, 2, "乙", 1.0));
+        nodes[2].push(WordNode {
+            syl_mask: 0b11,
+            ..node(0, 2, "丙丁", 9.0)
+        });
+        let decoder = ViterbiDecoder::with_grammar(Arc::new(crate::pinyin::grammar::NullGrammar));
+        let words = decoder.decode_nbest(&nodes, 2, 4);
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].words, ["丙丁"]);
+        let partial = decoder.decode_nbest(&nodes, 3, 4);
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].log_prob, f64::NEG_INFINITY);
     }
 
     #[test]

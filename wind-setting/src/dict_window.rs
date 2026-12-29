@@ -123,6 +123,7 @@ pub(crate) fn settings_controls(state: &AppState) -> Vec<Element> {
     let mut groups: Vec<(WordCategory, Vec<(Element, Vis)>)> =
         vec![(WordCategory::UserDict, Vec::new())];
     let mut library_anchors = Vec::new();
+    let mut shadow_anchors = Vec::new();
     let mgr = state.dict_mgr.clone();
     let current = mgr
         .table_epoch
@@ -137,7 +138,15 @@ pub(crate) fn settings_controls(state: &AppState) -> Vec<Element> {
             _ => continue,
         };
         if category == WordCategory::UserDict {
-            library_anchors.extend(keys.iter().map(|key| crate::search::index::page_anchor(key)));
+            library_anchors.extend(
+                keys.iter()
+                    .map(|key| crate::search::index::page_anchor(key)),
+            );
+        } else if category == WordCategory::Shadow {
+            shadow_anchors.extend(
+                keys.iter()
+                    .map(|key| crate::search::index::page_anchor(key)),
+            );
         }
         let (rows, head) = crate::manifest::section_rows_split(state, &keys);
         let row_visibility: Vec<_> = rows.iter().map(|r| r.vis.clone()).collect();
@@ -173,16 +182,29 @@ pub(crate) fn settings_controls(state: &AppState) -> Vec<Element> {
             sections.push(show);
         }
         if category == WordCategory::UserDict {
-            panels.extend(library_options(state, stack, sections, std::mem::take(&mut library_anchors)));
+            panels.extend(library_options(
+                state,
+                stack,
+                sections,
+                std::mem::take(&mut library_anchors),
+            ));
             continue;
         }
-        let scroll = Element::scroll().width_match();
+        if category == WordCategory::Shadow {
+            panels.extend(shadow_options(
+                state,
+                stack,
+                sections,
+                std::mem::take(&mut shadow_anchors),
+            ));
+            continue;
+        }
         let scroll = match category {
-            // Short sections use natural height instead of reserving space for a long list.
-            WordCategory::Shadow | WordCategory::Temp => {
-                scroll.max_height(105)
+            WordCategory::Temp => Element::scroll().width_match().weight(0.43).max_height(100),
+            WordCategory::Freq | WordCategory::PhraseSystem => {
+                Element::scroll().width_match().weight(0.56).max_height(210)
             }
-            _ => scroll.weight(0.78).max_height(232),
+            _ => Element::scroll().width_match().weight(0.78).max_height(232),
         };
         panels.push(
             scroll
@@ -193,6 +215,89 @@ pub(crate) fn settings_controls(state: &AppState) -> Vec<Element> {
     let (history, show_history) = crate::completion_rules::quick_history_controls(state);
     panels.push(history.visible_when(move || show_history()));
     panels
+}
+
+/// Share the remaining height with the table; neither a short window nor
+/// two-line descriptions may push the last edit/undo target out of view.
+fn shadow_options(
+    state: &AppState,
+    cards: Element,
+    sections: Vec<crate::widgets::Vis>,
+    anchors: Vec<String>,
+) -> [Element; 2] {
+    use crate::search::index::{JumpTarget, page_anchor};
+    let jump = state.jump;
+    let tab = state.tab;
+    let show = Rc::new(move || sections.iter().any(|v| v()));
+    let show_cards = show.clone();
+    let matches_search = move || {
+        jump.with(|req| {
+            req.as_ref()
+                .and_then(|r| r.pending_anchor())
+                .is_some_and(|k| anchors.iter().any(|a| a == k))
+        })
+    };
+    let expanded = signal(matches_search());
+    let watcher = crate::pages::dict::reactive::reactive_effect(
+        move || jump.version(),
+        move || {
+            if matches_search() {
+                expanded.set(true);
+            }
+        },
+    );
+    let row = Element::row()
+        .cross(Align::Center)
+        .width_match()
+        .spacing(6)
+        .child(
+            Element::button(expanded.map(|on| {
+                if *on {
+                    "收起快捷键"
+                } else {
+                    "候选快捷键"
+                }
+                .to_string()
+            }))
+            .small()
+            .outline_soft()
+            .tooltip("查看或修改置顶与隐藏候选的快捷键")
+            .on_click(move |_| expanded.set(!expanded.get())),
+        )
+        .child(Element::leaf().weight(1.0))
+        .child(
+            Element::button("快捷输入选词 →")
+                .small()
+                .outline_soft()
+                .tooltip("前往「快捷输入」，调整该模式的专用选词键")
+                .on_click(move |_| {
+                    crate::search::jump::request(
+                        tab,
+                        jump,
+                        JumpTarget::DictionaryRow {
+                            category: DictionaryTarget::Category("quick", LogicalTab::QuickFormat),
+                            row: Box::new(JumpTarget::Row {
+                                tab: crate::cli::page_to_index("dict").unwrap_or(0),
+                                anchor: page_anchor("keys.quick_input_select"),
+                            }),
+                        },
+                    );
+                }),
+        );
+    [
+        Element::stack()
+            .width_match()
+            .child(row)
+            .child(watcher)
+            .visible_when(move || show()),
+        Element::scroll()
+            .width_match()
+            .weight(0.35)
+            .max_height(156)
+            .child(cards)
+            .visible_when(move || expanded.get() && show_cards())
+            .transition(Presence::fade().slide(0, 3).duration(105, 0)),
+    ]
 }
 
 /// Keep the table visible when editing words. Search can still open a
@@ -369,6 +474,72 @@ mod tests {
         let table = tree.get(root).unwrap().children[2];
         assert!(tree.abs_bounds(settings).h >= 40);
         assert!(tree.abs_bounds(table).h >= 80, "leave room for the header and one result");
+    }
+
+    #[test]
+    fn shadow_table_keeps_first_result_at_minimum_window_height() {
+        use crate::pages::dict::state::GLOBAL_DOMAINS;
+        use windui::core::NodeId;
+        fn find_text(tree: &Tree, id: NodeId, text: &str) -> Option<NodeId> {
+            let node = tree.get(id)?;
+            if !node.effective_visible() {
+                return None;
+            }
+            if node.widget.display_text().as_deref() == Some(text) {
+                return Some(id);
+            }
+            node.children
+                .iter()
+                .find_map(|&child| find_text(tree, child, text))
+        }
+        let _guard = crate::rpc::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("WIND_RPC_MOCK", "1") };
+        let st = AppState::empty();
+        let mgr = st.dict_mgr.clone();
+        *mgr.schemas.borrow_mut() = vec![crate::state::SchemaInfo {
+            id: "pinyin".into(),
+            name: "拼音".into(),
+            kind: "pinyin".into(),
+            ..Default::default()
+        }];
+        mgr.domain.set(GLOBAL_DOMAINS);
+        mgr.on_nav_changed();
+        mgr.sub_tab.set(mgr.tabs_for_domain().iter().position(|t| *t == LogicalTab::Shadow).unwrap());
+        crate::rpc::force_mock_reply(
+            "shadow.listPaged",
+            Some(serde_json::json!({
+                "items":[{"code":"fei","word":"暃","type":"pin","position":6}], "total":1
+            })),
+        );
+        mgr.on_nav_changed();
+        mgr.set_sys_narrow(true);
+        let mut tree = Tree::new();
+        let root =
+            crate::pages::dict::view::build_page_for_with_controls(mgr, settings_controls(&st))
+                .build(&mut tree);
+        tree.root = Some(root);
+        let size = Size::new(
+            W - crate::pages::dict::category_nav::CATNAV_W - 1,
+            crate::MAIN_MIN_H - 45 - 48 - 2,
+        );
+        for _ in 0..3 {
+            tree.layout_root(size, &mut windui::text::NullTextEngine);
+        }
+        crate::rpc::force_mock_reply("shadow.listPaged", None);
+        unsafe { std::env::remove_var("WIND_RPC_MOCK") };
+        let col = tree.get(root).unwrap().children[0];
+        let items = &tree.get(col).unwrap().children;
+        let table = items[items.len() - 3];
+        let area = tree.abs_bounds(table);
+        assert!(
+            area.h >= 96,
+            "header + one actionable row require 96 DIP, got {area:?}"
+        );
+        let row = find_text(&tree, table, "fei").expect("visible pin");
+        let bounds = tree.abs_bounds(row);
+        assert!(bounds.h > 0 && bounds.y + bounds.h <= area.y + area.h);
     }
 
     #[test]

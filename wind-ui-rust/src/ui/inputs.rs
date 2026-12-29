@@ -132,6 +132,15 @@ impl CheckBox {
 }
 
 impl Widget for CheckBox {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        Some(super::accessibility::toggle(
+            accesskit::Role::CheckBox,
+            &self.label.resolve(),
+            self.state.get(),
+        ))
+    }
+
     fn frame_corner(&self, _bounds: Rect) -> Option<f32> {
         // 节点含文字标签：环包住整行，取小圆角（不是方框也不是圆）。
         Some(crate::theme::current().metrics.corner_sm)
@@ -480,6 +489,15 @@ impl Switch {
 }
 
 impl Widget for Switch {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        Some(super::accessibility::toggle(
+            accesskit::Role::Switch,
+            "",
+            self.state.get(),
+        ))
+    }
+
     fn frame_corner(&self, bounds: Rect) -> Option<f32> {
         // 节点矩形就是胶囊轨道。
         Some(bounds.h as f32 / 2.0)
@@ -603,6 +621,15 @@ impl RadioButton {
 }
 
 impl Widget for RadioButton {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        Some(super::accessibility::toggle(
+            accesskit::Role::RadioButton,
+            &self.label.resolve(),
+            self.selected(),
+        ))
+    }
+
     fn frame_corner(&self, _bounds: Rect) -> Option<f32> {
         Some(crate::theme::current().metrics.corner_sm)
     }
@@ -777,6 +804,16 @@ impl Slider {
 pub(crate) const KNOB_R: i32 = 9;
 
 impl Widget for Slider {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node = super::accessibility::control(accesskit::Role::Slider, "");
+        node.set_orientation(accesskit::Orientation::Horizontal);
+        let value = self.value.get().clamp(0.0, 1.0);
+        node.set_value(format!("{:.0}%", value * 100.0));
+        super::accessibility::range(&mut node, f64::from(value), 0.0, 1.0, 0.05);
+        Some(node)
+    }
+
     fn measure(&self, _avail: Size, style: &Style, text: &mut dyn TextEngine) -> Size {
         let extra = if self.show_value {
             let t = text.measure("100%", &crate::text::TextStyle::of(style), None);
@@ -2106,6 +2143,31 @@ fn draw_underline(
 }
 
 impl Widget for TextInput {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        use accesskit::Role;
+        let role = if self.config.password {
+            Role::PasswordInput
+        } else if self.is_multiline() {
+            Role::MultilineTextInput
+        } else {
+            Role::TextInput
+        };
+        let mut node = super::accessibility::control(role, "");
+        let hint = self.placeholder.resolve();
+        if !hint.is_empty() {
+            node.set_placeholder(hint.into_owned());
+        }
+        if self.is_read_only() {
+            node.set_read_only();
+        }
+        // Do not copy plaintext, masked length or uncommitted IME input into the tree.
+        if !self.config.password {
+            node.set_value(self.text.get());
+        }
+        Some(node)
+    }
+
     fn frame_corner(&self, _bounds: Rect) -> Option<f32> {
         if self.config.frameless {
             return None;

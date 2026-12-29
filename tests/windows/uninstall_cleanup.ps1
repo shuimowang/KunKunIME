@@ -186,10 +186,18 @@ try {
         Require ($FilePath -eq $env:KUNKUN_UNINSTALL_EXE -and $Verb -eq 'RunAs') 'Unexpected elevation target'
         Require (($ArgumentList -join ' ') -eq 'system register-ime unregister-machine') 'Unexpected machine operation'
         $script:steps.Add('machine')
+        if ($script:denyElevation) { throw 'Mock UAC cancelled' }
         return [pscustomobject]@{ ExitCode=$script:machineExit }
     }
+    $script:denyElevation = $false
+    $script:mockClient = $null
     function Get-Process($Name, $ErrorAction) {
         Require ($Name -eq 'KunKunIME') 'Unexpected process scan'
+        if ($script:mockClient) { return $script:mockClient }
+    }
+    function Get-CimInstance($ClassName, $Filter, $Property, $ErrorAction) {
+        Require ($ClassName -eq 'Win32_Process' -and $Filter -eq 'ProcessId=87001') 'Unexpected CIM query'
+        return [pscustomobject]@{ CommandLine=$script:mockClient.CommandLine }
     }
     # In-memory Windows "Installed apps" key. All registry operations in the wizard terminate here.
     function Get-UninstallRegistryParent {
@@ -269,6 +277,30 @@ try {
         $worker.Dispose(); $ready.Dispose(); $release.Dispose()
     }
     Write-Output 'PASS concurrently opened wizards for a single installation'
+
+    $exe = New-Fixture 'wizard-preflight'
+    $script:machineNeeded = $true
+    $script:mockClient = [pscustomobject]@{
+        Id = 87001; Path = $exe; HasExited = $false; MainWindowHandle = 0
+        CommandLine = ('"' + $exe + '" mcp')
+    }
+    Run-Wizard $exe $true
+    Require ($script:wizardResult -eq $false -and $script:wizardMessage -match 'MCP') 'MCP client did not block uninstall'
+    Require (@($steps | Where-Object { $_ -notlike '*uninstall-status*' }).Count -eq 0) 'Registration changed despite active MCP'
+    Require ([IO.File]::Exists($exe)) 'Client preflight deleted the program'
+    $script:mockClient.CommandLine = ('"' + $exe + '" --service')
+    $script:denyElevation = $true
+    Run-Wizard $exe $false
+    Require ($script:wizardResult -eq $false -and $steps -contains 'machine') 'Service was not correctly recognised'
+    Require (@($steps | Where-Object { $_ -like '*unregister*' -or $_ -like '*stop-service*' }).Count -eq 0) 'Denied UAC still deregistered or stopped the service'
+    Require ([IO.File]::Exists($exe)) 'Denied UAC removed the program'
+    $script:denyElevation = $false
+    $script:mockClient = $null
+    [IO.File]::SetAttributes($exe, [IO.FileAttributes]::ReadOnly)
+    try { Run-Wizard $exe $false }
+    finally { [IO.File]::SetAttributes($exe, [IO.FileAttributes]::Normal) }
+    Require ($script:wizardResult -eq $false -and $steps.Count -eq 1) 'Read-only executable should block all mutations'
+    Write-Output 'PASS MCP, denied UAC and read-only preflights leave registration and files intact'
 
     $exe = New-Fixture 'wizard-machine-retry'
     $script:machineNeeded = $true

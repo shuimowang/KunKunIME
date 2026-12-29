@@ -31,6 +31,7 @@ fontdb = "0.22"
 wind-ui-types = { path = "../wind-ui-types" }
 # 预览缓存键：稳定的 128 位 SipHash（固定密钥，跨进程 / 版本一致；std 的 DefaultHasher 不保证）。
 siphasher = "1"
+sha2 = "0.10"
 # 预览图内联回传（`inline` / 取不到缓存目录时）。
 base64 = "0.22"
 

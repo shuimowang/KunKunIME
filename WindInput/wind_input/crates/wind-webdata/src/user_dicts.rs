@@ -159,6 +159,52 @@ pub(super) fn remove_entries<H: WebDataRpc + ?Sized>(
     Ok(removed)
 }
 
+/// Move a single batch by stable keys only. JSON null explicitly names the main
+/// dictionary; a missing library name must never silently select it.
+pub(super) fn move_entries<H: WebDataRpc + ?Sized>(h: &H, params: &Value) -> anyhow::Result<Value> {
+    let (_, ds, store) = writable(h, params)?;
+    let library = |field: &str| match params.get(field) {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+        _ => anyhow::bail!("未指定词库：{field}"),
+    };
+    let (from, to) = (library("from")?, library("to")?);
+    let entries = params["entries"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("词条列表不能为空"))?;
+    let rows = entries
+        .iter()
+        .map(|item| {
+            Ok((
+                str_param(item, "code")?,
+                store_text(str_param(item, "text")?),
+            ))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let keys = rows
+        .iter()
+        .map(|(code, text)| (*code, text.as_str()))
+        .collect::<Vec<_>>();
+    let moved = store.move_user_dict_entries(&ds, from, to, &keys);
+    // Even when a concurrent file edit invalidates the request, reload the library
+    // before the next key so persisted external changes become visible too.
+    changed(h, &ds);
+    let moved = moved?;
+    if to.is_none() {
+        let flat = rows
+            .iter()
+            .map(|(code, _)| wind_store::wdict::split_spaced_code(code).0)
+            .collect::<Vec<_>>();
+        let visible = flat
+            .iter()
+            .zip(&rows)
+            .map(|(code, (_, text))| (code.as_str(), text.as_str()))
+            .collect::<Vec<_>>();
+        wind_coordinator::user_words_api::clear_deleted_for_added(h, &ds, &visible);
+    }
+    Ok(json!({"ok": true, "moved": moved}))
+}
+
 /// `userDicts.addEntry {schemaId, name, text, code, weight?}` → `{ok}`。按 (词, 码) 去重：已有的
 /// 改成给的权重，没给权重就不动；新词没给权重时权重列留空（按方案默认）。
 pub(super) fn add_entry<H: WebDataRpc + ?Sized>(h: &H, params: &Value) -> anyhow::Result<Value> {
@@ -201,6 +247,14 @@ pub(super) fn edit_entry<H: WebDataRpc + ?Sized>(h: &H, params: &Value) -> anyho
         wind_coordinator::user_words_api::normalize_add_code(h, schema, input, &text);
     let edit = wind_store::WordEdit {
         old: (orig_code, &orig_text),
+        old_weight: params
+            .get("oldWeight")
+            .map(|v| {
+                v.as_i64()
+                    .and_then(|w| i32::try_from(w).ok())
+                    .ok_or_else(|| anyhow::anyhow!("原权重须为整数"))
+            })
+            .transpose()?,
         new: (&code, &text),
         boundary,
         weight,
@@ -260,7 +314,7 @@ pub(super) fn delete<H: WebDataRpc + ?Sized>(h: &H, params: &Value) -> anyhow::R
     Ok(json!({ "ok": true }))
 }
 
-/// `userDicts.importAs {schemaId, name, path | content}` → `{ok, imported, skipped, format}`。
+/// `userDicts.importAs {schemaId, name, (path, sourceSha256) | content}` → `{ok, imported, skipped, format}`。
 /// 第三方 / 自有文件（Rime、TSV、WindDict 的 words 段）转成分库的 Rime 格式整写。纯词表
 /// （无编码）先经 `dict.encodeWords` 出码、拼成 TSV 再以 `content` 传进来。
 pub(super) fn import_as<H: WebDataRpc + ?Sized>(h: &H, params: &Value) -> anyhow::Result<Value> {
@@ -287,7 +341,7 @@ fn import_library<H: WebDataRpc + ?Sized>(
     let (schema_id, ds, store) = writable(h, params)?;
     let name = str_param(params, "name")?;
     wind_store::user_dicts::validate_name(name)?;
-    let content = super::dict_source_text(params)?;
+    let (content, _) = super::dict_source_text(params, true)?;
     let content = content.as_ref();
     let (fmt, rows, skipped) = wind_store::import_formats::parse_words_auto(
         content,
@@ -518,11 +572,13 @@ mod tests {
         let f = fx("entries");
         let ct = f.ct.clone();
         let tsv = f.dir.join("in.txt");
+        use sha2::{Digest, Sha256};
         std::fs::write(&tsv, "jj\t甲\t3\nyy\t乙\t9\nbb\t丙\t1\n坏行\n").unwrap();
         let r = f
             .rpc(
                 "userDicts.importAs",
-                json!({"schemaId": ct, "name": "导入", "path": tsv.to_string_lossy()}),
+                json!({"schemaId": ct, "name": "导入", "path": tsv.to_string_lossy(),
+                        "sourceSha256": format!("{:x}", Sha256::digest(std::fs::read(&tsv).unwrap()))}),
             )
             .unwrap();
         assert_eq!(
@@ -533,7 +589,8 @@ mod tests {
         assert!(
             f.rpc(
                 "userDicts.importAs",
-                json!({"schemaId": ct, "name": "导入", "path": tsv.to_string_lossy()}),
+                json!({"schemaId": ct, "name": "导入", "path": tsv.to_string_lossy(),
+                        "sourceSha256": format!("{:x}", Sha256::digest(std::fs::read(&tsv).unwrap()))}),
             )
             .is_err(),
             "已存在"
@@ -586,6 +643,36 @@ mod tests {
     }
 
     #[test]
+    fn library_import_binds_create_and_append_to_the_reviewed_source() {
+        let f = fx("libhash");
+        let path = f.dir.join("input.tsv");
+        let target = json!({"schemaId": f.ct, "name": "人物"});
+        let mut params = target.clone();
+        params["path"] = json!(path);
+        std::fs::write(&path, "a\t甲\t5\n").unwrap();
+        let preview = f.rpc("dict.previewImport", params.clone()).unwrap();
+        assert!(f.rpc("userDicts.importAs", params.clone()).is_err());
+        params["sourceSha256"] = preview["sourceSha256"].clone();
+        std::fs::write(&path, "b\t乙\t8\n").unwrap();
+        assert!(f.rpc("userDicts.importAs", params.clone()).is_err());
+        // Nothing was created, so a fresh import to that name must succeed.
+        std::fs::write(&path, "a\t甲\t5\n").unwrap();
+        f.rpc("userDicts.importAs", params.clone()).unwrap();
+        let revision = || f.rpc("userDicts.revision", target.clone()).unwrap()["revision"].clone();
+        let rev = revision();
+        params["revision"] = rev.clone();
+        std::fs::write(&path, "b\t乙\t8\n").unwrap();
+        assert!(f.rpc("userDicts.appendImport", params.clone()).is_err());
+        assert_eq!(revision(), rev);
+        let mut preview_params = target.clone();
+        preview_params["path"] = json!(path);
+        params["sourceSha256"] = f.rpc("dict.previewImport", preview_params).unwrap()["sourceSha256"].clone();
+        assert_eq!(f.rpc("userDicts.appendImport", params).unwrap()["imported"], 1);
+        let result = f.rpc("userDicts.entries", target).unwrap();
+        assert_eq!(result["total"], 2);
+    }
+
+    #[test]
     fn append_import_keeps_existing_rows_and_rejects_stale_or_missing_targets() {
         let f = fx("append");
         let target = json!({"schemaId": f.ct, "name": "小说"});
@@ -630,6 +717,67 @@ mod tests {
     }
 
     #[test]
+    fn move_entries_uses_saved_weights_and_rejects_stale_keys_as_a_batch() {
+        let f = fx("move-keys");
+        let words = [("沈砚", 10), ("沈燕", 33), ("沈妍", 7)];
+        for (text, weight) in words {
+            f.rpc(
+                "dict.add",
+                json!({"schemaId": f.py, "code":"shen yan", "text":text, "weight":weight}),
+            )
+            .unwrap();
+        }
+        for name in ["甲", "乙"] {
+            f.rpc("userDicts.create", json!({"schemaId": f.py, "name":name}))
+                .unwrap();
+        }
+        f.rpc("dict.editEntry", json!({"schemaId": f.py,
+            "oldCode":"shen yan", "oldText":"沈砚", "code":"shen yan", "text":"沈砚", "weight":99
+        })).unwrap();
+        let request = json!({"schemaId":f.py, "from":null, "to":"甲",
+            "entries":[{"code":"shen yan","text":"沈砚"}, {"code":"shen yan","text":"沈妍"}]});
+        let main = || f.rpc("dict.listPaged", json!({"schemaId": f.py})).unwrap();
+        let sub = |name| {
+            f.rpc("userDicts.entries", json!({"schemaId": f.py, "name":name}))
+                .unwrap()
+        };
+        let mut stale = request.clone();
+        stale["entries"][1]["text"] = json!("旧名字");
+        assert!(f.rpc("userDicts.moveEntries", stale).is_err());
+        assert_eq!(main()["total"], 3);
+        assert_eq!(sub("甲")["total"], 0);
+        assert_eq!(
+            f.rpc("userDicts.moveEntries", request.clone()).unwrap()["moved"],
+            2
+        );
+        assert_eq!(main()["total"], 1);
+        assert_eq!(main()["items"][0]["text"], "沈燕");
+        for (from, to) in [("甲", Some("乙")), ("乙", None)] {
+            let src = sub(from);
+            assert!(
+                src["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["code"] == "shen yan" && r["text"] == "沈砚" && r["weight"] == 99)
+            );
+            let mut req = request.clone();
+            req["from"] = json!(from);
+            req["to"] = json!(to);
+            assert_eq!(f.rpc("userDicts.moveEntries", req).unwrap()["moved"], 2);
+            assert_eq!(sub(from)["total"], 0);
+        }
+        assert_eq!(main()["total"], 3);
+        assert!(
+            main()["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["code"] == "shen yan" && r["text"] == "沈砚" && r["weight"] == 99)
+        );
+    }
+
+    #[test]
     fn edit_keeps_equivalent_spelling_and_rejects_collisions_in_both_libraries() {
         let f = fx("edit-spelling");
         for lib in [None, Some("人物")] {
@@ -658,6 +806,11 @@ mod tests {
             p["oldText"] = json!("薛瑶");
             p["code"] = json!(if lib.is_some() { "xveyao" } else { "xueyao" });
             f.rpc("dict.editEntry", p.clone()).unwrap();
+            let mut stale = p.clone();
+            stale["oldWeight"] = json!(88);
+            stale["weight"] = json!(44);
+            let err = f.rpc("dict.editEntry", stale).unwrap_err().to_string();
+            assert!(err.contains("权重已变化"), "{err}");
             let rows = || {
                 f.rpc(list, scope.clone()).unwrap()["items"]
                     .as_array()

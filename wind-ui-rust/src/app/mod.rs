@@ -37,6 +37,8 @@ use crate::ui::Element;
 mod checkbox_motion_tests;
 #[cfg(test)]
 mod combo_tests;
+#[cfg(target_os = "windows")]
+mod accessibility;
 mod damage;
 mod fling;
 mod focus;
@@ -3589,6 +3591,18 @@ fn prof_frame(kind: &str, frame_t0: std::time::Instant) {
 }
 
 impl AppHandler for UiHost {
+    #[cfg(target_os = "windows")]
+    fn supports_accessibility(&self) -> bool {
+        true
+    }
+    #[cfg(target_os = "windows")]
+    fn accessibility_tree(&self) -> accesskit::TreeUpdate {
+        self.semantic_snapshot()
+    }
+    #[cfg(target_os = "windows")]
+    fn on_accessibility(&mut self, request: accesskit::ActionRequest) -> bool {
+        self.dispatch_accessible_action(request)
+    }
     /// 一帧的调度流程：帧起始 → 惯性步进 → 条件重排 → 重绘决策 →（局部快路 |
     /// 全窗绘制 + 三层浮层）。各段的实质逻辑都在下面的私有方法与
     /// 子模块里，这里只负责顺序。

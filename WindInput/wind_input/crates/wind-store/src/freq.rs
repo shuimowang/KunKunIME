@@ -241,8 +241,14 @@ impl Store {
         rows: &[crate::wdict::FreqIo],
     ) -> anyhow::Result<usize> {
         self.check_learned_not_held(wind_userdata::record::Target::Freq, schema)?;
-        let rows: Vec<(String, String, wind_userdata::runtime::FreqRec)> = rows
-            .iter()
+        self.runtime()
+            .import_freq_rows(schema, &Self::freq_rows(rows))
+    }
+
+    pub(crate) fn freq_rows(
+        rows: &[crate::wdict::FreqIo],
+    ) -> Vec<(String, String, wind_userdata::runtime::FreqRec)> {
+        rows.iter()
             .map(|r| {
                 let (code, _) = crate::wdict::split_spaced_code(&r.code);
                 (
@@ -254,8 +260,7 @@ impl Store {
                     },
                 )
             })
-            .collect();
-        self.runtime().import_freq_rows(schema, &rows)
+            .collect()
     }
 
     /// 删除一条词频（不存在静默成功）。

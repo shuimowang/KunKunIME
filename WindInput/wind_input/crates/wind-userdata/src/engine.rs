@@ -131,6 +131,41 @@ impl Op {
     }
 }
 
+/// 一次导入分段的写入方式。所有策略只在读完文件并取得起始水位后执行，
+/// 不在 journal 提前发布尚不能提交的合并词条。
+pub(crate) enum ImportRows<'a> {
+    Replace(Vec<SnapshotEntry>),
+    MergeWords {
+        rows: Vec<SnapshotEntry>,
+        classify: Box<dyn FnOnce(&[SnapshotEntry]) + 'a>,
+    },
+    MergeTable(Box<dyn FnOnce(Vec<SnapshotEntry>) -> Vec<SnapshotEntry> + 'a>),
+}
+
+fn word_patch(e: &Entry) -> Option<crate::text::PatchOp> {
+    use crate::text::PatchOp;
+    match e.op {
+        DeltaOp::Upsert { weight, .. } => Some(PatchOp::Upsert {
+            code: e.code.clone(),
+            text: e.text.clone(),
+            boundary: e.boundary,
+            weight,
+        }),
+        DeltaOp::Delete => Some(PatchOp::Delete {
+            code: e.code.clone(),
+            text: e.text.clone(),
+        }),
+        DeltaOp::SetWeight(w) => Some(PatchOp::SetWeight {
+            code: e.code.clone(),
+            text: e.text.clone(),
+            weight: w,
+            ts_secs: e.ts_ms.div_euclid(1000),
+        }),
+        // 计数与时间不进文本（P2a 计划内裁定）
+        DeltaOp::Incr(_) | DeltaOp::Touch(_) => None,
+    }
+}
+
 /// 一个不可变的读视图：各 (目标, 数据方案) 的快照 + 未折回的增量表。
 pub struct View {
     pub snapshots: BTreeMap<(Target, String), Arc<Snapshot>>,
@@ -1215,29 +1250,7 @@ impl UserData {
         if pending.is_empty() && selected.is_empty() && edit.is_none() {
             return Ok(0);
         }
-        let mut ops: Vec<PatchOp> = pending
-            .iter()
-            .filter_map(|e| match e.op {
-                DeltaOp::Upsert { weight, .. } => Some(PatchOp::Upsert {
-                    code: e.code.clone(),
-                    text: e.text.clone(),
-                    boundary: e.boundary,
-                    weight,
-                }),
-                DeltaOp::Delete => Some(PatchOp::Delete {
-                    code: e.code.clone(),
-                    text: e.text.clone(),
-                }),
-                DeltaOp::SetWeight(w) => Some(PatchOp::SetWeight {
-                    code: e.code.clone(),
-                    text: e.text.clone(),
-                    weight: w,
-                    ts_secs: e.ts_ms.div_euclid(1000),
-                }),
-                // 计数与时间不进文本（P2a 计划内裁定）
-                DeltaOp::Incr(_) | DeltaOp::Touch(_) => None,
-            })
-            .collect();
+        let mut ops: Vec<PatchOp> = pending.iter().copied().filter_map(word_patch).collect();
         // 1. 读文件 + 指纹（读不了 ⇒ 本轮跳过；不存在 ⇒ 当空文件，Upsert 会新建）
         let cur = crate::text::fold::read_text(&b.path)?;
         let fp_before = crate::text::fold::fingerprint(cur.as_ref().map(|(x, _)| x.as_slice()));
@@ -1452,6 +1465,39 @@ impl UserData {
         Ok(true)
     }
 
+    /// Main dictionary + library move. The caller holds the library write guard.
+    /// Fold first so the file includes edits still in the journal. A writer racing
+    /// the fold must retry rather than move stale weight or recreate a deleted key.
+    pub fn with_user_word_move(
+        &self,
+        schema: &str,
+        commit: impl FnOnce(&TextBinding) -> anyhow::Result<usize>,
+    ) -> anyhow::Result<usize> {
+        check_schema_id(schema)?;
+        anyhow::ensure!(!self.readonly(), "只读模式");
+        let b = self
+            .text_binding(Target::User, schema)
+            .ok_or_else(|| anyhow::anyhow!("主词库未绑定"))?;
+        let _fold = self.fold_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_not_held(&b, Target::User, schema)?;
+        self.fold_text_locked(&b, Target::User, schema)?;
+        let moved = {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            anyhow::ensure!(
+                self.view()
+                    .delta
+                    .prefix(Target::User, schema, "")
+                    .is_empty(),
+                "主词库正在更新，请刷新后重试。"
+            );
+            commit(&b)?
+        };
+        // Publish a new snapshot without removing newer journal entries.
+        self.sync_text_locked(Target::User, schema, b)
+            .map_err(|e| anyhow::anyhow!("已移动 {moved} 条，刷新主词库缓存失败：{e:#}"))?;
+        Ok(moved)
+    }
+
     /// 文件被手改 / 换掉 / 删除 ⇒ 由文本重建段（水位不回退），delta 不动——已折回的记录不回放，
     /// 删掉的行不复活，未折回的操作仍叠加。指纹没变 ⇒ `Ok(false)`。
     pub fn sync_text(&self, target: Target, schema: &str) -> anyhow::Result<bool> {
@@ -1462,6 +1508,15 @@ impl UserData {
             .text_binding(target, schema)
             .ok_or_else(|| anyhow::anyhow!("目标未绑定文本"))?;
         let _f = self.fold_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_text_locked(target, schema, b)
+    }
+
+    fn sync_text_locked(
+        &self,
+        target: Target,
+        schema: &str,
+        b: TextBinding,
+    ) -> anyhow::Result<bool> {
         // 读不了（被占用、权限、不是文件）也登记问题：外部编辑结束、重新载入时用户看得到原因
         let cur = crate::text::fold::read_text(&b.path).inspect_err(|e| {
             crate::issues::report(
@@ -1503,6 +1558,221 @@ impl UserData {
         let max_seq = folded.max(snap_wm.unwrap_or(0));
         self.install_text_segment(target, schema, entries, max_seq, None, fp, None)?;
         Ok(true)
+    }
+
+    /// 在内存按现有文件格式打补丁。用户词保留行序和注释，临时词及词频只改
+    /// 发生变化的键，未触及的自定义列、注释、坏行及顺序均原样保留。
+    fn merge_import_text(
+        binding: &TextBinding,
+        src: &[u8],
+        mtime: i64,
+        on_disk: Vec<SnapshotEntry>,
+        pending: Vec<&Entry>,
+        merge: ImportRows<'_>,
+    ) -> anyhow::Result<(String, usize)> {
+        match (binding.format, merge) {
+            (TextFormat::Words, ImportRows::MergeWords { rows, classify }) => {
+                use crate::text::PatchOp;
+                let mut changes: Vec<_> = pending.iter().copied().filter_map(word_patch).collect();
+                let combined = overlay_entries(on_disk, pending);
+                classify(&combined);
+                let mut expected = combined.len();
+                for row in rows {
+                    if combined
+                        .binary_search_by(|e| {
+                            (e.code.as_str(), e.text.as_str())
+                                .cmp(&(row.code.as_str(), row.text.as_str()))
+                        })
+                        .is_err()
+                    {
+                        expected += 1;
+                    }
+                    changes.push(PatchOp::Upsert {
+                        code: row.code,
+                        text: row.text,
+                        boundary: row.boundary,
+                        weight: row.weight,
+                    });
+                }
+                let output = crate::text::patch(
+                    src,
+                    &binding.path,
+                    binding.lowercase,
+                    &changes,
+                    mtime,
+                    &binding.name,
+                    binding.syllable_codes,
+                )
+                .map_err(|e| anyhow::anyhow!("合并用户词库失败：{e:?}"))?;
+                Ok((String::from_utf8(output)?, expected))
+            }
+            (TextFormat::Table(spec), ImportRows::MergeTable(apply)) => {
+                let mut original: BTreeMap<_, _> = on_disk
+                    .iter()
+                    .map(|r| ((r.code.clone(), r.text.clone()), r.clone()))
+                    .collect();
+                let rows = apply(overlay_entries(on_disk, pending));
+                let expected = rows.len();
+                let mut edits = BTreeMap::new();
+                for r in rows {
+                    let key = (r.code.clone(), r.text.clone());
+                    if original.remove(&key).as_ref() != Some(&r) {
+                        edits.insert(key, Some(r));
+                    }
+                }
+                for key in original.into_keys() {
+                    edits.insert(key, None);
+                }
+                let (output, _) = crate::text::codec::patch_decoded(
+                    src,
+                    &binding.path,
+                    spec,
+                    binding.lowercase,
+                    binding.syllable_codes,
+                    &edits,
+                )
+                .map_err(|e| anyhow::anyhow!("合并词库数据失败：{e:?}"))?;
+                Ok((String::from_utf8(output)?, expected))
+            }
+            _ => bail!("导入方式与词库格式不匹配"),
+        }
+    }
+
+    /// 完整替换不需要把内存旧数据预先写回。以当前目标文件为基线，全部解析、
+    /// 检查编辑锁后再提交，最后绑定新文本并保留起始水位之后到达的增量操作。
+    pub(crate) fn commit_import(
+        &self,
+        schema: &str,
+        tables: Vec<(Target, ImportRows<'_>)>,
+        shadow: Option<(
+            Arc<crate::text::table::TextTable>,
+            crate::text::table::TableImport,
+        )>,
+    ) -> anyhow::Result<()> {
+        use crate::text::fold::{Replacement, commit_replacements, fingerprint, read_text};
+        check_schema_id(schema)?;
+        anyhow::ensure!(!self.readonly(), "只读模式");
+        let _guard = self.fold_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (upto, base) = self.upto_and_view()?;
+        let rule = self
+            .text_rule
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let dir = self.dirs.state_dir.join(schema);
+        let mut next = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // fold_lock 串行化写入快照和水位的路径，不在磁盘 I/O 期间持 write_lock。
+        let mut generations = Vec::new();
+        let mut metadata = Vec::new();
+        let mut writes = Vec::new();
+        let mut updated = Vec::new();
+        for (target, rows) in tables {
+            // 不调 bind_by_rule：若旧数据仅在日志中，bind_text 会先 adopt_view 写一次旧表。
+            // 提交失败时也不能登记一个尚不存在的文件，否则下次同步会清掉旧段。
+            let b = self
+                .text_binding(target, schema)
+                .or_else(|| rule.as_ref().and_then(|get| get(target, schema)))
+                .ok_or_else(|| anyhow::anyhow!("词库未绑定文本"))?;
+            self.check_not_held(&b, target, schema)?;
+            let current = read_text(&b.path)?;
+            let mtime = current.as_ref().map_or(0, |(_, time)| *time);
+            let original = current.map(|(bytes, _)| bytes);
+            let bytes = original.as_deref().unwrap_or_default();
+            let on_disk = if original.is_some() {
+                Self::text_entries(bytes, &b)?
+            } else {
+                Vec::new()
+            };
+            let (content, expected) = match rows {
+                ImportRows::Replace(entries) => (Self::render_text(&b, &entries), entries.len()),
+                merge => {
+                    let pending: Vec<_> = base
+                        .delta
+                        .prefix(target, schema, "")
+                        .into_iter()
+                        .filter(|e| e.seq <= upto)
+                        .collect();
+                    // 从未由文本管理的旧段可能只有快照及日志。合并仍要包含它们，
+                    // 不能为了采纳旧段而预写一次旧表。
+                    let unbound = original.is_none() && !self.text_owned(target, schema);
+                    let mut previous = on_disk;
+                    if unbound
+                        && let Some(snapshot) = base.snapshots.get(&(target, schema.to_owned()))
+                    {
+                        snapshot.for_each(&mut |e| previous.push(e));
+                    }
+                    let prior = if unbound && !previous.is_empty() {
+                        Self::render_text(&b, &previous).into_bytes()
+                    } else {
+                        Vec::new()
+                    };
+                    let src = if prior.is_empty() { bytes } else { &prior };
+                    Self::merge_import_text(&b, src, mtime, previous, pending, merge)?
+                }
+            };
+            let entries = Self::text_entries(content.as_bytes(), &b)?;
+            anyhow::ensure!(
+                !entries.is_empty() && entries.len() == expected,
+                "词条回读校验未通过，已取消导入"
+            );
+            let fp = fingerprint(Some(content.as_bytes()));
+            writes.push(Replacement {
+                path: b.path.clone(),
+                original,
+                content,
+            });
+            let (snap, sidecar, generation) =
+                crate::snapshot::prepare(&dir, target_name(target), upto, entries.into_iter())?;
+            let ts = next.targets.entry(target_key(target, schema)).or_default();
+            ts.folded_seq = ts.folded_seq.max(upto);
+            ts.text_fp = Some(fp);
+            next.next_seq = next.next_seq.max(upto + 1);
+            metadata.push(sidecar);
+            generations.push(generation);
+            updated.push((target, b, Arc::new(snap)));
+        }
+
+        if !updated.is_empty() {
+            // 水位最后切换，所有分区只保存一次。序列化、暂存和 fsync 也可能失败，
+            // 必须在任一词库文件被替换前完成。
+            metadata.push(crate::text::fold::StagedWrite::metadata(
+                self.state_path.clone(),
+                next.encoded()?,
+            )?);
+        }
+        let commit = |writes| -> anyhow::Result<()> {
+            commit_replacements(writes, metadata)?;
+            // 唯一的提交点之后不再做可能返回错误的工作。读取当前视图保留构建
+            // 新段期间到达的操作，并在同一写锁内一次发布所有已替换分区。
+            if !updated.is_empty() {
+                let _lock = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let cur = self.view();
+                let mut snapshots = cur.snapshots.clone();
+                let mut delta = cur.delta.clone();
+                let mut bindings = self.text_bindings.lock().unwrap_or_else(|e| e.into_inner());
+                for (target, binding, snap) in updated {
+                    let key = (target, schema.to_owned());
+                    bindings.insert(key.clone(), binding);
+                    snapshots.insert(key, snap);
+                    delta = Arc::new(delta.drop_folded_for_schema(target, schema, upto));
+                }
+                *self.state.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                self.publish(View { snapshots, delta });
+            }
+            Ok(())
+        };
+        if let Some((table, rows)) = shadow {
+            table.with_import(rows, |write| {
+                writes.push(write);
+                commit(writes)
+            })?;
+        } else {
+            commit(writes)?;
+        }
+        for generation in generations {
+            generation.finish();
+        }
+        Ok(())
     }
 
     /// 整文件替换（清空 / 导入 / 迁移，§3.8）：先折回待处理操作，再把文件写成 `rows`
@@ -2042,6 +2312,157 @@ mod tests {
             0,
         )
         .unwrap();
+    }
+
+    fn import_replacement_fixture(fail_snapshot: bool) {
+        use crate::text::table::TextTable;
+        let d = std::env::temp_dir().join(format!("wind_replace-{}", uuid::Uuid::new_v4()));
+        let open = || {
+            UserData::open(Dirs {
+                state_dir: d.join("state"),
+                dir_id: "fixture".into(),
+            })
+            .unwrap()
+        };
+        let binding = TextBinding {
+            path: d.join("user.dict.yaml"),
+            name: "py.user".into(),
+            lowercase: false,
+            syllable_codes: true,
+            format: TextFormat::Words,
+        };
+        let bind = |ud: &UserData| ud.bind_text(Target::User, "py", binding.clone()).unwrap();
+        let ud = open();
+        bind(&ud);
+        let add = |code, text| {
+            ud.apply(
+                Target::User,
+                "py",
+                OpKind::Upsert,
+                code,
+                text,
+                Payload::Weight(7),
+                0,
+            )
+            .unwrap();
+        };
+        add("a", "甲");
+        ud.fold(Target::User, "py").unwrap();
+        add("b", "乙");
+        ud.sync_journal().unwrap();
+        let mut replaced = ud.exact(Target::User, "py", "a");
+        replaced[0].text = "新词".into();
+        let shadow = Arc::new(TextTable::open(
+            d.join("shadow.dict.yaml"),
+            &["code", "word"],
+            "shadow",
+        ));
+        shadow
+            .replace_all(&[vec!["x".into(), "原规则".into()]])
+            .unwrap();
+        let meta = d.join("state/py/user.meta");
+        let paths = [binding.path.clone(), meta, shadow.path().to_path_buf()];
+        let originals = paths.each_ref().map(|p| std::fs::read(p).unwrap());
+        let before = ud.view();
+        let state = ud.state_path.clone();
+        let old_state = std::fs::read(&state).unwrap();
+        let mut expected = old_state.clone();
+        let hook = if fail_snapshot {
+            crate::snapshot::FAIL_BEFORE_META.with(|f| f.set(true));
+            None
+        } else {
+            // 暂存时水位文件正常，直到文本即将落盘时才被外部修改。
+            expected.extend_from_slice(b"\n# externally changed\n");
+            let raced = expected.clone();
+            let path = state.clone();
+            let trigger = shadow.path().to_path_buf();
+            Some(crate::text::fold::add_before_rename_path_hook(Box::new(
+                move |p| {
+                    if p == trigger {
+                        std::fs::write(&path, &raced).unwrap();
+                    }
+                },
+            )))
+        };
+        let apply = || {
+            ud.commit_import(
+                "py",
+                vec![(Target::User, ImportRows::Replace(replaced.clone()))],
+                Some((
+                    shadow.clone(),
+                    crate::text::table::TableImport::Replace(vec![vec![
+                        "x".into(),
+                        "新规则".into(),
+                    ]]),
+                )),
+            )
+        };
+        let error = apply().unwrap_err().to_string();
+        drop(hook);
+        assert!(
+            error.contains(if fail_snapshot {
+                "故障注入"
+            } else {
+                "在外部修改"
+            }),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&state).unwrap(), expected);
+        assert_eq!(
+            paths.each_ref().map(|p| std::fs::read(p).unwrap()),
+            originals
+        );
+        assert!(Arc::ptr_eq(&before, &ud.view()));
+        assert_eq!(shadow.doc().rows[0].fields[1], "原规则");
+        let check_old = |data: &UserData| {
+            assert_eq!(
+                data.query_exact(Target::User, "py", "a"),
+                vec![("甲".into(), 7)]
+            );
+            assert_eq!(
+                data.query_exact(Target::User, "py", "b"),
+                vec![("乙".into(), 7)]
+            );
+        };
+        check_old(&ud);
+        drop(before);
+        drop(ud);
+        let reopened = open();
+        bind(&reopened);
+        check_old(&reopened);
+        // 状态恢复后可再次替换。丢掉快照但保留水位，必须只从真源恢复新词。
+        reopened
+            .commit_import(
+                "py",
+                vec![(Target::User, ImportRows::Replace(replaced))],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            reopened.query_exact(Target::User, "py", "a"),
+            vec![("新词".into(), 7)]
+        );
+        drop(reopened);
+        std::fs::remove_file(&paths[1]).unwrap();
+        let recovered = open();
+        bind(&recovered);
+        assert_eq!(
+            recovered.query_exact(Target::User, "py", "a"),
+            vec![("新词".into(), 7)]
+        );
+        assert!(recovered.exact(Target::User, "py", "b").is_empty());
+        drop(recovered);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn replace_imported_snapshot_failure_keeps_text_shadow_and_journal() {
+        import_replacement_fixture(true);
+    }
+
+    #[test]
+    fn replace_imported_late_state_conflict_reverts_snapshot_text_and_shadow() {
+        import_replacement_fixture(false);
     }
 
     /// §8：日志写失败（磁盘满、目录只读）记下原因供设置页提示；恢复后清掉。

@@ -31,8 +31,13 @@ const FIELDS: &[(&str, &str, Rule)] = &[
     ("schema.pinyin.auto_learn.enabled", "拼音自动学习", Bool),
     (
         "schema.pinyin.completion.min_syllables",
-        "触发拼音词组补全的最少音节数",
+        "拼音词组补全的起始音节数。max_extra_syllables 为 0 时此设置不生效",
         Int(1, 6),
+    ),
+    (
+        "schema.pinyin.completion.max_extra_syllables",
+        "词组补全最多额外预测几个音节。0 表示只补已开始的音节，大于 0 时从 min_syllables 指定的音节数开始预测",
+        Int(0, 10),
     ),
     (
         "schema.pinyin.english_merge.enable",
@@ -231,6 +236,47 @@ pub(super) fn tools() -> Vec<Value> {
     ]
 }
 
+const COMPLETION_MIN: &str = "schema.pinyin.completion.min_syllables";
+const COMPLETION_EXTRA: &str = "schema.pinyin.completion.max_extra_syllables";
+
+/// Report the interaction between the two fields without expanding the user's
+/// requested values or failing an already successful write if a readback fails.
+fn with_completion_info(
+    mut reply: Value,
+    values: &Map<String, Value>,
+    rpc: &mut dyn FnMut(&str, Value) -> Result<Value>,
+) -> Value {
+    if !values.contains_key(COMPLETION_MIN) && !values.contains_key(COMPLETION_EXTRA) {
+        return reply;
+    }
+    let mut read = |key: &str| {
+        if let Some(value) = values.get(key) {
+            return value.as_u64();
+        }
+        let field = rpc("config.getItem", json!({"key": key})).ok()?;
+        if field["key"].as_str() != Some(key) {
+            return None;
+        }
+        field["value"].as_u64()
+    };
+    let extra = read(COMPLETION_EXTRA);
+    let min = read(COMPLETION_MIN);
+    let explanation = match (min, extra) {
+        (_, Some(0)) => "当前只补已开始的音节。额外音节上限为 0，调整起始音节数不会开启长词预测。".to_owned(),
+        (Some(min), Some(extra)) => format!(
+            "输入达到 {min} 个音节后，最多额外预测 {extra} 个音节。"
+        ),
+        _ => "尚未读到两个设置的完整值，请用 settings_get 一起核对 min_syllables 和 max_extra_syllables。".to_owned(),
+    };
+    reply["pinyinCompletion"] = json!({
+        "minSyllables": min,
+        "maxExtraSyllables": extra,
+        "predictExtra": extra.map(|n| n > 0),
+        "explanation": explanation
+    });
+    reply
+}
+
 pub(super) fn call(
     name: &str,
     args: &Map<String, Value>,
@@ -283,7 +329,7 @@ pub(super) fn call(
                     entry.get("value").context("后台缺少设置值")?.clone(),
                 );
             }
-            Ok(json!({"values":values}))
+            Ok(with_completion_info(json!({"values":values}), &values, rpc))
         }
         "settings_set" => {
             ensure!(
@@ -324,7 +370,7 @@ pub(super) fn call(
                 values.len(),
                 reply["skipped"]
             );
-            Ok(reply)
+            Ok(with_completion_info(reply, values, rpc))
         }
         _ => bail!("未知的设置工具 {name}"),
     }
@@ -401,6 +447,102 @@ mod tests {
                 }
                 Domains | Prefixes => assert_eq!(ty, FieldType::StrList, "{key}"),
             }
+        }
+    }
+
+    #[test]
+    fn pinyin_completion_reports_the_effective_gate_even_when_setting_one_field() {
+        let mut calls = Vec::new();
+        let result = call(
+            "settings_set",
+            &args(json!({"values":{(COMPLETION_MIN):2}})),
+            &mut |method, params| {
+                calls.push(method.to_owned());
+                Ok(match method {
+                    "config.setItems" => json!({"applied":1,"skipped":[],"needsRestart":false}),
+                    "config.getItem" => {
+                        assert_eq!(params["key"], COMPLETION_EXTRA);
+                        json!({"key":COMPLETION_EXTRA, "value":0})
+                    }
+                    other => panic!("{other}"),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, ["config.setItems", "config.getItem"]);
+        assert_eq!(result["pinyinCompletion"]["predictExtra"], false);
+        assert_eq!(result["pinyinCompletion"]["minSyllables"], 2);
+
+        let result = call(
+            "settings_get",
+            &args(json!({"keys":[COMPLETION_EXTRA]})),
+            &mut |_, params| {
+                if params["key"] == COMPLETION_EXTRA {
+                    Ok(json!({"key":COMPLETION_EXTRA,"value":2}))
+                } else {
+                    Ok(json!({"key":COMPLETION_MIN,"value":3}))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(result["pinyinCompletion"]["predictExtra"], true);
+        assert_eq!(result["pinyinCompletion"]["minSyllables"], 3);
+        assert_eq!(result["values"].as_object().unwrap().len(), 1);
+        let result = call(
+            "settings_set",
+            &args(json!({"values":{(COMPLETION_MIN):2}})),
+            &mut |method, _| match method {
+                "config.setItems" => Ok(json!({"applied":1,"skipped":[],"needsRestart":false})),
+                _ => bail!("disconnected after the commit"),
+            },
+        )
+        .unwrap();
+        assert_eq!(result["applied"], 1);
+        assert!(result["pinyinCompletion"]["predictExtra"].is_null());
+    }
+
+    #[test]
+    fn pinyin_completion_exposes_and_saves_both_controls_together() {
+        let list = call(
+            "settings_list",
+            &args(json!({"query":"词组补全"})),
+            &mut |_, _| panic!(),
+        )
+        .unwrap();
+        let items = list["settings"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for (property, value) in [("min_syllables", 2), ("max_extra_syllables", 1)] {
+            let key = format!("schema.pinyin.completion.{property}");
+            assert!(items.iter().any(|v| v["key"] == key));
+            assert!(field(&key).unwrap().accepts(&json!(value)));
+        }
+        let values = json!({
+            "schema.pinyin.completion.min_syllables":2,
+            "schema.pinyin.completion.max_extra_syllables":1
+        });
+        let mut writes = 0;
+        call(
+            "settings_set",
+            &args(json!({"values":values})),
+            &mut |method, params| {
+                writes += 1;
+                assert_eq!(method, "config.setItems");
+                let submitted = params["items"].as_array().unwrap();
+                assert_eq!(submitted.len(), 2);
+                for row in submitted {
+                    assert_eq!(row["value"], values[row["key"].as_str().unwrap()]);
+                }
+                Ok(json!({"applied":2,"skipped":[],"needsRestart":false}))
+            },
+        )
+        .unwrap();
+        assert_eq!(writes, 1);
+        let extra = field("schema.pinyin.completion.max_extra_syllables").unwrap();
+        for n in [0, 10] {
+            assert!(extra.accepts(&json!(n)));
+        }
+        for n in [-1, 11] {
+            assert!(!extra.accepts(&json!(n)));
         }
     }
 

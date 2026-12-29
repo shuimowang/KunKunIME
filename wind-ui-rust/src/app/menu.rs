@@ -243,7 +243,7 @@ fn is_alnum_vk(vk: u32) -> bool {
 /// 该项能否被键盘高亮停留：分隔线与禁用项跳过。子菜单父项**可以**停留
 /// （停在它上面按 → 展开），故不看 `submenu`——这与 `MenuItem::is_actionable`
 /// （能否执行）是两个问题。
-fn menu_item_selectable(it: &MenuItem) -> bool {
+pub(super) fn menu_item_selectable(it: &MenuItem) -> bool {
     !it.separator && it.enabled
 }
 
@@ -291,7 +291,7 @@ pub(super) struct MenuLevel {
 
 impl MenuLevel {
     /// 每项的 (顶部 y, 高度)（逻辑坐标，已减去 scroll 偏移）。
-    fn item_rows(&self) -> Vec<(i32, i32)> {
+    pub(super) fn item_rows(&self) -> Vec<(i32, i32)> {
         let mut y = self.rect.y + MENU_VPAD - self.scroll;
         let mut rows = Vec::with_capacity(self.items.len());
         for it in &self.items {
@@ -1468,7 +1468,7 @@ impl UiHost {
 
     /// 设置第 `k` 级高亮项：收起其下已展开的子菜单（同鼠标移开），并滚进可视区。
     /// 有子菜单的项不在此自动展开——键盘上由 → 显式进入（同 Windows 菜单）。
-    fn menu_set_hover(&mut self, k: usize, i: usize) {
+    pub(super) fn menu_set_hover(&mut self, k: usize, i: usize) {
         if let Some(m) = self.menu.active.as_mut() {
             if m.levels.len() > k + 1 {
                 m.levels.truncate(k + 1);
@@ -1583,7 +1583,7 @@ impl UiHost {
     }
 
     /// Enter/Space：激活当前高亮项。子菜单父项等同 →（展开而非执行）。
-    fn menu_activate_hover(&mut self) -> bool {
+    pub(super) fn menu_activate_hover(&mut self) -> bool {
         let Some(k) = self.menu_top_level() else {
             return true;
         };

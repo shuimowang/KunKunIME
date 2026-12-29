@@ -238,6 +238,7 @@ void CHostWindow::_UpdateHitRects(const FrameSnapshot& frame)
     _frameY = header->y;
     // 表已在拷帧时按帧头拷贝校验、截到上限（HostFrameSnapshot.h）。
     _hitRects = frame.rects;
+    _contentRevision = header->reserved;
     // Sync the hover-dedup baseline to what Go actually highlighted in THIS frame. When a
     // content change (typing) clears the highlight without any mouse event, Go renders with
     // renderedHoverIndex = -1; adopting it here means a later real move back onto the same
@@ -251,7 +252,7 @@ void CHostWindow::_UpdateHitRects(const FrameSnapshot& frame)
 // _HitTest returns the candidate index (>=0), a page button (-1 up / -2 down), or
 // INT_MIN when the point hits nothing interactive. Candidates take priority; page
 // buttons are only matched when no candidate contains the point.
-int CHostWindow::_HitTest(int clientX, int clientY)
+int CHostWindow::_HitTest(int clientX, int clientY, uint32_t* revision)
 {
     if (!_rectLockInit)
         return INT_MIN;
@@ -260,6 +261,7 @@ int CHostWindow::_HitTest(int clientX, int clientY)
     int pageHit = INT_MIN;
 
     EnterCriticalSection(&_rectLock);
+    if (revision) *revision = _contentRevision;
     for (const HostRenderHitRect& r : _hitRects)
     {
         if (clientX >= r.x && clientX < r.x + r.w &&
@@ -283,7 +285,7 @@ int CHostWindow::_HitTest(int clientX, int clientY)
 
 void CHostWindow::_OnMouseDown(int clientX, int clientY)
 {
-    _pressedHit = _HitTest(clientX, clientY);
+    _pressedHit = _HitTest(clientX, clientY, &_pressRevision);
     if (_pressedHit != INT_MIN)
         SetCapture(_hwnd); // still get the release after the cursor leaves → judge "abandon"
 }
@@ -298,10 +300,11 @@ void CHostWindow::_OnMouseUp(int clientX, int clientY)
     // rects are stale, the release must not select whatever sat under the cursor.
     if (!IsWindowVisible(_hwnd))
         return;
-    int hit = _HitTest(clientX, clientY);
+    uint32_t revision = 0;
+    int hit = _HitTest(clientX, clientY, &revision);
     WIND_LOG_INFO_FMT(L"HostWindow: mouse click at (%d,%d) pressed=%d hit=%d\n", clientX, clientY,
                       pressed, hit);
-    if (!wind::hostclick::SelectsOnRelease(pressed, hit) || _pIPCClient == nullptr)
+    if (!wind::hostclick::SelectsOnRelease(pressed, hit, _pressRevision, revision) || _pIPCClient == nullptr)
         return;
 
     int32_t idx = (int32_t)hit; // >=0 candidate, -1 page up, -2 page down
@@ -386,10 +389,9 @@ void CHostWindow::_OnMouseWheel(int delta)
     if (delta == 0 || _pIPCClient == nullptr)
         return;
 
-    // Forward the raw wheel delta to Go as a distinct event — do NOT page here. The
-    // standard (local) candidate window has no wheel paging, so Go owns the decision
-    // (default: no-op) and any unified scroll behavior is added there behind config.
-    int32_t raw = (int32_t)delta;
+    // The service shares the precision wheel accumulator with the local renderer.
+    // Ignore scrolling during a press and drop any prior fractional gesture.
+    int32_t raw = _pressedHit == INT_MIN ? (int32_t)delta : 0;
     _pIPCClient->SendAsync(CMD_CANDIDATE_SCROLL, &raw, sizeof(raw));
 }
 
@@ -972,6 +974,7 @@ void CHostWindow::_HideWindow()
     {
         EnterCriticalSection(&_rectLock);
         _hitRects.clear();
+        _contentRevision = 0;
         _lastHoverIndex = INT_MIN; // under lock: UI thread reads it in _OnMouseMove
         LeaveCriticalSection(&_rectLock);
     }

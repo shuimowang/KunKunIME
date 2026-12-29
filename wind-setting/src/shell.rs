@@ -1096,6 +1096,7 @@ fn build_footer(
     });
     let theme_app = Rc::clone(app);
     let theme_btn = Element::segmented(vec!["系统", "浅色", "深色"], appearance)
+        .accessibility_label("窗口明暗模式")
         .tooltip("设置窗口的明暗模式，选择「系统」可跟随 Windows")
         .on_segment_change(move |_, choice| {
             let preference = match choice {
@@ -1117,9 +1118,11 @@ fn build_footer(
         (st.accent_idx, st.accent_note)
     };
     let accent_pick =
-        Element::dropdown(crate::accent::AccentMode::LABELS.to_vec(), accent_idx).width(164);
+        Element::dropdown(crate::accent::AccentMode::LABELS.to_vec(), accent_idx)
+            .accessibility_label("主题色")
+            .width(164);
     let app_reread = app.clone();
-    let accent_badge = crate::widgets::info_badge(accent_note, move |_| {
+    let accent_badge = crate::widgets::info_badge("重新读取主题色", accent_note, move |_| {
         if let Ok(st) = app_reread.try_borrow() {
             st.invalidate_accent();
             st.sync_accent();

@@ -64,6 +64,19 @@ impl WindowButton {
 }
 
 impl Widget for WindowButton {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let label = match self.kind {
+            WindowButtonKind::Minimize => "最小化",
+            WindowButtonKind::Maximize => "最大化或还原",
+            WindowButtonKind::Close => "关闭窗口",
+        };
+        Some(super::accessibility::clickable(
+            accesskit::Role::Button,
+            label,
+        ))
+    }
+
     fn measure(&self, _avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(BTN_W, BTN_H)
     }

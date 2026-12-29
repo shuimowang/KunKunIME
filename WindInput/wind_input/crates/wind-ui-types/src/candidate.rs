@@ -382,3 +382,29 @@ mod tests {
         );
     }
 }
+
+/// Accumulate precision-wheel units before requesting a page. A positive
+/// Windows delta scrolls upward; page requests use the opposite sign.
+pub fn candidate_wheel_pages(remainder: &mut i32, delta: i32) -> i32 {
+    const NOTCH: i32 = 120;
+    let units = remainder.saturating_add(delta);
+    *remainder = units % NOTCH;
+    -(units / NOTCH).clamp(-5, 5)
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::candidate_wheel_pages;
+
+    #[test]
+    fn precision_units_and_direction_are_shared() {
+        let mut r = 0;
+        for d in [30, 30, 30] {
+            assert_eq!(candidate_wheel_pages(&mut r, d), 0);
+        }
+        assert_eq!(candidate_wheel_pages(&mut r, 30), -1);
+        assert_eq!(candidate_wheel_pages(&mut r, -30), 0);
+        assert_eq!(candidate_wheel_pages(&mut r, 30), 0);
+        assert_eq!(candidate_wheel_pages(&mut r, i32::MIN), 5);
+    }
+}

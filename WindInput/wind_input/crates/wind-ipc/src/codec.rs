@@ -148,6 +148,44 @@ pub fn decode_focus_gained_window_class(payload: &[u8]) -> &str {
     }
 }
 
+/// Optional keyboard state recorded on the TSF foreground thread. The byte
+/// follows all three variable sections; old clients never write that byte.
+pub fn focus_input_state(payload: &[u8]) -> Option<&[u8]> {
+    let mut off = FocusGainedPayload::VAR_SECTION_OFFSET;
+    for _ in 0..3 {
+        off = read_len_prefixed(payload, off).1?;
+    }
+    payload.get(off..)
+}
+
+pub fn decode_focus_caps_lock(payload: &[u8]) -> Option<bool> {
+    decode_caps_lock(focus_input_state(payload)?)
+}
+
+/// Optional non-zero document generation, following the Caps Lock byte.
+pub fn decode_document_epoch(bytes: &[u8]) -> Option<u32> {
+    let epoch = u32::from_le_bytes(bytes.get(1..5)?.try_into().ok()?);
+    (epoch != 0).then_some(epoch)
+}
+
+/// Preserve the existing packet layout for older clients. New clients verify
+/// the edit session before dispatching the embedded commit on their UI thread.
+pub fn encode_editor_action(epoch: u32, packet: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + packet.len());
+    body.extend_from_slice(&epoch.to_le_bytes());
+    body.extend_from_slice(packet);
+    encode_ext(ext_kind::EDITOR_ACTION, &body)
+}
+
+/// A missing or unrecognised snapshot is unknown, never an implicit OFF.
+pub fn decode_caps_lock(bytes: &[u8]) -> Option<bool> {
+    match bytes.first()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
 /// 焦点所在**顶层窗口**的标题（变长段 ③）；旧 DLL / 服务端未推开采集 / 段缺失时返回空串。
 ///
 /// 同样必须**顺序走过**前两段（bundleId、windowClass）再读。空串与「窗口没有标题」同义：
@@ -1345,6 +1383,31 @@ mod tests {
         p.extend_from_slice(&(title.len() as u32).to_le_bytes());
         p.extend_from_slice(title.as_bytes());
         p
+    }
+
+    #[test]
+    fn focus_caps_snapshot_is_optional_and_length_checked() {
+        let mut frame = focus_payload_with_title("", "Edit", "文本");
+        assert_eq!(decode_focus_caps_lock(&frame), None);
+        frame.push(1);
+        assert_eq!(decode_focus_caps_lock(&frame), Some(true));
+        *frame.last_mut().unwrap() = 0;
+        assert_eq!(decode_focus_caps_lock(&frame), Some(false));
+        *frame.last_mut().unwrap() = 2;
+        assert_eq!(decode_focus_caps_lock(&frame), None);
+        assert_eq!(decode_focus_gained_window_title(&frame), "文本");
+        assert_eq!(decode_focus_caps_lock(&[0; 39]), None);
+        assert_eq!(decode_caps_lock(&[]), None);
+        assert_eq!(decode_document_epoch(&[1, 2, 3]), None);
+        frame.extend_from_slice(&37u32.to_le_bytes());
+        assert_eq!(decode_document_epoch(focus_input_state(&frame).unwrap()), Some(37));
+        let inner = encode_commit_text("甲", None, false, true, false);
+        let outer = encode_editor_action(37, &inner);
+        let (kind, body) = decode_ext(&outer[IpcHeader::SIZE..]).unwrap();
+        assert_eq!(kind, ext_kind::EDITOR_ACTION);
+        assert_eq!(&body[..4], &37u32.to_le_bytes());
+        assert_eq!(&body[4..], &inner);
+
     }
 
     #[test]

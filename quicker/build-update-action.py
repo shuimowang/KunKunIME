@@ -126,10 +126,10 @@ def build(action):
     launcher = source()
     if (embedded.get("Value") or "").replace("\r\n", "\n") != launcher:
         embedded["Value"] = launcher
-    for name in ("currentVersion", "newVersion", "updateUrl", "updateSha", "updateSize", "upgradeError", "componentMessage"):
+    for name in ("currentVersion", "newVersion", "updateUrl", "updateSha", "updateSize", "upgradeError", "upgradeNotice", "componentMessage"):
         if not any(v["Key"] == name for v in payload["Variables"]):
             payload["Variables"].append(variable(name))
-    for name in ("currentVersion", "newVersion", "updateUrl", "updateSha", "updateSize"):
+    for name in ("currentVersion", "newVersion", "updateUrl", "updateSha", "updateSize", "upgradeNotice"):
         if not any(v["Key"] == name for v in sub["Variables"]):
             sub["Variables"].append(variable(name, is_input=name in ("newVersion", "updateSha", "updateSize"),
                                              is_output=name != "newVersion"))
@@ -171,7 +171,7 @@ def build(action):
         {"isSuccess": "downloaded"})
     apply = call("校验并升级本机程序", "upgrade",
                  {"selectedFile": "programPath", **{k: k for k in ("stageDir", "downloaded", "newVersion", "updateSha", "updateSize")}},
-                 {"result": "upgradeError"})
+                 {"result": "upgradeError", "upgradeNotice": "upgradeNotice"})
     refresh = branch("按需更新已注册的 Windows 组件", "!string.IsNullOrEmpty({componentMessage})", [
         step("MsgBox", "选择是否刷新系统输入法组件", {
             "operation": "custom", "title": "已升级困困输入法主程序", "message": ref("componentMessage"),
@@ -185,6 +185,10 @@ def build(action):
     outcome = branch("报告升级结果", "string.IsNullOrEmpty({upgradeError})", [
         step("notify", "显示完成提示", {"type": "Success", "title": "困困输入法",
              "msg": "$$已升级到 v{newVersion}，个人设置和词库已保留。"}),
+        branch("说明升级时保留的自定义内容", "!string.IsNullOrEmpty({upgradeNotice})", [
+            step("MsgBox", "列出未覆盖的文件", {"operation": "default",
+                 "title": "困困输入法 · 已保留本地修改", "message": ref("upgradeNotice"),
+                 "icon": "Information", "buttons": "OK"})]),
         call("检查是否需要更新 Windows 输入法组件", "componentStatus",
              {"selectedFile": "programPath"}, {"result": "componentMessage"}), refresh])
     outcome["StepRunnerKey"] = "sys:if"

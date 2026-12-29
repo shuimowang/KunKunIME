@@ -10,6 +10,7 @@
 // 「宿主没有插入点可报」的纯判据（可单测，见 tests/caret_default_pos_policy_test.cpp）。
 #include "CaretDefaultPosPolicy.h"
 #include "HostBandPolicy.h" // host 候选窗 band 复核判据 + 落位上报编码（可单测）
+#include <atomic>
 #include <string>
 #include <mutex>
 #include <vector>
@@ -392,6 +393,12 @@ public:
     void _QueryFocusRootWindowIdentity(ITfDocumentMgr* pDocMgr, std::wstring& windowClass,
                                        std::wstring& windowTitle);
     ULONGLONG GetFocusSessionId() const { return _focusSessionId; }
+    // Unlike noisy OnSetFocus notifications, this advances only on a real
+    // document switch, thread focus loss or deactivation.
+    uint32_t DocumentEpoch() const { return _documentEpoch.load(); }
+    bool IsCommitTarget(uint32_t epoch, ITfContext* expected = nullptr) const;
+    ITfContext* AcquireCommitContext(uint32_t epoch) const; // TSF UI thread; caller releases.
+    void InvalidateCommitTarget();
     // 记录 CapsLock 按键活动时刻（物理按键或服务端 cancel_on_mode_switch 的注入）。
     // Windows 输入系统会在 CapsLock 状态变化后联动写 OPENCLOSE compartment；
     // OnCompartmentChange 据此时间戳抑制该联动噪声，防止被误判为用户模式切换。
@@ -482,7 +489,7 @@ public:
 private:
     // 多行文本的粘贴上屏：写剪贴板（CRLF）+ 注入 Ctrl+V。只由 CCommitTextEditSession 在组合结束后调用。
     // 返回 FALSE = 没能注入（剪贴板写不进 / SendInput 一个都没发出），调用方须自己插入原文兜底。
-    BOOL _PasteTextViaClipboard(const std::wstring& text);
+    BOOL _PasteTextViaClipboard(const std::wstring& text, bool& partial);
 
     // 坐标出口：DPI 归一 + 更新 last known + 发 IPC。同步/异步两条取坐标路径共用。
     // pCompRect：整个组合 range 的包围矩形，nullptr / 四值全 0 表示本帧没取到。
@@ -710,6 +717,8 @@ private:
     BOOL _bSoftKeyboardKeys;
     BOOL _bKeyboardDisabled;   // GUID_COMPARTMENT_KEYBOARD_DISABLED
     ULONGLONG _focusSessionId;
+    std::atomic<uint32_t> _documentEpoch{1};
+    std::atomic<uint32_t> _capsCancelRequest{0};
     BOOL _hasFocus;             // 当前实例持有 TSF 输入焦点时为 TRUE（OnSetFocus 最后收到非 null pDocMgrFocus）
     BOOL _hasTextInputContext;  // TRUE when focused doc mgr has a real text-editing context (GetTextExt succeeds)
 
@@ -832,6 +841,12 @@ private:
     // 内联执行时回调早于 SendFocusGained，坐标直接进包；排队执行时晚于它，必须补一条
     // caret_update。**两者都发就会被服务端的 handle_focus_gained 覆写掉**，见回调注释。
     ULONGLONG _focusGainedSentForSession = 0;
+    void _RememberCaret(LONG x, LONG y, LONG height, int source);
+    bool _CanReuseCaret() const;
+    HWND _caretOwner = nullptr;
+    RECT _caretOwnerBounds = {};
+    ULONGLONG _caretCaptured = 0;
+    uint32_t _caretEpoch = 0;
     BOOL _hasLastKnownCaretPos;
     LONG _lastKnownCaretX;
     LONG _lastKnownCaretY;

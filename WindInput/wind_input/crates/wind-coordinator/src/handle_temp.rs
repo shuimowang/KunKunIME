@@ -573,21 +573,16 @@ impl Coordinator {
         // 走 `_cand_in` 而非 `record_selection_in`：临拼列表里现在有 emoji 候选，
         // 那道 `is_emoji_suggestion` 守卫必须一起带上（见 `record_selection_cand_in`）。
         let temp_pinyin_owner = self.overlay_engine_schema(state);
-        self.record_selection_cand_in(
-            temp_pinyin_owner.as_deref(),
-            &self.freq_code(&state.temp_pinyin_buffer, cand),
-            cand,
-        );
-        // 输入统计：每次临拼选词记一段（来源临时拼音）。
-        self.record_commit(
-            &cand.text,
-            code.len() as u32,
-            candidate_pos,
-            wind_store::stats::CommitSource::TempPinyin,
-        );
         let raw_code = Self::raw_consumed_code(&state.temp_pinyin_buffer, consumed, partial);
         if partial {
             state.committed_segs.push(CommittedSeg {
+                pending: self.pending_selection(
+                    temp_pinyin_owner,
+                    self.freq_code(&state.temp_pinyin_buffer, cand),
+                    cand,
+                    candidate_pos,
+                    wind_store::stats::CommitSource::TempPinyin,
+                ),
                 raw_code,
                 code,
                 text: cand.text.clone(),
@@ -607,7 +602,21 @@ impl Coordinator {
                 text: display,
             }
         } else {
+            self.finish_segments(state, true);
+            self.record_selection_cand_in(
+                temp_pinyin_owner.as_deref(),
+                &self.freq_code(&state.temp_pinyin_buffer, cand),
+                cand,
+            );
+            // 输入统计：每次临拼选词记一段（来源临时拼音）。
+            self.record_commit(
+                &cand.text,
+                code.len() as u32,
+                candidate_pos,
+                wind_store::stats::CommitSource::TempPinyin,
+            );
             state.committed_segs.push(CommittedSeg {
+                pending: None,
                 raw_code,
                 code: code.clone(),
                 text: cand.text.clone(),
@@ -818,7 +827,7 @@ impl Coordinator {
                     }
                     let guide =
                         Self::guide_to_return(&state.temp_pinyin_prefix, &state.committed_text);
-                    // committed 段已在各次选词记过，此处只记本次实际上屏的原码避免重复。
+                    self.finish_segments(state, false);
                     let raw = format!("{}{}", guide, state.temp_pinyin_buffer);
                     self.record_commit(
                         &raw,
@@ -878,7 +887,7 @@ impl Coordinator {
                 // `input_buffer` 里**抢走**的真实击键（zzha 夺取后 prefix="z" + buffer="zha"，
                 // 还回去恰好复原成 zzha）。
                 let guide = Self::guide_to_return(&state.temp_pinyin_prefix, &state.committed_text);
-                // committed 段已在选词时记过，此处只记本次实际上屏的原码避免重复。
+                self.finish_segments(state, false);
                 let raw = format!("{}{}", guide, state.temp_pinyin_buffer);
                 self.record_commit(
                     &raw,
@@ -938,6 +947,7 @@ impl Coordinator {
                     {
                         return act;
                     }
+                    self.finish_segments(state, true);
                     // 记账码：码表按输入码（码位独立），拼音/英文按候选码。见 `freq_code`。
                     // 临拼缓冲是击键域（双拼下 `siyr`），与候选码 `siyuan` 不同域。
                     // 归属同上，取临拼目标方案而非 active。
@@ -959,8 +969,10 @@ impl Coordinator {
                         self.learn_on_top_commit(state, &cand, &code, Some(owner));
                     }
                     state.committed_text.push_str(&cand.text);
+                } else {
+                    self.finish_segments(state, true);
                 }
-                let head = self.maybe_convert(state, &state.committed_text.clone());
+                let head = self.maybe_convert(state, &state.committed_text);
                 // 小键盘恒半角：不转全角（临拼 direct 档的落点）。
                 let tail = if state.full_width && !self.numpad_raw_output(state) {
                     to_full_width(&ch.to_string())
@@ -1183,6 +1195,7 @@ impl Coordinator {
         cand: &Candidate,
         candidate_pos: i32,
     ) -> String {
+        self.finish_segments(state, true);
         let owner = self.overlay_engine_schema(state);
         let code = Self::cand_code(&state.temp_pinyin_buffer, cand);
         self.record_selection_cand_in(
@@ -1229,7 +1242,7 @@ impl Coordinator {
             }
             PunctEmptyCodePolicy::Clear => String::new(),
             PunctEmptyCodePolicy::Commit => {
-                // committed 段已在各次选词记过，此处只记本次实际上屏的原码避免重复。
+                self.finish_segments(state, false);
                 let raw = format!("{}{}", guide, state.temp_pinyin_buffer);
                 let raw_text = format!(
                     "{}{}{}",

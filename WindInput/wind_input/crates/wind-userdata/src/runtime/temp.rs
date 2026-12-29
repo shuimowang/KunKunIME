@@ -234,43 +234,46 @@ impl Runtime {
 
     /// 导入（对照 `import_temp_word_rows`）：已存在取 max、补边界；不存在新建（created_at = 现在）。
     pub fn import_temp_rows(&self, schema: &str, rows: &[TempWord]) -> anyhow::Result<usize> {
-        let now = now_secs();
-        self.ud.fold_with(T, schema, &mut |v| {
-            let mut map: std::collections::BTreeMap<(String, String), SnapshotEntry> = v
-                .into_iter()
-                .map(|e| ((e.code.clone(), e.text.clone()), e))
-                .collect();
-            for r in rows {
-                let cap = r.weight.min(TEMP_WORD_MAX_WEIGHT);
-                match map.get_mut(&(r.code.clone(), r.text.clone())) {
-                    Some(e) => {
-                        e.weight = e.weight.max(cap);
-                        e.count = e.count.max(r.count);
-                        if e.boundary == 0 {
-                            e.boundary = r.boundary;
-                        }
-                    }
-                    None => {
-                        map.insert(
-                            (r.code.clone(), r.text.clone()),
-                            SnapshotEntry {
-                                code: r.code.clone(),
-                                text: r.text.clone(),
-                                weight: cap,
-                                boundary: r.boundary,
-                                count: r.count,
-                                created_at: now,
-                                last_used: now,
-                                flags: 0,
-                                order: 0,
-                            },
-                        );
-                    }
-                }
-            }
-            map.into_values().collect()
-        })?;
+        self.ud
+            .fold_with(T, schema, &mut |v| Self::merged_temp_rows(v, rows))?;
         self.bump_words(schema);
         Ok(rows.len())
+    }
+
+    pub(super) fn merged_temp_rows(v: Vec<SnapshotEntry>, rows: &[TempWord]) -> Vec<SnapshotEntry> {
+        let now = now_secs();
+        let mut map: std::collections::BTreeMap<(String, String), SnapshotEntry> = v
+            .into_iter()
+            .map(|e| ((e.code.clone(), e.text.clone()), e))
+            .collect();
+        for r in rows {
+            let cap = r.weight.min(TEMP_WORD_MAX_WEIGHT);
+            match map.get_mut(&(r.code.clone(), r.text.clone())) {
+                Some(e) => {
+                    e.weight = e.weight.max(cap);
+                    e.count = e.count.max(r.count);
+                    if e.boundary == 0 {
+                        e.boundary = r.boundary;
+                    }
+                }
+                None => {
+                    map.insert(
+                        (r.code.clone(), r.text.clone()),
+                        SnapshotEntry {
+                            code: r.code.clone(),
+                            text: r.text.clone(),
+                            weight: cap,
+                            boundary: r.boundary,
+                            count: r.count,
+                            created_at: now,
+                            last_used: now,
+                            flags: 0,
+                            order: 0,
+                        },
+                    );
+                }
+            }
+        }
+        map.into_values().collect()
     }
 }

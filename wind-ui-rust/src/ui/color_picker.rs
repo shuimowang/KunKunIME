@@ -345,6 +345,19 @@ impl SvArea {
 }
 
 impl Widget for SvArea {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node = super::accessibility::control(accesskit::Role::Group, "饱和度和亮度");
+        let color = self.st.hsva.get();
+        node.set_value(format!(
+            "饱和度 {:.0}%，亮度 {:.0}%",
+            color.s * 100.0,
+            color.v * 100.0
+        ));
+        node.set_description("左右键调整饱和度，上下键调整亮度。");
+        Some(node)
+    }
+
     fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(avail.w.max(1), SV_HEIGHT)
     }
@@ -518,6 +531,25 @@ impl HueBar {
 }
 
 impl Widget for HueBar {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node = super::accessibility::control(accesskit::Role::Slider, "色相");
+        let hue = self.st.hsva.get().h;
+        node.set_orientation(accesskit::Orientation::Horizontal);
+        node.set_value(format!("{hue:.0}°"));
+        super::accessibility::range(
+            &mut node,
+            f64::from(hue),
+            0.0,
+            360.0,
+            f64::from(KEY_STEP_HUE),
+        );
+        // Hue wraps at zero, so both directions stay available at either end.
+        node.add_action(accesskit::Action::Increment);
+        node.add_action(accesskit::Action::Decrement);
+        Some(node)
+    }
+
     fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(avail.w.max(1), BAR_HEIGHT)
     }
@@ -663,6 +695,16 @@ impl AlphaBar {
 }
 
 impl Widget for AlphaBar {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node = super::accessibility::control(accesskit::Role::Slider, "不透明度");
+        let value = self.st.hsva.get().a;
+        node.set_orientation(accesskit::Orientation::Horizontal);
+        node.set_value(format!("{:.0}%", value * 100.0));
+        super::accessibility::range(&mut node, f64::from(value), 0.0, 1.0, 0.05);
+        Some(node)
+    }
+
     fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(avail.w.max(1), BAR_HEIGHT)
     }
@@ -802,6 +844,15 @@ impl PresetSwatch {
 }
 
 impl Widget for PresetSwatch {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        Some(super::accessibility::toggle(
+            accesskit::Role::RadioButton,
+            &self.color.to_hex_string(),
+            self.selected(),
+        ))
+    }
+
     fn measure(&self, _avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(SWATCH_SIZE, SWATCH_SIZE)
     }
@@ -974,6 +1025,14 @@ fn trigger_chip_rect(bounds: Rect, scale: f32, show_text: bool) -> (f32, f32, f3
 }
 
 impl Widget for ColorTrigger {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node =
+            super::accessibility::expandable(accesskit::Role::Button, "", self.open.get());
+        node.set_value(self.st.value.get().to_hex_string());
+        Some(node)
+    }
+
     fn frame_corner(&self, _bounds: Rect) -> Option<f32> {
         let th = crate::theme::current();
         Some(th.color_picker.corner(&th.palette))

@@ -669,19 +669,10 @@ fn completion_penalized(weight: i32, extra: u32) -> i32 {
     ((weight as f64) * scale).round().max(1.0) as i32
 }
 
-/// 剥除手动分隔符 `'` 后的前 `n` 个字节，对应原始输入里的字节长度（不含紧随的分隔符）。
-fn raw_len_for_stripped(input: &str, n: usize) -> usize {
-    let mut seen = 0usize;
-    for (i, ch) in input.char_indices() {
-        if ch == '\'' {
-            continue;
-        }
-        seen += ch.len_utf8();
-        if seen >= n {
-            return i + ch.len_utf8();
-        }
-    }
-    input.len()
+/// 简拼回退的长度属于去掉分隔符后的原始击键，不能用双拼展开后的全拼串换算。
+/// 空 spans 强制逐键扫描，沿用全拼对紧随分隔符的吸收规则。
+fn abbrev_consumed(raw: &str, stripped: usize) -> usize {
+    interp::map_fp_to_raw(&[], stripped, raw)
 }
 
 /// 限制补全取数和后续排序的开销，每页 9 项仍可翻 110 页。精确匹配不受影响。
@@ -1496,13 +1487,16 @@ impl PinyinEngine {
         if used == raw_input.len() {
             return Some(head);
         }
-        if cand.consumed_length != 0 && used == cand.consumed_length {
+        // A manually typed separator is already present in the display string.
+        let tail_start = raw_input.len() - raw_input[used..].trim_start_matches('\'').len();
+        if cand.consumed_length != 0 && tail_start == cand.consumed_length {
             // 部分匹配（step 6.2 前缀回退）：余下的击键**自己再切一遍**，别整段甩上去。
             // `bzdnihaob` 选中「不知道」(消费 bzd) 后尾巴是 `nihaob`，含完整音节
             // `ni`/`hao` + 残码 `b`——整段追加会显示成 `b'z'd'nihaob`，该切的地方没切。
             // 走 compose_segment 得 `ni'hao'b`，最终 `b'z'd'ni'hao'b`。
-            let (tail, _, _) = self.compose_segment(&raw_input[used..]);
-            return Some(format!("{head}'{tail}"));
+            let (tail, _, _) = self.compose_segment(&raw_input[tail_start..]);
+            let separator = if tail_start > used { &raw_input[used..tail_start] } else { "'" };
+            return Some(format!("{head}{separator}{tail}"));
         }
         // 走不完且不是部分候选：模式与击键对不上，硬拼只会给出与击键长度不符的串。
         None
@@ -5159,8 +5153,8 @@ impl Engine for PinyinEngine {
             if c.is_abbrev && c.consumed_length != 0 {
                 // 含手动分隔符时，回退给的是剥除 `'` 之后的字节数，换算回原始输入空间，
                 // 否则选中词组后协调器按含 `'` 的缓冲切片会残留错位（`b'z'd` 选 `bz` 的词组）。
-                if has_sep {
-                    c.consumed_length = raw_len_for_stripped(input, c.consumed_length);
+                if has_manual_sep {
+                    c.consumed_length = abbrev_consumed(raw_input, c.consumed_length);
                 }
                 continue;
             }
@@ -8178,6 +8172,15 @@ s = ["ao"]
     /// 回归：无匹配键对（convert 的「原样回写」分支）既不进 syllables 也不置 has_partial，
     /// build_raw_preedit 必须仍覆盖它们，否则编码被静默吞掉。
     /// 真机现象（首道双拼）：nihaom → 显示 niha（om 消失），再按 a → ni'ha'oma 又复现。
+    #[test]
+    fn abbrev_consumed_maps_back_to_physical_keystrokes() {
+        for raw in ["bzd", "b'z'd", "bz'd", "b''z''d", "b'zd"] {
+            assert_eq!(&raw[abbrev_consumed(raw, 2)..], "d", "{raw}");
+        }
+        assert_eq!(abbrev_consumed("b'z'", 2), 4);
+        assert_eq!(abbrev_consumed("b'z'd", 0), 0);
+    }
+
     #[test]
     fn build_raw_preedit_covers_unmatched_pairs() {
         use crate::pinyin::shuangpin::{SpConvertResult, SylSpan};

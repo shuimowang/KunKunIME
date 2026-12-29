@@ -158,6 +158,7 @@ fn is_bulk_method(method: &str) -> bool {
             | "dict.previewImport"
             | "dict.clear"
             | "dict.removeSelected"
+            | "userDicts.moveEntries"
             | "dict.encodeWords"
             // 导入为分库：解析整份文件、出码（纯词列表）后整写一个分库文件
             | "userDicts.importAs"
@@ -278,8 +279,10 @@ fn call_core_inner(endpoint: &str, method: &str, params: &Value) -> Result<Value
     {
         let mut stream = connect_pipe(endpoint, 100)
             .map_err(|e| format!("{CONNECT_FAILED} ({endpoint}): {e}"))?;
-        if method == "voice.test" {
-            crate::voice_launch::verify_service(&stream)?;
+        let info = wind_rpc::client::verify_control_pipe(&mut stream)
+            .map_err(|e| e.to_string())?;
+        if method == "system.info" {
+            return Ok(info);
         }
         call_on_stream(&mut stream, method, params)
     }
@@ -356,7 +359,10 @@ pub struct CoreEvent {
 /// **必须只读打开**——带上 write 权限会被拒（不同于双向的 ctrl 通道）。
 #[cfg(windows)]
 fn open_events_stream(endpoint: &str) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().read(true).open(endpoint)
+    let pipe = std::fs::OpenOptions::new().read(true).open(endpoint)?;
+    wind_rpc::client::verify_process(&pipe)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(pipe)
 }
 
 #[cfg(unix)]
@@ -2781,6 +2787,10 @@ pub(crate) fn mock_reply(method: &str, params: &Value) -> Value {
             { "code": "yzwg", "text": "一针见血", "weight": 0, "enabled": true },
             { "code": "ggtt", "text": "一五一十", "weight": 0, "enabled": true }
         ], "total": 2 }),
+        "userDicts.moveEntries" => json!({
+            "ok": true,
+            "moved": params["entries"].as_array().map_or(0, Vec::len)
+        }),
         "dict.removeSelected" => json!({
             "ok": true,
             "removed": params["entries"].as_array().map_or(0, Vec::len)

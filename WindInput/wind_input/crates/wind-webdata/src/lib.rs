@@ -47,22 +47,25 @@ fn str_param<'a>(p: &'a Value, key: &str) -> anyhow::Result<&'a str> {
 /// `backup.*` 一直就是这么传的（见 [`WebData::web_backup_create`]），本函数只是把
 /// `dict.*` 拉齐到同一套做法。
 ///
-/// ## 为什么 `content` 必须留着
-///
-/// 两类调用方没有文件可指：命令行的管道用法，以及设置端「纯词列表」那条路——它把用户
-/// 的词表分批送去出码、在内存里拼成 TSV 再导入，那份 TSV 从来不落盘。
-///
-/// ⚠️ 路径不做额外校验，与 `backup.*` 保持一致：它来自用户在本机文件对话框里的选择，
-/// 与 core 同权限同用户。在这一处单独立一套规矩，只会让两条路的行为解释不通。
-fn dict_source_text(params: &Value) -> anyhow::Result<std::borrow::Cow<'_, str>> {
-    if let Some(path) = params.get("path").and_then(|v| v.as_str())
+/// 带路径的确认请求必须携带预览摘要。服务只读一次，核验与解析都针对同一份字节，
+/// 不能先比较路径上的文件再重新打开。CLI/MCP 直接传内容，无需摘要。
+fn dict_source_text(params: &Value, confirming: bool) -> anyhow::Result<(std::borrow::Cow<'_, str>, Option<String>)> {
+    if let Some(path) = params.get("path").and_then(Value::as_str)
         && !path.is_empty()
     {
-        let s = std::fs::read_to_string(path)
+        use sha2::{Digest, Sha256};
+        let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("读取 {} 失败：{}", path, e))?;
-        return Ok(std::borrow::Cow::Owned(s));
+        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+        if confirming || params.get("sourceSha256").is_some() {
+            anyhow::ensure!(
+                params.get("sourceSha256").and_then(Value::as_str) == Some(digest.as_str()),
+                "文件与预览不一致，请重新选择文件并确认预览。未写入任何词条。"
+            );
+        }
+        return Ok((std::borrow::Cow::Owned(text), Some(digest)));
     }
-    Ok(std::borrow::Cow::Borrowed(str_param(params, "content")?))
+    Ok((std::borrow::Cow::Borrowed(str_param(params, "content")?), None))
 }
 
 /// 按设置页点选的列给常用字列表排序。`sort_by` 为空 = 不动，保持字表原序。
@@ -119,14 +122,24 @@ fn char_param(p: &Value, key: &str) -> anyhow::Result<String> {
 }
 
 /// 读取 `sections` 参数（字符串数组）→ 词库数据段；缺省返回 None（由调用方取引擎默认）。
-fn dict_sections_param(p: &Value) -> Option<Vec<wind_store::dict_export::DictSection>> {
-    let arr = p.get("sections")?.as_array()?;
-    Some(
-        arr.iter()
-            .filter_map(|v| v.as_str())
-            .filter_map(wind_store::dict_export::DictSection::from_key)
-            .collect(),
-    )
+fn dict_sections_param(p: &Value) -> anyhow::Result<Option<Vec<wind_store::dict_export::DictSection>>> {
+    let Some(raw) = p.get("sections") else {
+        return Ok(None);
+    };
+    let items = raw
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("词库分区需要使用数组，请重新选择要操作的分区。"))?;
+    anyhow::ensure!(!items.is_empty(), "请至少选择一个词库分区。");
+    let mut sections = Vec::new();
+    for item in items {
+        let section = item
+            .as_str()
+            .and_then(wind_store::dict_export::DictSection::from_key)
+            .ok_or_else(|| anyhow::anyhow!("词库分区无效，请重新选择。"))?;
+        anyhow::ensure!(!sections.contains(&section), "词库分区重复，请重新选择。");
+        sections.push(section);
+    }
+    Ok(Some(sections))
 }
 
 /// 导入结果 → JSON（`{sections:[{key, added/updated/unchanged | imported, skipped, …}]}`）。
@@ -551,6 +564,7 @@ fn web_data_dispatch<H: WebDataRpc + ?Sized>(
         "userDicts.entries" => user_dicts::entries(h, params),
         "userDicts.removeEntry" => user_dicts::remove_entry(h, params),
         "userDicts.addEntry" => user_dicts::add_entry(h, params),
+        "userDicts.moveEntries" => user_dicts::move_entries(h, params),
         "userDicts.clear" => user_dicts::clear(h, params),
         "userDicts.create" => user_dicts::create(h, params),
         "userDicts.rename" => user_dicts::rename(h, params),
@@ -578,9 +592,9 @@ fn web_data_dispatch<H: WebDataRpc + ?Sized>(
         "freq.delete" => h.web_freq_delete(params),
         "freq.clear" => h.web_freq_clear(params),
 
-        "voice.suggest" => Ok(json!({
-            "corrections": h.voice_suggestions(str_param(params, "text")?)?
-        })),
+        "voice.suggest" => Ok(serde_json::to_value(
+            h.voice_suggestions(str_param(params, "text")?)?,
+        )?),
         "voice.test" => {
             anyhow::ensure!(
                 params.as_object().is_some_and(|p| p.is_empty()),
@@ -1345,7 +1359,7 @@ pub trait WebDataRpc: WebDataHost {
         // 本体（数据方案折叠、engine_type 写头、缺省段按引擎类型）在
         // [`dict_transfer_api::export`]，与移动端共用。
         let content =
-            dict_transfer_api::export(self, schema_id, dict_sections_param(params).as_deref())?;
+            dict_transfer_api::export(self, schema_id, dict_sections_param(params)?.as_deref())?;
         if let Some(path) = params.get("path").and_then(|v| v.as_str())
             && !path.is_empty()
         {
@@ -1364,7 +1378,7 @@ pub trait WebDataRpc: WebDataHost {
     fn web_dict_import(&self, params: &Value) -> anyhow::Result<Value> {
         use wind_transfer::merge::Strategy;
         let schema_id = str_param(params, "schemaId")?;
-        let content = dict_source_text(params)?;
+        let (content, _) = dict_source_text(params, true)?;
         let replace = Strategy::from_param(
             params
                 .get("strategy")
@@ -1383,7 +1397,7 @@ pub trait WebDataRpc: WebDataHost {
             content.as_ref(),
             replace,
             fill_boundary,
-            dict_sections_param(params),
+            dict_sections_param(params)?,
         )?;
         Ok(dict_report_json(&out))
     }
@@ -1393,8 +1407,9 @@ pub trait WebDataRpc: WebDataHost {
         use wind_store::dict_export::DictSection;
         let schema_id = str_param(params, "schemaId")?;
         let data_schema = self.engine_mgr().data_schema_id(schema_id);
-        let content = dict_source_text(params)?;
+        let (content, source_sha256) = dict_source_text(params, false)?;
         let content = content.as_ref();
+        let fill = params.get("fillBoundary").and_then(Value::as_bool).unwrap_or(true);
         let store = self
             .user_store()
             .ok_or_else(|| anyhow::anyhow!("无持久化存储"))?;
@@ -1413,16 +1428,17 @@ pub trait WebDataRpc: WebDataHost {
                         let total = rows.len();
                         // 预览必须跑与导入**完全相同**的准入判据，否则「预计入库 N 条」会骗人。
                         let (rows, ct) = dict_transfer_api::apply_pinyin_entry_contract(
-                            self, schema_id, rows, true,
+                            self, schema_id, rows, fill,
                         );
                         let (c, samples) = store.preview_import_user_words(&data_schema, &rows)?;
                         arr.push(json!({
                             "key": "userWords", "count": total,
                             "willAdd": c.added, "willUpdate": c.updated, "unchanged": c.unchanged,
-                            "skipped": sk + ct.rejected, "samples": samples,
+                            "skipped": sk + ct.rejected + ct.unfilled_skipped, "samples": samples,
                             "rejected": ct.rejected,
                             "rejectedSamples": ct.samples,
                             "boundaryFilled": ct.filled,
+                            "boundarySkipped": ct.unfilled_skipped,
                             "boundaryAmbiguous": ct.ambiguous,
                             "boundaryNoReading": ct.no_reading,
                             "noBoundary": ct.no_boundary,
@@ -1433,14 +1449,15 @@ pub trait WebDataRpc: WebDataHost {
                             .map_err(|e| anyhow::anyhow!(e))?;
                         let total = rows.len();
                         let (_rows, ct) = dict_transfer_api::apply_pinyin_entry_contract(
-                            self, schema_id, rows, true,
+                            self, schema_id, rows, fill,
                         );
                         arr.push(json!({
                             "key": "tempWords", "count": total,
-                            "skipped": sk + ct.rejected,
+                            "skipped": sk + ct.rejected + ct.unfilled_skipped,
                             "rejected": ct.rejected,
                             "rejectedSamples": ct.samples,
                             "boundaryFilled": ct.filled,
+                            "boundarySkipped": ct.unfilled_skipped,
                             "boundaryAmbiguous": ct.ambiguous,
                             "boundaryNoReading": ct.no_reading,
                             "noBoundary": ct.no_boundary,
@@ -1470,7 +1487,7 @@ pub trait WebDataRpc: WebDataHost {
                 wind_store::wdict::read_header_field(content, "schema_id").unwrap_or_default();
             let compatible = source_engine.is_empty() || source_engine == target;
             Ok(json!({
-                "format": "winddict", "sections": arr,
+                "format": "winddict", "sections": arr, "sourceSha256": source_sha256,
                 "sourceSchema": source_schema, "sourceEngine": source_engine,
                 "targetEngine": target, "compatible": compatible,
             }))
@@ -1483,26 +1500,24 @@ pub trait WebDataRpc: WebDataHost {
             let total = rows.len();
             // 预览必须跑与导入**完全相同**的准入判据，否则「预计入库 N 条」会骗人。
             let (rows, contract) =
-                dict_transfer_api::apply_pinyin_entry_contract(self, schema_id, rows, true);
+                dict_transfer_api::apply_pinyin_entry_contract(self, schema_id, rows, fill);
             let (c, samples) = store.preview_import_user_words(&data_schema, &rows)?;
             // Rime/TSV 无来源引擎元信息，兼容性交由用户判断（不拦截）。
             Ok(json!({
-                "format": fmt2.as_str(),
+                "format": fmt2.as_str(), "sourceSha256": source_sha256,
                 "sections": [ {
                     "key": "userWords", "count": total,
                     "willAdd": c.added, "willUpdate": c.updated, "unchanged": c.unchanged,
-                    "skipped": skipped + contract.rejected, "samples": samples,
+                    "skipped": skipped + contract.rejected + contract.unfilled_skipped, "samples": samples,
                     // 三档处置的计数（见设计文档 §5）：rejected 一律不入库，
                     // noBoundary 是「入库了但仍缺边界」，ambiguous 是「多解已择一」。
                     "rejected": contract.rejected,
                     "rejectedSamples": contract.samples,
                     "boundaryFilled": contract.filled,
+                    "boundarySkipped": contract.unfilled_skipped,
                     "boundaryAmbiguous": contract.ambiguous,
                     "boundaryNoReading": contract.no_reading,
                     "noBoundary": contract.no_boundary,
-                    // ⚠️ 预览恒按「补充」求解（`fill = true`），故这里没有 boundarySkipped：
-                    // 那个选择在预览之后、由用户在对话框里做。预览的职责是告诉他
-                    // **有多少条要做这个选择**（= boundaryFilled），不是替他先选一个。
                 } ],
                 "compatible": true,
             }))
@@ -5203,7 +5218,10 @@ mod tests {
             "★ 预览必须从文件里读到内容，而不是把 path 当没看见"
         );
         let imported = c
-            .web_data_rpc("dict.import", &json!({ "schemaId": "wb2", "path": path }))
+            .web_data_rpc(
+                "dict.import",
+                &json!({ "schemaId": "wb2", "path": path, "sourceSha256": prev["sourceSha256"] }),
+            )
             .unwrap();
         assert_eq!(
             sec(&imported, "userWords")
@@ -6894,6 +6912,79 @@ outside: rare
             c.web_data_rpc("phrase.previewImportText", &json!({ "content": "kx 好\n" }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn dict_import_empty_replace_and_wrong_sections_leave_the_dictionary_untouched() {
+        let c = coord("dictio_empty_replacement");
+        c.web_data_rpc("dict.add", &json!({"schemaId":"wb","code":"a","text":"甲","weight":50})).unwrap();
+        let store = c.user_store().unwrap();
+        for params in [
+            json!({"schemaId":"wb","strategy":"replace","content":"ab\t乙\t90\n","sections":[]}),
+            json!({"schemaId":"wb","strategy":"replace","content":"ab\t乙\t90\n","sections":"freq"}),
+            json!({"schemaId":"wb","strategy":"replace","content":"ab\t乙\t90\n","sections":null}),
+            json!({"schemaId":"wb","strategy":"replace","content":"ab\t乙\t90\n","sections":["userWords", "unknown"]}),
+            json!({"schemaId":"wb","strategy":"replace","content":"ab\t乙\t90\n","sections":["words", "userWords"]}),
+            json!({"schemaId":"wb","strategy":"replace","content":"ab\t乙\t90\n","sections":["shadow"]}),
+            json!({"schemaId":"wb","strategy":"replace","content":"---\nname: empty\nversion: \"1\"\n...\n"}),
+            json!({"schemaId":"wb","strategy":"replace","content":"\t\t100\n"}),
+        ] {
+            assert!(c.web_data_rpc("dict.import",&params).is_err(),"{params}");
+            assert_eq!(store.count_user_words("wb").unwrap(),1);
+            assert_eq!(store.get_user_words("wb","a").unwrap()[0].text,"甲");
+        }
+    }
+
+    #[test]
+    fn dict_import_invalid_numeric_columns_do_not_replace_existing_sections() {
+        let c = coord("dict_bad_numeric");
+        let store = c.user_store().unwrap();
+        store.add_user_word("wb", "a", "甲", 75, 0).unwrap();
+        store.record_freq("wb", "a", "甲").unwrap();
+        for (tag, key, row) in [
+            ("freq", "freq", "b\t乙\t坏数据\t123"),
+            ("freq", "freq", "b\t乙\t4294967296\t123"),
+            ("words", "userWords", "b\t乙\tNaN\t0"),
+            ("temp_words", "tempWords", "b\t乙\t10\t-1"),
+            ("shadow", "shadow", "pin\tb\t乙\tbad"),
+        ] {
+            let content = format!("wind_dict:\n  version: 1\n\n--- !{tag}\n{row}\n");
+            let params = json!({
+                "schemaId": "wb", "strategy": "replace", "content": content, "sections": [key],
+            });
+            let preview = c.web_data_rpc("dict.previewImport", &params).unwrap();
+            let part = sec(&preview, key);
+            assert_eq!(part["count"], 0, "{part}");
+            assert_eq!(part["skipped"], 1, "{part}");
+            assert!(c.web_data_rpc("dict.import", &params).is_err(), "{tag}");
+            assert_eq!(store.get_freq("wb", "a", "甲").unwrap().unwrap().count, 1);
+            assert!(store.get_freq("wb", "b", "乙").unwrap().is_none());
+            assert_eq!(store.get_user_words("wb", "a").unwrap()[0].text, "甲");
+        }
+    }
+
+    #[test]
+    fn dict_import_path_rejects_changes_after_preview_and_missing_revision() {
+        let c = coord("dict_path_revision");
+        let path = std::env::temp_dir().join(format!("wind_dict_preview_{}.tsv", std::process::id()));
+        std::fs::write(&path, "a\t甲\t100\n").unwrap();
+        let mut p = json!({"schemaId":"wb","path":path,"strategy":"replace","sections":["userWords"]});
+        let preview = c.web_data_rpc("dict.previewImport", &p).unwrap();
+        assert_eq!(preview["sourceSha256"].as_str().unwrap().len(), 64);
+        c.web_data_rpc("dict.add", &json!({"schemaId":"wb","code":"x","text":"原词","weight":9})).unwrap();
+        assert!(c.web_data_rpc("dict.import", &p).is_err());
+        p["sourceSha256"] = preview["sourceSha256"].clone();
+        std::fs::write(&path, "b\t乙\t100\n").unwrap();
+        let err = c.web_data_rpc("dict.import", &p).unwrap_err();
+        assert!(err.to_string().contains("预览"));
+        assert_eq!(c.user_store().unwrap().get_user_words("wb", "x").unwrap().len(), 1);
+        assert!(c.user_store().unwrap().get_user_words("wb", "b").unwrap().is_empty());
+        let preview = c.web_data_rpc("dict.previewImport", &json!({"schemaId":"wb","path":path})).unwrap();
+        p["sourceSha256"] = preview["sourceSha256"].clone();
+        c.web_data_rpc("dict.import", &p).unwrap();
+        assert!(c.user_store().unwrap().get_user_words("wb", "x").unwrap().is_empty());
+        assert_eq!(c.user_store().unwrap().get_user_words("wb", "b").unwrap()[0].text, "乙");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

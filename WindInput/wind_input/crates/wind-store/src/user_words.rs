@@ -209,7 +209,7 @@ fn record_of(w: UserWord) -> UserWordRecord {
 
 /// `WordIo` → `UserWord`：码拆成扁平码 + 边界，显式边界优先——空格载体表达不了「单音节」
 /// （`xian` 的 0b1 经 join→split 会退化成 0），导入闸口求解出的边界走 `WordIo::boundary`。
-fn user_rows(rows: &[wdict::WordIo]) -> Vec<UserWord> {
+pub(crate) fn user_rows(rows: &[wdict::WordIo]) -> Vec<UserWord> {
     rows.iter()
         .map(|r| {
             let (code, spaced_b) = wdict::split_spaced_code(&r.code);
@@ -420,6 +420,29 @@ impl Store {
     ) -> anyhow::Result<WordsImportCounts> {
         self.ensure_user_text(schema);
         let c = self.runtime().import_user_rows(schema, &user_rows(rows))?;
+        self.bump_words_gen(schema);
+        Ok(WordsImportCounts {
+            added: c.added,
+            updated: c.updated,
+            unchanged: c.unchanged,
+        })
+    }
+
+    /// 替换导入不能先 clear 再 merge。只有新全集可写时才提交一次。
+    pub fn replace_user_words(
+        &self,
+        schema: &str,
+        rows: &[wdict::WordIo],
+    ) -> anyhow::Result<WordsImportCounts> {
+        self.check_words_not_held(schema)?;
+        self.ensure_user_text(schema);
+        let c = self.runtime().replace_dictionary(
+            schema,
+            wind_userdata::runtime::DictionaryReplacement {
+                user: user_rows(rows),
+                ..Default::default()
+            },
+        )?;
         self.bump_words_gen(schema);
         Ok(WordsImportCounts {
             added: c.added,

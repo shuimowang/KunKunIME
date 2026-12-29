@@ -230,6 +230,13 @@ impl std::fmt::Debug for NodeId {
 
 /// 纯内容控件接口。不持有也不访问树。
 pub trait Widget {
+    /// Native semantics for assistive technology. Geometry, focus, inherited
+    /// disabled state and child ordering are populated by the host.
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        None
+    }
+
     /// 内容固有尺寸（content box，不含 padding）。容器/空控件返回 ZERO。
     /// `text` 供需要测量文本的控件（如 Label）使用。
     fn measure(&self, _avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
@@ -802,6 +809,8 @@ pub struct Node {
     /// 像 `enabled`/`window_drag` 一样挂在节点上，适用于任意控件/容器。
     /// 存 [`TextContent`](crate::ui::TextContent)，弹出时现取：传 `t!` 进来换语言即跟随。
     pub tooltip: Option<crate::ui::TextContent>,
+    #[cfg(target_os = "windows")]
+    pub accessibility_label: Option<crate::ui::TextContent>,
     /// 光标形状覆盖（`Element::cursor`）。`None` 按控件自己的 [`Widget::cursor`]；
     /// 见 [`Tree::cursor_at`] 的取值顺序。
     pub cursor: Option<CursorShape>,

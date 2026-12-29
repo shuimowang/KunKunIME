@@ -200,6 +200,21 @@ pub(super) fn next_sort(current: Option<SortKey>, ci: usize) -> Option<SortKey> 
     }
 }
 
+// 表头重建时与箭头一起更新，显式命名，避免读屏把前置箭头当成按钮标题。
+fn sort_accessibility_label(title: &str, ci: usize, current: Option<SortKey>) -> String {
+    let column = if title.trim().is_empty() {
+        format!("第 {} 列", ci + 1)
+    } else {
+        title.trim().to_owned()
+    };
+    let order = match current.filter(|k| k.column == ci).map(|k| k.order) {
+        Some(SortOrder::Asc) => "当前升序，激活后降序",
+        Some(SortOrder::Desc) => "当前降序，激活后取消排序",
+        None => "激活后升序",
+    };
+    format!("按{column}排序，{order}")
+}
+
 /// 构建一个表头单元格：标题（单行、末尾省略）+ 定宽排序箭头槽，整格可点击循环切换排序。
 /// 箭头独立渲染于单元格首/末（由 `rs.leading` 决定），空间不足时省略标题而非让箭头换行。
 /// 样式（字形/字号/颜色/槽宽/间距/位置）由 `rs` 提供（实例覆盖 → 主题 → 默认）。
@@ -213,7 +228,8 @@ fn header_cell(
     rs: &ResolvedSort,
     show_unsorted: bool,
 ) -> Element {
-    let glyph = match sort.get() {
+    let current = sort.get();
+    let glyph = match current {
         Some(k) if k.column == ci => match k.order {
             SortOrder::Asc => rs.asc.clone(),
             SortOrder::Desc => rs.desc.clone(),
@@ -251,6 +267,7 @@ fn header_cell(
     Element::stack()
         .weight(weight)
         .clickable()
+        .accessibility_label(sort_accessibility_label(title, ci, current))
         .on_click(move |ctx| {
             let next = next_sort(sort.get(), ci);
             sort.set(next);
@@ -874,13 +891,17 @@ const SEL_BOX: i32 = 18;
 const ROW_SELECTED_A: f32 = crate::theme::SELECTED_ALPHA;
 
 /// 首列复选框单元格：固定宽，内含绑定该行选择信号的复选框（水平居中 + 垂直居中）。
-fn select_cell(row_sel: Signal<bool>) -> Element {
+fn select_cell(row_sel: Signal<bool>, disp: usize) -> Element {
     let pad = (SELECT_COL_W - SEL_BOX) / 2;
     Element::row()
         .width(SELECT_COL_W)
         .cross(Align::Center)
         .padding_xy(pad, 0)
-        .child(Element::checkbox("", row_sel).width(SEL_BOX))
+        .child(
+            Element::checkbox("", row_sel)
+                .accessibility_label(format!("选择第 {} 行", disp + 1))
+                .width(SEL_BOX),
+        )
 }
 
 /// 构建一行可选正文：[复选框列] + 数据列；行挂 [`SelectableRow`]（悬停 + 选中高亮）。
@@ -900,7 +921,7 @@ pub(super) fn select_body_row(
     if disp % 2 == 1 {
         tr = tr.bg_role(Role::SurfaceAlt);
     }
-    tr = tr.child(select_cell(row_sel));
+    tr = tr.child(select_cell(row_sel, disp));
     for (ci, cell) in cells.iter().enumerate() {
         let w = weights.get(ci).copied().unwrap_or(1.0);
         tr = tr.child(data_cell(orig, ci, cell, w, render, lines));
@@ -1038,6 +1059,17 @@ impl SelectAllCheck {
 }
 
 impl Widget for SelectAllCheck {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node = super::accessibility::toggle(accesskit::Role::CheckBox, "全选", self.all());
+        if self.sel.is_empty() {
+            node.set_disabled();
+        } else if !self.all() && self.sel.iter().any(|s| s.get()) {
+            node.set_toggled(accesskit::Toggled::Mixed);
+        }
+        Some(node)
+    }
+
     fn paint(
         &self,
         bounds: Rect,
@@ -1763,6 +1795,32 @@ mod tests {
         assert_eq!(sorted_order(&r, None), [0, 1, 2]);
         // 等值列升序：稳定，等值行保持原相对次序。
         assert_eq!(sorted_order(&r, Some(SortKey::asc(1))), [0, 1, 2]);
+    }
+
+    #[test]
+    fn sort_accessibility_follows_the_column_and_current_direction() {
+        assert_eq!(
+            sort_accessibility_label("编码", 0, None),
+            "按编码排序，激活后升序"
+        );
+        let asc = next_sort(None, 0);
+        assert_eq!(
+            sort_accessibility_label("编码", 0, asc),
+            "按编码排序，当前升序，激活后降序"
+        );
+        let desc = next_sort(asc, 0);
+        assert_eq!(
+            sort_accessibility_label("编码", 0, desc),
+            "按编码排序，当前降序，激活后取消排序"
+        );
+        assert_eq!(
+            sort_accessibility_label("词条", 1, desc),
+            "按词条排序，激活后升序"
+        );
+        assert_eq!(
+            sort_accessibility_label("", 1, desc),
+            "按第 2 列排序，激活后升序"
+        );
     }
 
     #[test]

@@ -78,6 +78,8 @@ pollster = { version = "1", optional = true }
 
 # ---- Windows 平台后端（Win32 + GDI + DirectWrite）----
 [target.'cfg(windows)'.dependencies]
+accesskit = "0.25.2"
+accesskit_windows = "0.35.3"
 # #[implement] 宏展开会引用 windows_core crate 名，需作为直接依赖暴露。
 # 0.62 起 implement 宏由 windows-core 无条件导出（windows 不再有 implement feature）。
 windows-core = "0.62"

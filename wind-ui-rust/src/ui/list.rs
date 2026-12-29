@@ -116,6 +116,15 @@ impl ListRow {
 }
 
 impl Widget for ListRow {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node =
+            super::accessibility::clickable(accesskit::Role::ListBoxOption, &self.label.resolve());
+        node.set_selected(self.selected());
+        node.set_position_in_set(self.index);
+        Some(node)
+    }
+
     fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(avail.w.max(0), crate::theme::current().metrics.row_h)
     }

@@ -50,26 +50,18 @@ pub fn resolve_path(input: &str) -> anyhow::Result<String> {
     Ok(abs.to_string_lossy().into_owned())
 }
 
-/// RPC 调用失败的分类：连接失败（core 未运行）与远端错误须给用户不同提示。
+/// 唯有打开通道前确认端点不存在，调用方才可以改用离线模式。
 pub enum RpcFailure {
-    /// 控制通道不可达（core 未运行 / 管道打开或收发失败）。原始错误对用户
-    /// 无行动价值（一律「请先启动输入法」），不携带。
     Offline,
-    /// core 收到请求但返回错误文本。
+    /// 权限不足、其他副本、握手失败、传输中断及服务端返回的错误。
     Remote(anyhow::Error),
 }
 
-/// 发一条控制通道 RPC。连接类失败（错误链含 `io::Error`）归为 [`RpcFailure::Offline`]。
 pub fn rpc(method: &str, params: Value) -> Result<Value, RpcFailure> {
     match wind_rpc::client::call(wind_config::variant::pipe_suffix(), method, params) {
         Ok(v) => Ok(v),
-        Err(e) => {
-            if e.chain().any(|c| c.is::<std::io::Error>()) {
-                Err(RpcFailure::Offline)
-            } else {
-                Err(RpcFailure::Remote(e))
-            }
-        }
+        Err(e) if e.is::<wind_rpc::client::EndpointMissing>() => Err(RpcFailure::Offline),
+        Err(e) => Err(RpcFailure::Remote(e)),
     }
 }
 

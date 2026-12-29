@@ -206,6 +206,14 @@ impl NavRow {
 }
 
 impl Widget for NavRow {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        Some(super::accessibility::clickable(
+            accesskit::Role::Button,
+            &self.label.resolve(),
+        ))
+    }
+
     fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(avail.w.max(0), crate::theme::current().metrics.row_h)
     }
@@ -363,6 +371,15 @@ impl CollapsibleHeader {
 }
 
 impl Widget for CollapsibleHeader {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        Some(super::accessibility::expandable(
+            accesskit::Role::Button,
+            &self.title.resolve(),
+            self.expanded.get(),
+        ))
+    }
+
     fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(avail.w.max(0), crate::theme::current().metrics.row_h)
     }
@@ -512,6 +529,15 @@ impl AccordionHeader {
 }
 
 impl Widget for AccordionHeader {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        Some(super::accessibility::expandable(
+            accesskit::Role::Button,
+            &self.title.resolve(),
+            self.state.is_expanded(),
+        ))
+    }
+
     fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(avail.w.max(0), crate::theme::current().metrics.row_h)
     }

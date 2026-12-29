@@ -1,4 +1,9 @@
 #include "TextService.h"
+#include "InputSafety.h"
+#include "FocusedCaretPolicy.h"
+#include <memory>
+
+using wind::input::CommitResult;
 #include "EditableContextPolicy.h"
 #include "CandidateHotkeyPolicy.h"
 #include "KeyEventSink.h"
@@ -94,6 +99,9 @@ static const GUID kGuidCompartmentKeyboardDisabled =
 // 的宿主里，显示器范围与坐标可能不同语境（前台窗口判据因 GetWindowRect 与 GetTextExt 同进程
 // 同语境而天然免疫）。可接受的理由是这里只做「离谱与否」的粗判断——真野坐标差的是几千像素，
 // 远超 DPI 缩放能造成的 1.5~2 倍偏差。
+static void ConvertToPhysicalCoordinates(LONG& x, LONG& y, LONG& height,
+                                         LONG& compStartX, LONG& compStartY);
+
 static bool IsScreenPointOutsideAllMonitors(LONG x, LONG y)
 {
     POINT pt = { x, y };
@@ -216,8 +224,10 @@ class CEndCompositionEditSession : public ITfEditSession
 {
 public:
     // pComposition ownership is transferred to this object
-    CEndCompositionEditSession(CTextService* pTextService, ITfComposition* pComposition)
-        : _refCount(1), _pTextService(pTextService), _pComposition(pComposition)
+    CEndCompositionEditSession(CTextService* pTextService, ITfComposition* pComposition,
+                               std::wstring finalizedPrefix = {})
+        : _refCount(1), _pTextService(pTextService), _pComposition(pComposition),
+          _finalizedPrefix(std::move(finalizedPrefix))
     {
         _pTextService->AddRef();
         // Note: pComposition ownership is transferred, no AddRef needed
@@ -266,21 +276,23 @@ public:
     {
         if (_pComposition != nullptr)
         {
-            // Get the composition range and clear the text before ending
-            // This prevents the composition text from being committed
+            // Operate exclusively on the outgoing composition. Never re-target
+            // its pending prefix or smart punctuation at a newly focused field.
             ITfRange* pRange = nullptr;
-            if (SUCCEEDED(_pComposition->GetRange(&pRange)))
+            HRESULT written = _pComposition->GetRange(&pRange);
+            if (SUCCEEDED(written) && pRange)
             {
-                // Clear the composition text (set to empty string)
-                pRange->SetText(ec, 0, L"", 0);
+                written = pRange->SetText(ec, 0, _finalizedPrefix.c_str(), (LONG)_finalizedPrefix.size());
                 pRange->Release();
             }
-
-            _pComposition->EndComposition(ec);
-
+            else if (SUCCEEDED(written))
+                written = E_FAIL;
+            const HRESULT ended = _pComposition->EndComposition(ec);
             // Release the composition
             _pComposition->Release();
             _pComposition = nullptr;
+            if (FAILED(written) || FAILED(ended))
+                return FAILED(written) ? written : ended;
             WIND_LOG_DEBUG(L"DoEditSession: Composition ended and released\n");
         }
         return S_OK;
@@ -290,6 +302,7 @@ private:
     LONG _refCount;
     CTextService* _pTextService;
     ITfComposition* _pComposition;  // Owned composition pointer
+    std::wstring _finalizedPrefix;
 };
 
 // 只删残留的编辑会话：恢复中服务端清空了缓冲（Esc、退格删光），残留要跟着撤掉。
@@ -394,7 +407,7 @@ public:
     CCommitTextEditSession(CTextService* pTextService, ITfContext* pContext,
                            ITfComposition* pComposition, const std::wstring& text, BOOL paste = FALSE)
         : _refCount(1), _pTextService(pTextService), _pContext(pContext),
-          _pComposition(pComposition), _text(text), _paste(paste), _success(FALSE), _executed(FALSE)
+          _pComposition(pComposition), _text(text), _paste(paste), _executed(FALSE), _epoch(pTextService->DocumentEpoch())
     {
         _pTextService->AddRef();
         _pContext->AddRef();
@@ -478,6 +491,11 @@ public:
         // 「本会话确实跑过」——**必须是函数第一句**，且与成败无关。CommitText 靠它区分
         // 「宿主没给锁、会话一次都没执行」与「执行了但没写成」，两者的善后相反。见 WasExecuted()。
         _executed = TRUE;
+        if (!_pTextService->IsCommitTarget(_epoch, _pContext))
+        {
+            _stale = true;
+            return E_ABORT;
+        }
 
         // 恢复中（宿主过早终止过组合）：同一会话里删残留，再不带组合地插入上屏文字。Chromium 只要见到
         // 本次编辑里开过组合（含 InsertTextAtSelection 默认建的组合），就先把文字当组合送给页面再提交；
@@ -497,7 +515,7 @@ public:
             WIND_LOG_DEBUG_FMT(L"Recover: commit without composition hr=0x%08X\n", hr);
             if (FAILED(hr))
                 return hr;
-            _success = TRUE;
+            _result = CommitResult::Complete;
             return S_OK;
         }
 
@@ -528,9 +546,9 @@ public:
         //  - 范围: 与 $CC/type() 无关, 普通短语词条末尾带换行同样触发。
         if (_pComposition != nullptr)
         {
-            BOOL committedViaComposition = FALSE;
+            HRESULT writeHr = E_FAIL;
             ITfRange* pRange = nullptr;
-            if (SUCCEEDED(_pComposition->GetRange(&pRange)))
+            if (SUCCEEDED(_pComposition->GetRange(&pRange)) && pRange)
             {
                 // 在 EndComposition 之前清掉组合态的显示属性（下划线挂在
                 // GUID_PROP_ATTRIBUTE 上, 由 _SetDisplayAttribute 在每次 UpdateComposition
@@ -565,7 +583,8 @@ public:
                 // 用 flags=0。代价是宿主会把它当作新输入、可能触发自动更正类处理, 这对
                 // 中文上屏无实际影响, 且正是"让宿主按输入法上屏来对待"所期望的。
                 // 粘贴模式只清空组合，正文随后经 Ctrl+V 送达。
-                pRange->SetText(ec, 0, _paste ? L"" : _text.c_str(), _paste ? 0 : (LONG)_text.length());
+                writeHr = pRange->SetText(ec, 0, _paste ? L"" : _text.c_str(),
+                                           _paste ? 0 : (LONG)_text.length());
 
                 // SetText 之后重新取一次 composition range 再 Clear: 上面那个 pRange 是
                 // 替换**之前**取的, 它在替换后是否仍覆盖新文本属于宿主实现细节, 重新取
@@ -587,46 +606,59 @@ public:
                     WIND_LOG_DEBUG_FMT(L"CCommitTextEditSession: display attr cleared before=0x%08X after=0x%08X\n",
                                        hrClearBefore, hrClearAfter);
                 }
-                // 光标定位到插入文本之后, 作为后续输入起点。
-                pRange->Collapse(ec, TF_ANCHOR_END);
-                TF_SELECTION sel = {};
-                sel.range = pRange;
-                sel.style.ase = TF_AE_NONE;
-                sel.style.fInterimChar = FALSE;
-                _pContext->SetSelection(ec, 1, &sel);
+                if (SUCCEEDED(writeHr) && SUCCEEDED(pRange->Collapse(ec, TF_ANCHOR_END)))
+                {
+                    TF_SELECTION sel = {};
+                    sel.range = pRange;
+                    sel.style.ase = TF_AE_NONE;
+                    if (FAILED(_pContext->SetSelection(ec, 1, &sel)))
+                        WIND_LOG_WARN(L"CommitText: selection did not follow inserted text\n");
+                }
                 pRange->Release();
-                committedViaComposition = TRUE;
             }
-            _pComposition->EndComposition(ec);
+            const HRESULT endHr = _pComposition->EndComposition(ec);
             _pComposition->Release();
             _pComposition = nullptr;
-            if (committedViaComposition && !_paste)
+            _result = wind::input::WriteResult(SUCCEEDED(writeHr), SUCCEEDED(endHr));
+            if (_result != CommitResult::Complete)
             {
-                _success = TRUE;
-                WIND_LOG_DEBUG(L"CCommitTextEditSession: SetText + EndComposition committed\n");
-                wind::caret::PostImmCandidateRefreshIfHost(L"上屏"); // 让宿主按上屏后的光标刷新位置
+                WIND_LOG_WARN_FMT(L"CommitText: composition write=0x%08X end=0x%08X\n", writeHr, endHr);
+                return FAILED(writeHr) ? writeHr : endHr;
+            }
+            if (!_paste)
+            {
+                wind::caret::PostImmCandidateRefreshIfHost(L"上屏");
                 return S_OK;
             }
-            // GetRange 失败 (极少): composition 已结束但文字未写入, fallthrough
-            // 到 InsertTextAtSelection 兜底, 避免静默丢字。
-            if (!committedViaComposition)
-                WIND_LOG_DEBUG(L"CCommitTextEditSession: GetRange failed, falling back to InsertTextAtSelection\n");
+            // Only the preedit was cleared. The text still has to be inserted.
+            _result = CommitResult::Failed;
         }
 
         // 粘贴模式：组合已在上面清空并结束，这里才注入 Ctrl+V。注入的按键排在宿主输入队列里，
         // 要等本会话（同步：当前按键处理；异步：TSF 授锁时）返回后才被处理，届时组合早已结束。
         if (_paste)
         {
-            if (_pTextService->_PasteTextViaClipboard(_text))
+            if (!_pTextService->IsCommitTarget(_epoch, _pContext))
             {
-                _success = TRUE;
+                _stale = true;
+                return E_ABORT;
+            }
+            bool partial = false;
+            if (_pTextService->_PasteTextViaClipboard(_text, partial))
+            {
+                _result = CommitResult::Complete;
                 return S_OK;
+            }
+            if (partial)
+            {
+                _result = CommitResult::Partial;
+                return E_FAIL;
             }
             WIND_LOG_WARN_FMT(L"CCommitTextEditSession: paste failed, inserting at selection instead, textLen=%zu\n",
                               _text.length());
         }
 
-        // 无 active composition 的回退路径 (鼠标上屏 / 上述 GetRange 失败兜底): 走
+        // 无 active composition 或粘贴不可用时的回退路径：走
         // InsertTextAtSelection。此路本就没有 composition, 换行不必摘出, 整串照发。
         {
             HRESULT hr = _InsertAtSelection(ec, _text);
@@ -634,12 +666,17 @@ public:
                 return hr;
         }
 
-        _success = TRUE;
+        _result = CommitResult::Complete;
         WIND_LOG_DEBUG(L"CCommitTextEditSession: Text committed via InsertTextAtSelection fallback\n");
         return S_OK;
     }
 
-    BOOL GetSuccess() const { return _success; }
+    CommitResult Result(HRESULT request, HRESULT session) const
+    {
+        return wind::input::SessionResult(
+            _executed != FALSE, _result, SUCCEEDED(request) && session == TF_S_ASYNC);
+    }
+    bool Stale() const { return _stale; }
     void SetRecoverDropped() { _recoverDropped = TRUE; }
 
 
@@ -670,8 +707,10 @@ private:
     ITfComposition* _pComposition;  // Owned composition pointer
     std::wstring _text;
     BOOL _paste;
-    BOOL _success;
+    CommitResult _result = CommitResult::Failed;
     BOOL _executed;  // DoEditSession 跑过没有（与成败无关）；见 WasExecuted()
+    uint32_t _epoch;
+    bool _stale = false;
     BOOL _recoverDropped = FALSE; // 残留已在上屏前单独一把锁里删掉（见 CommitText），照恢复中上屏处理
 };
 
@@ -1575,6 +1614,7 @@ STDAPI CTextService::ActivateEx(ITfThreadMgr* pThreadMgr, TfClientId tfClientId,
 STDAPI CTextService::Deactivate()
 {
     WIND_LOG_INFO(L"TextService::Deactivate called\n");
+    InvalidateCommitTarget();
 
     // 最先注销 compartment sinks：系统在输入法切换过程中会写 OPENCLOSE/CONVERSION
     // compartment，若 sink 仍挂着会被 OnChange 当作用户切换请求上报服务，
@@ -1865,12 +1905,15 @@ static constexpr int  kHotkeyIdAddWordBase = 0x4020; // 加词热键（add_word 
 // _hHotkeyWnd，主线程 WndProc 收到后执行真正的 RegisterHotKey/UnregisterHotKey（该 API
 // 须在拥有窗口的线程调用）。WM_APP 段为窗口私有，隐藏窗口专用不冲突。
 static constexpr UINT WM_WIND_REEVAL_ADDWORD = WM_APP + 0x51;
+static constexpr UINT WM_WIND_CANCEL_CAPS = WM_APP + 0x52;
 
 STDAPI CTextService::OnSetThreadFocus()
 {
     // tid/inst 与 compat.openclose.onchange 对齐，用于确认两者是否同一实例。
     WIND_LOG_DEBUG_FMT(L"OnSetThreadFocus called tid=%lu inst=0x%p\n", GetCurrentThreadId(), this);
     _hasThreadFocus = TRUE;
+    if (_pIPCClient != nullptr)
+        _pIPCClient->SendCapsLockSnapshot(DocumentEpoch());
 
     // ── 重新取一次「当前焦点文档有没有可编辑上下文」 ──
     // ⚠ **必须先查再用**：此刻手上的 _hasTextInputContext 很可能是 OnSetFocus 失焦分支
@@ -2230,6 +2273,40 @@ LRESULT CALLBACK CTextService::_HotkeyWndProc(HWND hWnd, UINT msg, WPARAM wParam
 {
     // 加词热键重新评估（由 _ReevaluateAddWordHotkey 从任意线程 post）：在窗口线程执行
     // 真正的 RegisterHotKey/UnregisterHotKey。
+    if (msg == WM_WIND_CANCEL_CAPS)
+    {
+        auto* self = reinterpret_cast<CTextService*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+        uint32_t issued = static_cast<uint32_t>(wParam);
+        if (!self || issued == 0 || !self->_capsCancelRequest.compare_exchange_strong(issued, 0))
+            return 0;
+
+        GUITHREADINFO gui = { sizeof(GUITHREADINFO) };
+        const DWORD tid = GetCurrentThreadId();
+        const bool ownsFocus = self->_hasThreadFocus && self->_hasFocus
+            && GetGUIThreadInfo(0, &gui) && gui.hwndFocus && gui.hwndFocus == ::GetFocus()
+            && GetWindowThreadProcessId(gui.hwndFocus, nullptr) == tid
+            && GetWindowThreadProcessId(GetForegroundWindow(), nullptr) == tid;
+        const bool capsOn = (GetKeyState(VK_CAPITAL) & 1) != 0;
+        const bool held = (GetAsyncKeyState(VK_CAPITAL) & 0x8000) != 0;
+        if (wind::input::MayCancelCaps(ownsFocus, capsOn, held, GetTickCount(), issued,
+                                      static_cast<uint32_t>(lParam), self->DocumentEpoch()))
+        {
+            // This is the existing automatic cancellation, moved from the
+            // service to the owner of the authoritative keyboard state.
+            INPUT keys[2] = {};
+            for (auto& key : keys)
+            {
+                key.type = INPUT_KEYBOARD;
+                key.ki.wVk = VK_CAPITAL;
+            }
+            keys[1].ki.dwFlags = KEYEVENTF_KEYUP;
+            if (SendInput(2, keys, sizeof(INPUT)) == 2)
+                return 0;
+        }
+        if (self->_pIPCClient)
+            self->_pIPCClient->SendCapsLockSnapshot(self->DocumentEpoch());
+        return 0;
+    }
     if (msg == WM_WIND_REEVAL_ADDWORD)
     {
         CTextService* self = reinterpret_cast<CTextService*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
@@ -3197,7 +3274,7 @@ STDAPI CTextService::OnSetFocus(ITfDocumentMgr* pDocMgrFocus, ITfDocumentMgr* pD
             WIND_LOG_DEBUG_FMT(L"OnSetFocus: 异步焦点坐标已内联就位 x=%ld y=%ld h=%ld src=%d",
                                caretX, caretY, caretHeight, caretSource);
         }
-        else if (!GetCaretPosition(&caretX, &caretY, &caretHeight, &caretSource) && _hasLastKnownCaretPos)
+        else if (!GetCaretPosition(&caretX, &caretY, &caretHeight, &caretSource) && _CanReuseCaret())
         {
             caretX = _lastKnownCaretX;
             caretY = _lastKnownCaretY;
@@ -3305,9 +3382,12 @@ STDAPI CTextService::OnSetFocus(ITfDocumentMgr* pDocMgrFocus, ITfDocumentMgr* pD
             // 单独计时这一段：它是本函数里唯一会阻塞在别的进程上的调用，
             // 需要能和 COM/日志开销分开归因。
             const LONGLONG focusIpcT0 = WindLog::PerfNow();
+            _RememberCaret(caretX, caretY, caretHeight, caretSource);
+            LONG zeroX = 0, zeroY = 0;
+            if (caretHeight > 0) ConvertToPhysicalCoordinates(caretX, caretY, caretHeight, zeroX, zeroY);
             const BOOL focusSent = _pIPCClient->SendFocusGained(
                 caretX, caretY, caretHeight, inputScopeMask, _bKeyboardDisabled != FALSE, inputReason,
-                caretSource, focusRootClass.c_str(), focusRootTitle.c_str());
+                caretSource, focusRootClass.c_str(), focusRootTitle.c_str(), DocumentEpoch());
             focusIpcMs += WindLog::PerfMsSince(focusIpcT0);
             // 排队档的异步回调据此判定"该补发 caret_update"。**必须在这里置位而非发送前**：
             // 内联档的回调早已在上面跑完，那时它读到的是旧值（≠本会话），于是正确地选择"不补发"。
@@ -3446,14 +3526,71 @@ STDAPI CTextService::OnSetFocus(ITfDocumentMgr* pDocMgrFocus, ITfDocumentMgr* pD
     return S_OK;
 }
 
+void CTextService::InvalidateCommitTarget()
+{
+    if (++_documentEpoch == 0) ++_documentEpoch; // zero signifies an older peer
+    _capsCancelRequest.store(0);
+    _hasLastKnownCaretPos = FALSE;
+    _lastFocusCaretSource = CARET_SRC_UNKNOWN;
+    _hasCachedCaretPos = FALSE;
+    _hasCachedCompStartPos = FALSE;
+    _hasCachedCompRect = FALSE;
+    if (_pKeyEventSink)
+        _pKeyEventSink->ResetComposingState();
+}
+
+ITfContext* CTextService::AcquireCommitContext(uint32_t epoch) const
+{
+    if (!_pThreadMgr || !epoch || epoch != DocumentEpoch() || !_hasFocus)
+        return nullptr;
+    ITfDocumentMgr* doc = nullptr;
+    if (FAILED(_pThreadMgr->GetFocus(&doc)) || !doc)
+        return nullptr;
+    ITfContext* context = nullptr;
+    if (!_pLastActiveDocMgr || doc == _pLastActiveDocMgr)
+        doc->GetTop(&context);
+    doc->Release();
+    if (!context) return nullptr;
+    GUITHREADINFO gui = { sizeof(GUITHREADINFO) };
+    bool foreground = GetGUIThreadInfo(0, &gui) && gui.hwndFocus && gui.hwndFocus == ::GetFocus()
+        && GetWindowThreadProcessId(gui.hwndFocus, nullptr) == GetCurrentThreadId();
+    if (!wind::input::SameTarget(epoch, DocumentEpoch(), context, context, foreground))
+    {
+        context->Release();
+        return nullptr;
+    }
+    return context;
+}
+
+bool CTextService::IsCommitTarget(uint32_t epoch, ITfContext* expected) const
+{
+    ITfContext* current = AcquireCommitContext(epoch);
+    if (!current) return false;
+    const bool valid = wind::input::SameTarget(
+        epoch, DocumentEpoch(), expected ? expected : current, current, true);
+    current->Release();
+    return valid;
+}
+
 STDAPI CTextService::OnPushContext(ITfContext* pContext)
 {
+    // A context stack change in a different editor has no bearing on us.
+    ITfDocumentMgr* doc = nullptr;
+    if (pContext && SUCCEEDED(pContext->GetDocumentMgr(&doc)) && doc)
+    {
+        if (doc == _pLastActiveDocMgr)
+        {
+            InvalidateCommitTarget();
+            if (_pIPCClient) _pIPCClient->SendCapsLockSnapshot(DocumentEpoch());
+        }
+        doc->Release();
+    }
     return S_OK;
 }
 
 STDAPI CTextService::OnPopContext(ITfContext* pContext)
 {
-    return S_OK;
+    return OnPushContext(pContext);
 }
 
 BOOL CTextService::_InitKeyEventSink()
@@ -4561,11 +4698,11 @@ BOOL CTextService::_DoFullStateSync(BOOL fromServiceReady)
     // explorer.exe 等 shell 宿主进程不再因任何 Go 端 handler 内的跨进程调用形成环形等待。
     WIND_LOG_INFO(L"Sending IMEActivated (async); state will arrive via CMD_ACTIVATION_STATUS_PUSH\n");
 
-    BOOL sent = _pIPCClient->SendIMEActivated();
+    BOOL sent = _pIPCClient->SendIMEActivated(DocumentEpoch());
     if (!sent)
     {
         // Stale pipe: write failed and Disconnect() was called; retry after fresh connect.
-        sent = _pIPCClient->Connect() && _pIPCClient->SendIMEActivated();
+        sent = _pIPCClient->Connect() && _pIPCClient->SendIMEActivated(DocumentEpoch());
         if (!sent)
             WindLog::Output(failLevel, L"_DoFullStateSync: SendIMEActivated failed\n");
     }
@@ -4730,12 +4867,8 @@ void CTextService::ResyncFocusForTitleMatch()
 
 BOOL CTextService::_ResendFocusGained(const wchar_t* why)
 {
-    LONG caretX = _lastFocusCaretX;
-    LONG caretY = _lastFocusCaretY;
-    LONG caretHeight = _lastFocusCaretHeight > 0 ? _lastFocusCaretHeight : DEFAULT_CARET_HEIGHT;
-    // 缓存值的来源随缓存一起继承——坐标与来源必须成对读写，分开就等于又把「拿到了坐标」
-    // 和「拿到了那个坐标」压回同一个真值。
-    int  caretSource = _lastFocusCaretSource;
+    LONG caretX = 0, caretY = 0, caretHeight = 0;
+    int  caretSource = CARET_SRC_UNKNOWN;
 
     if (GetCaretPosition(&caretX, &caretY, &caretHeight, &caretSource))
     {
@@ -4744,7 +4877,7 @@ BOOL CTextService::_ResendFocusGained(const wchar_t* why)
         _lastFocusCaretHeight = caretHeight > 0 ? caretHeight : DEFAULT_CARET_HEIGHT;
         _lastFocusCaretSource = caretSource;
     }
-    else if (_hasLastKnownCaretPos)
+    else if (_CanReuseCaret())
     {
         caretX = _lastKnownCaretX;
         caretY = _lastKnownCaretY;
@@ -4783,9 +4916,12 @@ BOOL CTextService::_ResendFocusGained(const wchar_t* why)
     WIND_LOG_DEBUG_FMT(L"compat.focus.rootclass (%ls) focusSession=%llu class=%ls title_len=%u",
                        why, _focusSessionId, rootClass.c_str(), (unsigned)rootTitle.size());
     uint8_t reason = ComputeInputReason(_bKeyboardDisabled != FALSE, rawMask, ctxDisabled);
+    _RememberCaret(caretX, caretY, caretHeight, caretSource);
+    LONG zeroX = 0, zeroY = 0;
+    if (caretHeight > 0) ConvertToPhysicalCoordinates(caretX, caretY, caretHeight, zeroX, zeroY);
     return _pIPCClient->SendFocusGained((int)caretX, (int)caretY, (int)caretHeight, mask,
                                         _bKeyboardDisabled != FALSE, reason, caretSource,
-                                        rootClass.c_str(), rootTitle.c_str());
+                                        rootClass.c_str(), rootTitle.c_str(), DocumentEpoch());
 }
 
 BOOL CTextService::_InitIPCClient()
@@ -4940,7 +5076,7 @@ BOOL CTextService::_InitIPCClient()
     });
 
     // Set up commit text callback for mouse click on candidate
-    _pIPCClient->SetCommitTextCallback([pThis](const std::wstring& text) {
+    _pIPCClient->SetCommitTextCallback([pThis](const std::wstring& text, uint32_t epoch) {
         // This callback is called from the async reader thread
         WIND_LOG_DEBUG_FMT(L"Commit text received from Go, textLen=%zu\n", text.length());
 
@@ -4948,12 +5084,11 @@ BOOL CTextService::_InitIPCClient()
         // This fixes the issue where text was inserted into composition range
         if (pThis->_pLangBarItemButton != nullptr)
         {
-            pThis->_pLangBarItemButton->PostCommitText(text);
+            pThis->_pLangBarItemButton->PostCommitText(text, epoch);
         }
         else
         {
-            // Fallback: direct InsertText (composition won't be ended properly)
-            pThis->InsertText(text);
+            WIND_LOG_WARN(L"Commit push: missing UI thread dispatcher, discarded\n");
         }
     });
 
@@ -4998,30 +5133,44 @@ BOOL CTextService::_InitIPCClient()
         }
         else
         {
-            // Fallback: direct EndComposition
-            pThis->EndComposition();
+            WIND_LOG_WARN(L"Clear push: missing UI thread dispatcher, discarded\n");
         }
     });
 
     // Set up update composition callback for mouse click partial confirm
-    _pIPCClient->SetUpdateCompositionCallback([pThis](const std::wstring& text, int caretPos) {
+    _pIPCClient->SetUpdateCompositionCallback([pThis](const std::wstring& text, int caretPos, uint32_t epoch) {
         // This callback is called from the async reader thread
         WIND_LOG_DEBUG_FMT(L"Update composition received from service, textLen=%zu, caret=%d\n",
                            text.length(), caretPos);
 
         if (pThis->_pLangBarItemButton != nullptr)
         {
-            pThis->_pLangBarItemButton->PostUpdateComposition(text, caretPos);
+            pThis->_pLangBarItemButton->PostUpdateComposition(text, caretPos, epoch);
         }
         else
         {
-            // Fallback: direct UpdateComposition
-            pThis->UpdateComposition(text, caretPos);
+            WIND_LOG_WARN(L"Update push: missing UI thread dispatcher, discarded\n");
         }
     });
 
     // Set up config sync callback for English auto-pair
     _pIPCClient->SetSyncConfigCallback([pThis](const std::string& key, const std::vector<uint8_t>& value) {
+        if (key == CONFIG_KEY_CANCEL_CAPS)
+        {
+            if (value.size() == 2 * sizeof(uint32_t) && pThis->_hHotkeyWnd)
+            {
+                uint32_t issued = 0;
+                uint32_t epoch = 0;
+                memcpy(&issued, value.data(), sizeof(issued));
+                memcpy(&epoch, value.data() + sizeof(issued), sizeof(epoch));
+                if (!issued || !epoch || epoch != pThis->DocumentEpoch())
+                    return;
+                pThis->_capsCancelRequest.store(issued);
+                if (!PostMessageW(pThis->_hHotkeyWnd, WM_WIND_CANCEL_CAPS, issued, epoch))
+                    pThis->_capsCancelRequest.store(0);
+            }
+            return;
+        }
         if (pThis->_pKeyEventSink != nullptr)
         {
             pThis->_pKeyEventSink->OnSyncConfig(key, value);
@@ -5152,7 +5301,7 @@ public:
         }
 
         _success = TRUE;
-        WIND_LOG_DEBUG_FMT(L"InsertTextEditSession: Successfully inserted '%s'\n", _text.c_str());
+        WIND_LOG_DEBUG_FMT(L"InsertTextEditSession: inserted length=%zu\n", _text.size());
         return S_OK;
     }
 
@@ -5174,52 +5323,21 @@ BOOL CTextService::InsertText(const std::wstring& text)
     }
 
     // Try TSF method first (works on main thread with proper context)
-    if (_pThreadMgr != nullptr)
-    {
-        // Get current document manager
-        ITfDocumentMgr* pDocMgr = nullptr;
-        HRESULT hr = _pThreadMgr->GetFocus(&pDocMgr);
-        if (SUCCEEDED(hr) && pDocMgr != nullptr)
-        {
-            // Get top context
-            ITfContext* pContext = nullptr;
-            hr = pDocMgr->GetTop(&pContext);
-            pDocMgr->Release();
+    const uint32_t epoch = DocumentEpoch();
+    std::shared_ptr<ITfContext> target(AcquireCommitContext(epoch),
+                                      [](ITfContext* p) { if (p) p->Release(); });
+    if (!target) return FALSE;
+    auto* session = new CInsertTextEditSession(this, target.get(), text);
+    HRESULT hrSession = E_FAIL;
+    const HRESULT hr = target->RequestEditSession(
+        _tfClientId, session, TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
+    const bool wrote = session->GetSuccess() != FALSE;
+    session->Release();
+    if (wrote || (SUCCEEDED(hr) && hrSession == TF_S_ASYNC))
+        return TRUE;
+    if (!IsCommitTarget(epoch, target.get())) return FALSE;
 
-            if (SUCCEEDED(hr) && pContext != nullptr)
-            {
-                // Try to insert using TSF EditSession
-                CInsertTextEditSession* pEditSession = new CInsertTextEditSession(this, pContext, text);
-
-                HRESULT hrSession;
-                // Use TF_ES_SYNC to ensure synchronous execution
-                hr = pContext->RequestEditSession(_tfClientId, pEditSession, TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
-
-                BOOL success = pEditSession->GetSuccess();
-                pEditSession->Release();
-                pContext->Release();
-
-                if (SUCCEEDED(hr) && SUCCEEDED(hrSession) && success)
-                {
-                    WIND_LOG_DEBUG(L"InsertText: Successfully used TSF method\n");
-                    return TRUE;
-                }
-
-                WIND_LOG_DEBUG_FMT(L"InsertText: TSF method failed (hr=0x%08X, hrSession=0x%08X), falling back to SendInput\n", hr, hrSession);
-                WIND_LOG_DEBUG_FMT(
-                    L"compat.insert_text_fallback focusSession=%llu textLen=%zu hr=0x%08X hrSession=0x%08X",
-                    _focusSessionId, text.length(), hr, hrSession
-                );
-                WindLogForegroundProcessInfo(4, L"compat.insert_text_fallback.foreground_host");
-            }
-        }
-    }
-
-    // Fallback: Use SendInput for batch input (all characters at once)
-    // This works from any thread and is used when TSF method fails
-    WIND_LOG_DEBUG_FMT(L"InsertText: Using SendInput batch method for '%s'\n", text.c_str());
-
-    // Allocate INPUT structures for all characters (2 per char: down + up)
+    WIND_LOG_DEBUG_FMT(L"InsertText: SendInput fallback, length=%zu\n", text.size());
     std::vector<INPUT> inputs;
     inputs.reserve(text.length() * 2);
 
@@ -5245,6 +5363,7 @@ BOOL CTextService::InsertText(const std::wstring& text)
     }
 
     // Send all inputs at once - this makes text appear instantly
+    if (!IsCommitTarget(epoch, target.get())) return FALSE;
     UINT sent = SendInput((UINT)inputs.size(), inputs.data(), sizeof(INPUT));
 
     if (sent != inputs.size())
@@ -5259,14 +5378,8 @@ BOOL CTextService::InsertText(const std::wstring& text)
         );
     }
 
-    return TRUE;
+    return wind::input::BatchResult(sent, inputs.size()) == CommitResult::Complete;
 }
-
-// Static variables to track last known good caret position
-static LONG s_lastCaretX = 0;
-static LONG s_lastCaretY = 0;
-static LONG s_lastCaretHeight = 20;
-static BOOL s_hasLastCaretPos = FALSE;
 
 // HoldComposition 计时器回调使用的 thread_local 实例指针。
 // SetTimer(NULL,...) 的回调在 TSF UI 线程上触发，thread_local 保证线程安全。
@@ -5411,11 +5524,6 @@ BOOL CTextService::GetCaretPositionFromTSF(LONG* px, LONG* py, LONG* pHeight, BO
         }
 
         // Save as last known good position
-        s_lastCaretX = *px;
-        s_lastCaretY = *py;
-        s_lastCaretHeight = *pHeight;
-        s_hasLastCaretPos = TRUE;
-
         WIND_LOG_DEBUG(L"GetCaretPositionFromTSF: Success\n");
         return TRUE;
     }
@@ -5904,6 +6012,46 @@ static BOOL GetConsoleCaretPosition(HWND hwndConsole, LONG* px, LONG* py, LONG* 
     return TRUE;
 }
 
+// Keep logical screen coordinates with the application that produced them.
+// Replaying physical coordinates through ConvertToPhysicalCoordinates would
+// apply the DPI conversion a second time.
+void CTextService::_RememberCaret(LONG x, LONG y, LONG height, int source)
+{
+    if (source != CARET_SRC_TSF_SELECTION && source != CARET_SRC_TSF_COMPOSITION &&
+        source != CARET_SRC_TSF_CACHED && source != CARET_SRC_IMM_CANDIDATE_FORM &&
+        source != CARET_SRC_GUI_CARET)
+        return;
+    HWND owner = ::GetFocus();
+    RECT bounds{};
+    if (!owner || height <= 0 || !GetWindowRect(owner, &bounds) || IsRectEmpty(&bounds)
+        || IsScreenPointOutsideAllMonitors(x, y - 1))
+        return;
+    _caretOwner = owner;
+    _caretOwnerBounds = bounds;
+    _caretEpoch = DocumentEpoch();
+    _caretCaptured = GetTickCount64();
+    _lastKnownCaretX = x;
+    _lastKnownCaretY = y;
+    _lastKnownCaretHeight = height;
+    _hasLastKnownCaretPos = TRUE;
+}
+
+bool CTextService::_CanReuseCaret() const
+{
+    if (!_hasLastKnownCaretPos) return false;
+    HWND focus = ::GetFocus();
+    GUITHREADINFO gui = {sizeof(GUITHREADINFO)};
+    RECT bounds{};
+    if (!focus || !GetGUIThreadInfo(0, &gui) || gui.hwndFocus != focus ||
+        !GetWindowRect(focus, &bounds))
+        return false;
+    return wind::caret::MayReuse(reinterpret_cast<std::uintptr_t>(_caretOwner),
+                               reinterpret_cast<std::uintptr_t>(focus),
+                               _caretEpoch, DocumentEpoch(), GetTickCount64() - _caretCaptured,
+                               EqualRect(&_caretOwnerBounds, &bounds) != FALSE,
+                               !IsScreenPointOutsideAllMonitors(_lastKnownCaretX, _lastKnownCaretY - 1));
+}
+
 BOOL CTextService::GetCaretPosition(LONG* px, LONG* py, LONG* pHeight, int* pSource,
                                     RECT* pCompRect, BOOL* pHasCompRect, BOOL* pRejectedOutsideView)
 {
@@ -5958,11 +6106,6 @@ BOOL CTextService::GetCaretPosition(LONG* px, LONG* py, LONG* pHeight, int* pSou
     {
         if (GetConsoleCaretPosition(hwndForeground, px, py, pHeight))
         {
-            // Save as last known good position
-            s_lastCaretX = *px;
-            s_lastCaretY = *py;
-            s_lastCaretHeight = *pHeight;
-            s_hasLastCaretPos = TRUE;
             if (pSource)
             {
                 *pSource = CARET_SRC_CONSOLE;
@@ -5983,127 +6126,61 @@ BOOL CTextService::GetCaretPosition(LONG* px, LONG* py, LONG* pHeight, int* pSou
         return FALSE;
     }
 
-    // Method 3: Try to get caret position from the GUI thread info
-    // This works well for traditional Win32 applications
-    GUITHREADINFO guiInfo = { sizeof(GUITHREADINFO) };
+    // Only the window that owns the caret can map the client rectangle.
+    // GetCaretPos by itself provides no owner and must not be mapped via a
+    // top-level window belonging to a different editor.
+    GUITHREADINFO gui = {sizeof(GUITHREADINFO)};
+    const HWND focus = ::GetFocus();
+    const DWORD thread = GetCurrentThreadId();
+    if (!focus || !GetGUIThreadInfo(0, &gui) || gui.hwndFocus != focus ||
+        GetWindowThreadProcessId(focus, nullptr) != thread)
+        return FALSE;
 
-    if (GetGUIThreadInfo(0, &guiInfo))
+    if (gui.hwndCaret)
     {
-        // Check if there's an active caret
-        if (guiInfo.hwndCaret != nullptr)
+        const HWND owner = gui.hwndCaret;
+        const bool sameThread = GetWindowThreadProcessId(owner, nullptr) == thread;
+        const bool sameEditor = owner == focus || IsChild(focus, owner);
+        POINT point = {gui.rcCaret.left, gui.rcCaret.bottom};
+        const LONG h = gui.rcCaret.bottom - gui.rcCaret.top;
+        const bool mapped = sameThread && sameEditor && ClientToScreen(owner, &point);
+        const bool visible = mapped && h > 0 &&
+            !IsScreenPointOutsideAllMonitors(point.x, point.y - 1);
+        if (wind::caret::UsableGuiCaret(sameThread, sameEditor, mapped, h, visible))
         {
-            POINT caretPos;
-            caretPos.x = guiInfo.rcCaret.left;
-            caretPos.y = guiInfo.rcCaret.bottom;
-
-            // Convert from client coordinates to screen coordinates
-            ClientToScreen(guiInfo.hwndCaret, &caretPos);
-
-            // Validate position (not at origin, which usually means failure)
-            if (caretPos.x > 0 || caretPos.y > 0)
-            {
-                *px = caretPos.x;
-                *py = caretPos.y;
-                *pHeight = guiInfo.rcCaret.bottom - guiInfo.rcCaret.top;
-
-                if (*pHeight <= 0)
-                    *pHeight = 20;  // Default caret height
-
-                // Save as last known good position
-                s_lastCaretX = *px;
-                s_lastCaretY = *py;
-                s_lastCaretHeight = *pHeight;
-                s_hasLastCaretPos = TRUE;
-
-                // ⚠ 这是**跨窗口**的 Win32 光标，不属于当前 TSF context。宿主只在部分场景维护它
-                // （Word 仅正文行、shell 场景指向别的窗口），故标为 GUI 源，消费端不得当权威坐标。
-                if (pSource)
-                {
-                    *pSource = CARET_SRC_GUI_CARET;
-                }
-                return TRUE;
-            }
-        }
-    }
-
-    // Fallback to GetCaretPos
-    POINT pt;
-    if (GetCaretPos(&pt))
-    {
-        // Get the foreground window to convert coordinates
-        HWND hwnd = GetForegroundWindow();
-        if (hwnd != nullptr)
-        {
-            ClientToScreen(hwnd, &pt);
-
-            // Validate position
-            if (pt.x > 0 || pt.y > 0)
-            {
-                *px = pt.x;
-                *py = pt.y + 20;  // Estimate caret height
-                *pHeight = 20;
-
-                // Save as last known good position
-                s_lastCaretX = *px;
-                s_lastCaretY = *py;
-                s_lastCaretHeight = *pHeight;
-                s_hasLastCaretPos = TRUE;
-
-                if (pSource)
-                {
-                    *pSource = CARET_SRC_GUI_CARET;
-                }
-                return TRUE;
-            }
-        }
-    }
-
-    // Method 4: For browsers/WebView2, try to get focus window position
-    // Browsers often don't expose caret position properly, so we use the focus window
-    HWND hwndFocus = GetForegroundWindow();
-    if (hwndFocus != nullptr)
-    {
-        RECT rc;
-        if (GetWindowRect(hwndFocus, &rc))
-        {
-            // If we have a last known position within this window, use it
-            if (s_hasLastCaretPos &&
-                s_lastCaretX >= rc.left && s_lastCaretX <= rc.right &&
-                s_lastCaretY >= rc.top && s_lastCaretY <= rc.bottom)
-            {
-                *px = s_lastCaretX;
-                *py = s_lastCaretY;
-                *pHeight = s_lastCaretHeight;
-                if (pSource)
-                {
-                    *pSource = CARET_SRC_LAST_KNOWN;
-                }
-                return TRUE;
-            }
-
-            // Otherwise, position near the center-left of the window
-            // This is a fallback for browsers that don't report caret position
-            *px = rc.left + 100;  // Some offset from left edge
-            *py = rc.top + (rc.bottom - rc.top) / 2;  // Vertical center
-            *pHeight = 20;
-
-            WIND_LOG_DEBUG(L"GetCaretPosition: Using window position fallback\n");
-            if (pSource)
-            {
-                *pSource = CARET_SRC_LAST_KNOWN;
-            }
+            *px = point.x;
+            *py = point.y;
+            *pHeight = h;
+            if (pSource) *pSource = CARET_SRC_GUI_CARET;
             return TRUE;
         }
     }
-
-    // Method 5: Use last known good position if available
-    if (s_hasLastCaretPos)
+    if (_CanReuseCaret())
     {
-        *px = s_lastCaretX;
-        *py = s_lastCaretY;
-        *pHeight = s_lastCaretHeight;
-        WIND_LOG_DEBUG(L"GetCaretPosition: Using last known position\n");
+        *px = _lastKnownCaretX;
+        *py = _lastKnownCaretY;
+        *pHeight = _lastKnownCaretHeight;
+        if (pSource) *pSource = CARET_SRC_LAST_KNOWN;
         return TRUE;
+    }
+
+    // Last resort: estimate inside the *focused control*, never the last
+    // foreground app. Small single-line controls anchor to their bottom.
+    RECT client{};
+    if (GetClientRect(focus, &client) && !IsRectEmpty(&client))
+    {
+        const LONG h = client.bottom - client.top;
+        const LONG w = client.right - client.left;
+        POINT pt = {client.left + (w > 16 ? 8 : w / 2),
+                    h <= 3 * DEFAULT_CARET_HEIGHT ? client.bottom : client.top + h / 2};
+        if (ClientToScreen(focus, &pt) && !IsScreenPointOutsideAllMonitors(pt.x, pt.y - 1))
+        {
+            *px = pt.x;
+            *py = pt.y;
+            *pHeight = h < DEFAULT_CARET_HEIGHT ? h : DEFAULT_CARET_HEIGHT;
+            if (pSource) *pSource = CARET_SRC_WINDOW_ESTIMATE;
+            return TRUE;
+        }
     }
 
     WIND_LOG_DEBUG(L"GetCaretPosition: Failed to get caret position\n");
@@ -6225,11 +6302,11 @@ static void ConvertPointToPhysical(LONG& x, LONG& y)
     }
 }
 
-// 坐标出口：DPI 归一 → 记为 last known → 发 IPC。同步与异步两条取坐标路径共用，
-// 保证「记住的坐标」和「发出去的坐标」永远是同一份（曾经只有同步路径更新 last known）。
+// Cache verified logical coordinates before converting the outgoing packet.
 void CTextService::_EmitCaretUpdate(LONG x, LONG y, LONG height, LONG compStartX, LONG compStartY, int source,
                                    const RECT* pCompRect)
 {
+    _RememberCaret(x, y, height, source);
     ConvertToPhysicalCoordinates(x, y, height, compStartX, compStartY);
 
     // 组合矩形与上面同批转换。四值全 0 = 本帧没取到，此时**不转换**——
@@ -6246,10 +6323,6 @@ void CTextService::_EmitCaretUpdate(LONG x, LONG y, LONG height, LONG compStartX
         ConvertPointToPhysical(rectR, rectB);
     }
 
-    _hasLastKnownCaretPos = TRUE;
-    _lastKnownCaretX = x;
-    _lastKnownCaretY = y;
-    _lastKnownCaretHeight = height > 0 ? height : DEFAULT_CARET_HEIGHT;
 
     if (_pIPCClient != nullptr && _pIPCClient->IsConnected())
     {
@@ -6622,7 +6695,7 @@ void CTextService::SendCaretPositionUpdate()
                 WIND_LOG_DEBUG(L"SendCaretPositionUpdate: 坐标越出编辑区，跳过本次位置更新\n");
                 return;
             }
-            if (_hasLastKnownCaretPos)
+            if (_CanReuseCaret())
             {
                 x = _lastKnownCaretX;
                 y = _lastKnownCaretY;
@@ -7460,43 +7533,19 @@ BOOL CTextService::ReplacePrecedingChars(int count, const std::wstring& text)
     _lastCompositionText.clear();
     _lastCaretPos = -1;
 
-    constexpr bool kTryTsfRangeReplace = true;
-    if (kTryTsfRangeReplace)
-    {
-        ITfDocumentMgr* pDocMgr = nullptr;
-        if (_pThreadMgr != nullptr && SUCCEEDED(_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr != nullptr)
-        {
-            ITfContext* pContext = nullptr;
-            HRESULT hr = pDocMgr->GetTop(&pContext);
-            pDocMgr->Release();
-
-            if (SUCCEEDED(hr) && pContext != nullptr)
-            {
-                CReplaceBackwardEditSession* pEditSession =
-                    new CReplaceBackwardEditSession(this, pContext, count, text);
-
-                HRESULT hrSession;
-                hr = pContext->RequestEditSession(_tfClientId, pEditSession,
-                                                  TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
-                BOOL success = pEditSession->GetSuccess();
-                pEditSession->Release();
-                pContext->Release();
-
-                // 同 CommitText：只信 GetSuccess()，不要求外层 hr/hrSession 也成功。
-                // 部分终端模拟器的 TSF 支持不完整，RequestEditSession 外层可能报告失败，
-                // 但 DoEditSession 里的 ShiftStart+SetText 其实已经原子替换成功；若仍
-                // 按 hr/hrSession 判失败去做 SendInput 退格+重打兜底，就会在已经替换
-                // 正确的文字上再删再打一遍，表现为"文字被复制"。
-                if (success)
-                {
-                    WIND_LOG_DEBUG_FMT(L"ReplacePrecedingChars: TSF range replace succeeded count=%d\n", count);
-                    return TRUE;
-                }
-                WIND_LOG_DEBUG_FMT(L"ReplacePrecedingChars: TSF failed (hr=0x%08X, hrSession=0x%08X), falling back to SendInput\n",
-                                   hr, hrSession);
-            }
-        }
-    }
+    const uint32_t epoch = DocumentEpoch();
+    std::shared_ptr<ITfContext> target(AcquireCommitContext(epoch),
+                                      [](ITfContext* p) { if (p) p->Release(); });
+    if (!target) return FALSE;
+    auto* session = new CReplaceBackwardEditSession(this, target.get(), count, text);
+    HRESULT hrSession = E_FAIL;
+    const HRESULT hr = target->RequestEditSession(
+        _tfClientId, session, TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
+    const bool wrote = session->GetSuccess() != FALSE;
+    session->Release();
+    if (wrote || (SUCCEEDED(hr) && hrSession == TF_S_ASYNC))
+        return TRUE;
+    if (!IsCommitTarget(epoch, target.get())) return FALSE;
 
     // 真实合成按键：count 次 Backspace + Unicode 注入 text。
     // 注入前须把每个键标记为"自生成"（MarkSyntheticKey），否则这些合成按键会被
@@ -7536,12 +7585,9 @@ BOOL CTextService::ReplacePrecedingChars(int count, const std::wstring& text)
         up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
         inputs.push_back(up);
     }
-    if (!inputs.empty())
-    {
-        SendInput((UINT)inputs.size(), inputs.data(), sizeof(INPUT));
-    }
-    WIND_LOG_DEBUG_FMT(L"ReplacePrecedingChars: SendInput fallback count=%d textLen=%zu\n", count, text.length());
-    return TRUE;
+    if (!IsCommitTarget(epoch, target.get())) return FALSE;
+    const UINT sent = SendInput((UINT)inputs.size(), inputs.data(), sizeof(INPUT));
+    return wind::input::BatchResult(sent, inputs.size()) == CommitResult::Complete;
 }
 
 // Commit text atomically: end composition + insert text in a single EditSession.
@@ -7595,8 +7641,9 @@ static void SetClipboardDwordFormat(const wchar_t* name, DWORD value)
         GlobalFree(h);
 }
 
-BOOL CTextService::_PasteTextViaClipboard(const std::wstring& text)
+BOOL CTextService::_PasteTextViaClipboard(const std::wstring& text, bool& partial)
 {
+    partial = false;
     const std::wstring crlf = wind::multiline::NormalizeToCrlf(text);
     const size_t newlines = (size_t)std::count(crlf.begin(), crlf.end(), L'\n');
 
@@ -7664,6 +7711,10 @@ BOOL CTextService::_PasteTextViaClipboard(const std::wstring& text)
         return FALSE;
     }
 
+    // OpenClipboard may have waited through a focus change.
+    if (GetWindowThreadProcessId(GetForegroundWindow(), nullptr) != GetCurrentThreadId())
+        return FALSE;
+
     // Ctrl↓ V↓ V↑ Ctrl↑ 一次注入，中间不被真实键鼠穿插；纯 VK、无 UNICODE 标志，宿主按快捷键处理。
     // 两个键都是凭空造的，down / up 都不该进本输入法的按键逻辑 ⇒ MarkSyntheticKey（各压 down、up
     // 两条，见 SkipKeyTable.h），而不是 _ReplayKeyToHost 那种只压 down 的：注入的 Ctrl keyup 若走
@@ -7697,12 +7748,13 @@ BOOL CTextService::_PasteTextViaClipboard(const std::wstring& text)
         // 已注入了一部分，再插入原文会重复出字，不补；但 Ctrl↓ 已发出，补一个 Ctrl↑ 免得宿主里 Ctrl 卡住。
         // 不另压 skip 条目：上面 MarkSyntheticKey 给 Ctrl↑ 压的那条因第 4 个事件没发出而仍在表里，正好对应它。
         const UINT upSent = SendInput(1, &inputs[3], sizeof(INPUT));
+        partial = true;
         WIND_LOG_WARN_FMT(L"MultilinePaste: SendInput sent %u of 4, ctrl-up resent=%u, len=%zu\n", sent, upSent,
                           text.length());
     }
     WIND_LOG_DEBUG_FMT(L"MultilinePaste: clipboard set + Ctrl+V injected, len=%zu, newlines=%zu, sent=%u\n",
                        crlf.length(), newlines, sent);
-    return TRUE;
+    return wind::input::BatchResult(sent, 4) == CommitResult::Complete;
 }
 
 BOOL CTextService::CommitText(const std::wstring& text, BOOL nonKeyContext, BOOL replacingHeld,
@@ -7756,9 +7808,6 @@ BOOL CTextService::CommitText(const std::wstring& text, BOOL nonKeyContext, BOOL
                            full.length(), newlineCount, (int)nonKeyContext, (int)replacingHeld, (int)paste);
     }
 
-    LARGE_INTEGER startTime, endTime, freq;
-    QueryPerformanceCounter(&startTime);
-    QueryPerformanceFrequency(&freq);
 
     // Clear composition text cache
     _lastCompositionText.clear();
@@ -7775,29 +7824,18 @@ BOOL CTextService::CommitText(const std::wstring& text, BOOL nonKeyContext, BOOL
         return TRUE;
     }
 
-    // Need a document manager to request edit session
-    ITfDocumentMgr* pDocMgr = nullptr;
-    if (_pThreadMgr == nullptr || FAILED(_pThreadMgr->GetFocus(&pDocMgr)) || pDocMgr == nullptr)
+    const uint32_t epoch = DocumentEpoch();
+    std::shared_ptr<ITfContext> target(AcquireCommitContext(epoch),
+                                      [](ITfContext* p) { if (p) p->Release(); });
+    if (!target)
     {
-        WIND_LOG_DEBUG(L"CommitText: Can't get DocMgr, falling back\n");
-        if (pCompToEnd != nullptr) pCompToEnd->Release();
-        _DisarmRecover(L"commit fallback");
-        goto fallback;
+        if (pCompToEnd) pCompToEnd->Release();
+        _DisarmRecover(L"commit target unavailable");
+        return FALSE;
     }
-
+    const bool hadComposition = pCompToEnd != nullptr;
+    ITfContext* pContext = target.get();
     {
-        ITfContext* pContext = nullptr;
-        HRESULT hr = pDocMgr->GetTop(&pContext);
-        pDocMgr->Release();
-
-        if (FAILED(hr) || pContext == nullptr)
-        {
-            WIND_LOG_DEBUG(L"CommitText: Can't get Context, falling back\n");
-            if (pCompToEnd != nullptr) pCompToEnd->Release();
-            _DisarmRecover(L"commit fallback");
-            goto fallback;
-        }
-
         // 恢复中且宿主是 Chromium：残留先在单独一把锁里删掉，上屏会话再插入。删和插混在同一把锁里，
         // 受控输入框上屏文字照样重复一份（实测）；分两把锁时页面先收到删除、再收到一次 insertText。
         // 非按键上下文不能发同步会话，改发异步，TSF 按请求顺序执行，仍排在上屏会话之前。
@@ -7818,130 +7856,38 @@ BOOL CTextService::CommitText(const std::wstring& text, BOOL nonKeyContext, BOOL
         if (recoverDropped)
             pEditSession->SetRecoverDropped();
 
-        if (nonKeyContext)
+        // A completed DoEditSession is authoritative, even when the outer
+        // request reports a failure. Retry only a refused lock, never a run.
+        auto request = [&](DWORD flags) {
+            HRESULT session = E_FAIL;
+            HRESULT hr = pContext->RequestEditSession(
+                _tfClientId, pEditSession, flags | TF_ES_READWRITE, &session);
+            return pEditSession->Result(hr, session);
+        };
+        auto result = request(nonKeyContext ? TF_ES_ASYNCDONTCARE : TF_ES_SYNC);
+        if (!nonKeyContext && !pEditSession->WasExecuted() && result == CommitResult::Failed
+            && IsCommitTarget(epoch, pContext))
         {
-            // 非按键上下文（裸 WM_TIMER 回调 / 窗口消息回调 / COM 回调）。MSDN 限定
-            // TF_ES_SYNC 只在处理按键时合法，Word 严格照此校验，会拒发同步会话
-            // （hrSession=TS_E_SYNCHRONOUS 0x80040208），DoEditSession 根本不执行 →
-            // pCompToEnd 被当孤儿 Release（Word 默认把组合里已显示的内容 finalize 落进
-            // 文档）→ 旧逻辑再见 GetSuccess()==FALSE 就走 SendInput 兜底又打一遍。
-            // 两条已实锤的受害路径：
-            //   · 智能符号 HoldComposition 超时收口 → "符号 500ms 后重复上屏"
-            //     （d5d5815 只治了"谎报失败"，治不了这里的"真拒绝同步"）
-            //   · 鼠标点候选（WM_COMMIT_TEXT）→ Word 里打 sfge 点候选得到 "Sfge杜甫"：
-            //     组合里的原码被 Word finalize 成正文（还吃了 autocorrect 首字母大写），
-            //     正文"杜甫"再由 SendInput 追加在后面。
-            //
-            // 改用异步会话：交给 TSF 在能拿到锁时原地 SetText+EndComposition 落定即可，
-            // 绝不 SendInput。TF_ES_ASYNCDONTCARE 在能立即给锁的宿主（如 Tabby）会同步
-            // 执行、行为不变；Word 则延后到可授予锁时执行。异步下 pEditSession 由 TSF
-            // 保活至 DoEditSession 运行，pCompToEnd 随之正确收尾。
-            //
-            // 两条路的组合区内容不同，但都由 DoEditSession 的 SetText(full) 统一覆盖：
-            // 超时收口时组合里已经是最终文字（覆盖=原样重写）；鼠标上屏时组合里还是
-            // 原码（覆盖=换成上屏文字）。后者在拿到锁之前，用户会多看到原码若干毫秒。
-            HRESULT hrSession = S_OK;
-            hr = pContext->RequestEditSession(_tfClientId, pEditSession,
-                                              TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
-            pEditSession->Release();
-            pContext->Release();
-
-            if (SUCCEEDED(hr))
-            {
-                if (pAsyncDeferred != nullptr) *pAsyncDeferred = TRUE;
-                WIND_LOG_DEBUG_FMT(L"CommitText(async): commit requested, hrSession=0x%08X\n", hrSession);
-                return TRUE;
-            }
-            // 极少数：异步请求本身就被拒（组合已随会话析构释放）。落到 SendInput 末路兜底。
-            WIND_LOG_DEBUG_FMT(L"CommitText(async): request rejected hr=0x%08X, falling back to SendInput\n", hr);
+            result = request(TF_ES_ASYNCDONTCARE);
         }
-        else
+        const bool stale = pEditSession->Stale();
+        pEditSession->Release();
+        if (result == CommitResult::Queued)
         {
-            HRESULT hrSession;
-            hr = pContext->RequestEditSession(_tfClientId, pEditSession, TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
-            BOOL success = pEditSession->GetSuccess();
-
-            QueryPerformanceCounter(&endTime);
-            int durationMs = (int)((endTime.QuadPart - startTime.QuadPart) * 1000 / freq.QuadPart);
-
-            // 只信 DoEditSession 内部的 GetSuccess()——它只在 SetText/EndComposition 真正
-            // 执行完毕后才置 TRUE，是文档是否已被修改的唯一可信信号。外层 hr/hrSession 在
-            // 部分宿主里会出现"编辑其实已经执行、但外层返回码不达标"的情况；若仍要求三者
-            // 同时成功，会误判为失败并接着走 SendInput 兜底，在已经正确写入的文字后面再打
-            // 一遍。（Word 在非按键上下文"真拒绝同步"另见上面 nonKeyContext 分支。）
-            if (success)
-            {
-                pEditSession->Release();
-                pContext->Release();
-                WIND_LOG_DEBUG_FMT(L"CommitText: TSF atomic commit succeeded, duration=%dms\n", durationMs);
-                return TRUE;
-            }
-
-            // ★ 同步会话失败且组合还活着 = 宿主拒发了锁，DoEditSession 一次都没跑。
-            //
-            // 此时**绝不能**沿用 SendInput 兜底：Release 会把组合变成孤儿，而宿主普遍
-            // 把孤儿组合区 finalize 成正文（Word 实测如此，其余宿主同样 —— 2026-09-02
-            // 临时改代码跳过同步请求，在 Word / 记事本 / EverEdit 上逐个验过）：
-            // 组合里此刻显示的正是**原始编码**，
-            // 于是编码落进文档，SendInput 再把正文追加在后面：打 fffb + 空格得到
-            // "fffb土地"。这正是 37d79d88 在非按键上下文修掉的那条腿，按键上下文这条
-            // 一直漏着：MSDN 对 TF_ES_SYNC 的措辞是"can be expected to succeed"，是期待
-            // 不是保证，宿主忙时照样拒 —— 故表现为偶发。
-            //
-            // 改为退到异步会话，交给 TSF 在能授予锁时原地 SetText + EndComposition 落定，
-            // 与 nonKeyContext 分支同构。pEditSession 由 TSF 保活至 DoEditSession 运行，
-            // 组合随之正确收尾。代价是用户可能多看到原码若干毫秒——比文档里多一串编码轻。
-            //
-            // 判据是「会话跑过没有」，**不是**「组合还在不在」。
-            //   没跑过（宿主拒发锁）⇒ 退异步，让 TSF 在能授予锁时原地落定；
-            //   跑过但没写成       ⇒ 再请求一次只会重复出字，按原样走 SendInput 兜底。
-            //
-            // ⚠️ 曾用 HasPendingComposition() 当这个判据，对**无 composition 的提交**是错的：
-            // 空缓冲直接上屏符号 / 鼠标上屏时 _pComposition 从一开始就是 nullptr，它恒为
-            // FALSE ⇒ 同步被拒也被当成"已执行过"，跳过异步重试直接落 SendInput。而 Tk 一类
-            // 非 TSF-aware 宿主上 SendInput 恰是最坏的一条路（B-9）。见 WasExecuted()。
-            if (!pEditSession->WasExecuted())
-            {
-                HRESULT hrAsyncSession = S_OK;
-                HRESULT hrAsyncReq = pContext->RequestEditSession(
-                    _tfClientId, pEditSession, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrAsyncSession);
-                pEditSession->Release();
-                pContext->Release();
-
-                if (SUCCEEDED(hrAsyncReq))
-                {
-                    if (pAsyncDeferred != nullptr) *pAsyncDeferred = TRUE;
-                    WIND_LOG_WARN_FMT(L"CommitText: sync rejected (hr=0x%08X, hrSession=0x%08X), retried async hrSession=0x%08X, duration=%dms\n",
-                                      hr, hrSession, hrAsyncSession, durationMs);
-                    return TRUE;
-                }
-
-                // 同步与异步都被拒：context 已不可用，组合只能孤儿释放，编码泄漏无从避免。
-                // 落 SendInput 至少保证文字不丢。这条真出现的话是宿主侧的硬故障，值得单独查。
-                WIND_LOG_ERROR_FMT(L"CommitText: sync AND async both rejected (sync hrSession=0x%08X, async hr=0x%08X) - composition will leak\n",
-                                   hrSession, hrAsyncReq);
-            }
-            else
-            {
-                pEditSession->Release();
-                pContext->Release();
-                // 会话跑过了但没写成（组合已收尾 / SetText 与 InsertTextAtSelection 双双失败）。
-                // 重试无意义，落 SendInput 保证不丢字。
-                WIND_LOG_WARN_FMT(L"CommitText: TSF method failed (hr=0x%08X, hrSession=0x%08X), session executed but commit failed, falling back to SendInput, duration=%dms\n",
-                             hr, hrSession, durationMs);
-            }
+            if (pAsyncDeferred) *pAsyncDeferred = TRUE;
+            return TRUE;
         }
-    }
-
-fallback:
-    // 兜底：用 SendInput 注入（与 InsertText 的兜底路径一致）
-    if (full.empty())
-    {
-        return TRUE;
+        if (result == CommitResult::Complete)
+            return TRUE;
+        if (!wind::input::ShouldRetry(!stale && IsCommitTarget(epoch, pContext),
+                                      hadComposition, result) || full.empty())
+        {
+            WIND_LOG_WARN(L"CommitText: stale, rejected or partial edit, no replay\n");
+            return FALSE;
+        }
     }
 
     WIND_LOG_WARN_FMT(L"CommitText: Using SendInput fallback for textLen=%zu\n", full.length());
-
     std::vector<INPUT> inputs;
     inputs.reserve(full.length() * 2);
 
@@ -7966,13 +7912,14 @@ fallback:
         inputs.push_back(inputUp);
     }
 
+    if (!IsCommitTarget(epoch, pContext)) return FALSE;
     UINT sent = SendInput((UINT)inputs.size(), inputs.data(), sizeof(INPUT));
     if (sent != inputs.size())
     {
         WIND_LOG_WARN_FMT(L"CommitText: SendInput sent %u of %u inputs\n", sent, (UINT)inputs.size());
     }
 
-    return TRUE;
+    return wind::input::BatchResult(sent, inputs.size()) == CommitResult::Complete;
 }
 
 // FOCUS_LOST_REASON_* 的日志名。日志文案与协议值共用一处，避免两边各写一份而说反
@@ -8001,6 +7948,7 @@ void CTextService::CleanupInputStateForDocChange(ITfDocumentMgr* pDocMgrHint, ui
                        FocusLostReasonName(reason), pDocMgrHint, _focusLostSent ? 1 : 0, sendFocusLost ? 1 : 0);
 
     // 换了文档：残留属于旧文档，不能拿新文档的光标去核对删除。
+    InvalidateCommitTarget();
     _DisarmRecover(L"doc change");
 
     // 先结束 composition 再发 focus_lost：EndComposition 会清空 composition 范围的文本，
@@ -8064,6 +8012,19 @@ void CTextService::_ReportEditContextLost()
 // so that HasActiveComposition() returns FALSE and new compositions can start.
 void CTextService::EndComposition(ITfDocumentMgr* pDocMgrHint, BOOL nonKeyContext)
 {
+    std::wstring outgoingPrefix;
+    if (pDocMgrHint)
+    {
+        // The caller already moved to a different field. Close only the
+        // composition we own under the previous document's edit cookie.
+        CancelDeferredComposition();
+        outgoingPrefix.swap(_pendingCommitPrefix);
+        if (_hHoldTimer)
+        {
+            outgoingPrefix += _heldCompositionText;
+            CancelHoldTimer();
+        }
+    }
     // direct_commit 顶码：失焦/强制收口前，先把待重开的余码组合落定，语义与下方
     // HoldComposition flush 一致——收口时不能让余码组合悬空未开。
     StartDeferredCompositionIfPending();
@@ -8153,7 +8114,7 @@ void CTextService::EndComposition(ITfDocumentMgr* pDocMgrHint, BOOL nonKeyContex
     }
 
     // Create edit session with ownership transfer of pCompToEnd
-    CEndCompositionEditSession* pEditSession = new CEndCompositionEditSession(this, pCompToEnd);
+    CEndCompositionEditSession* pEditSession = new CEndCompositionEditSession(this, pCompToEnd, std::move(outgoingPrefix));
 
     HRESULT hrSession;
     // Use TF_ES_ASYNCDONTCARE for non-blocking operation
@@ -8542,7 +8503,7 @@ void CTextService::OnHoldTimerExpired(BOOL nonKeyContext)
     // 判据原样透传给 CommitText：WM_TIMER 回调、以及经 EndComposition 从窗口消息/COM
     // 回调进来的 Flush 都走异步会话收口（不走 SendInput 兜底，见 CommitText 内注释）；
     // 按键上下文里的 Flush 保持同步，以确保收口先于后续透传字符。
-    CommitText(textToCommit, nonKeyContext);
+    if (!CommitText(textToCommit, nonKeyContext)) return;
     // 待定符号落定 = 文档里多了这个符号：seqChar 跟上（否则「hello，」之后的汉字前会被误补空格）。
     if (_pKeyEventSink != nullptr)
         _pKeyEventSink->NoteCommittedSeqChar(textToCommit);

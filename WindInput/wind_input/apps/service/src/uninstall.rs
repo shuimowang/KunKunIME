@@ -41,6 +41,8 @@ fn dispatch(args: &[String]) -> Result<()> {
         let info = match rpc("system.info", json!({})) {
             Ok(info) => info,
             Err(RpcFailure::Offline) => return Ok(()),
+            // A different installation's service must be left alone.
+            Err(RpcFailure::Remote(e)) if e.is::<wind_rpc::client::OtherInstallation>() => return Ok(()),
             Err(RpcFailure::Remote(e)) => return Err(e),
         };
         // An older registered installation may own the singleton while a portable copy is removed.

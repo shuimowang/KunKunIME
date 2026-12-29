@@ -28,6 +28,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SIMPLIFIED_CHINESE: u16 = 0x0804;
 const APP_CONTAINER_ACL: &str = "*S-1-15-2-1:(RX)";
 mod associations;
+mod components;
 mod uninstall;
 pub(crate) use uninstall::ensure_uninstall_entry;
 
@@ -43,6 +44,12 @@ pub fn run(args: &[String]) -> i32 {
         }
         [command] if command == "unregister-machine" => {
             Deployment::discover().and_then(|dev| dev.unregister_machine())
+        }
+        [command, format] if command == "component-status" && format == "--json" => {
+            Deployment::discover().and_then(|dev| {
+                println!("{}", dev.component_status()?);
+                Ok(())
+            })
         }
         [command, format] if command == "uninstall-status" && format == "--json" => {
             Deployment::discover().and_then(|dev| {
@@ -66,7 +73,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         _ => {
             eprintln!(
-                "用法: KunKunIME.exe system register-ime [enable | status --json | default-status --json | set-default --json | reset-default --json | uninstall-status --json | unregister-user | unregister-machine | unregister-associations]"
+                "用法: KunKunIME.exe system register-ime [enable | status --json | component-status --json | default-status --json | set-default --json | reset-default --json | uninstall-status --json | unregister-user | unregister-machine | unregister-associations]"
             );
             return 2;
         }

@@ -36,12 +36,15 @@ pub enum Reply {
         Option<RegistrationStatus>,
     ),
     Submitted(RegistrationResult),
+    Components(Result<ComponentStatus, String>),
 }
 
 #[derive(Clone)]
 pub struct Registration {
     busy: Signal<bool>,
     complete: Signal<Option<bool>>,
+    component_note: Signal<String>,
+    component_repair: Signal<bool>,
     default: Signal<Result<Option<DefaultStatus>, String>>,
     tx: Rc<RefCell<Option<Sender<Reply>>>>,
 }
@@ -51,6 +54,8 @@ impl Registration {
         Self {
             busy: signal(false),
             complete: signal(None),
+            component_note: signal("核对 Windows 注册的 64 位和 32 位输入组件。".to_owned()),
+            component_repair: signal(false),
             default: signal(Ok(None)),
             tx: Rc::new(RefCell::new(None)),
         }
@@ -147,6 +152,21 @@ impl Registration {
                     }
                 }
             }
+            Reply::Components(result) => {
+                match result {
+                    Ok(status) => {
+                        self.component_repair.set(status.repair);
+                        self.component_note.set(status.message);
+                        self.refresh();
+                        None
+                    }
+                    Err(message) => {
+                        // Keep the explicit retry available after declining UAC.
+                        self.component_note.set(message.clone());
+                        Some(Err(message))
+                    }
+                }
+            }
             Reply::Submitted(result) => {
                 if result.is_ok() {
                     self.complete.set(Some(true));
@@ -215,6 +235,44 @@ impl Registration {
             .child(buttons)
     }
 
+    /// The About page remains reachable when registration is complete but
+    /// the installed binaries are stale. Only an explicit second click may elevate.
+    pub fn component_row(&self) -> Element {
+        let state = self.clone();
+        let busy = self.busy;
+        let repair = self.component_repair;
+        let action = Element::button(repair.map(|needed| {
+            if *needed { "修复组件…" } else { "检查组件" }.to_owned()
+        }))
+        .small()
+        .outline_soft()
+        .enabled_when(move || !busy.get())
+        .on_click(move |ctx| {
+            if busy.get() || crate::rpc::is_mock() {
+                return;
+            }
+            let Some(tx) = state.tx.borrow().clone() else {
+                return;
+            };
+            let requested = repair.get();
+            busy.set(true);
+            state.component_note.set(if requested {
+                "正在核对并修复系统组件…".to_owned()
+            } else {
+                "正在核对 64 位和 32 位组件…".to_owned()
+            });
+            if let Err(error) = std::thread::Builder::new().spawn(move || {
+                let _ = tx.send(Reply::Components(check_components(requested)));
+            }) {
+                busy.set(false);
+                let message = format!("无法开始检查系统组件。{error}");
+                state.component_note.set(message.clone());
+                ctx.toast_err(message);
+            }
+        });
+        crate::widgets::setting_row_desc_signal("系统组件", self.component_note, action)
+    }
+
     pub fn button(&self) -> Element {
         let state = self.clone();
         let busy = self.busy;
@@ -242,6 +300,36 @@ impl Registration {
                 }
             })
     }
+}
+
+#[derive(Deserialize)]
+pub struct ComponentStatus {
+    repair: bool,
+    message: String,
+}
+
+fn check_components(repair: bool) -> Result<ComponentStatus, String> {
+    let exe = crate::mode::core_exe().ok_or("无法定位当前困困输入法程序。")?;
+    let inspect = || -> Result<ComponentStatus, String> {
+        let out = run_core(&exe, &["component-status", "--json"])
+            .map_err(|e| format!("无法检查系统组件。{e}"))?;
+        if !out.status.success() {
+            return Err(format!("检查系统组件失败。{}", failure_detail(&out)));
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("无法读取组件状态。{e}"))
+    };
+    let status = inspect()?;
+    if !repair || !status.repair {
+        return Ok(status);
+    }
+    // Re-check on every attempt, so a change of installation between the two
+    // clicks cannot cause an unsolicited registration or a new default input method.
+    register_machine(&exe).map_err(|e| format!("{e}可稍后在这里重试。"))?;
+    let mut checked = inspect()?;
+    if !checked.repair && query_status(&exe)?.registered {
+        checked.message = "组件已修复。已打开的应用可能需要重新打开才能加载新组件。".into();
+    }
+    Ok(checked)
 }
 
 fn register_and_enable() -> RegistrationResult {
@@ -438,6 +526,27 @@ mod tests {
         assert_eq!(reg.default.get().unwrap().unwrap().mode, DefaultMode::Auto);
         assert!(visible(&tree, 0) && !visible(&tree, 1));
         unsafe { std::env::remove_var("WIND_RPC_MOCK") };
+    }
+
+    #[test]
+    fn windows_default_ime_components_retry_survives_uac_cancellation() {
+        let state = Registration::new();
+        state.complete.set(Some(true));
+        assert!(!state.component_repair.get());
+        state.on_reply(Reply::Components(Ok(ComponentStatus {
+            repair: true,
+            message: "32 位未注册".into(),
+        })));
+        assert!(state.component_repair.get());
+        assert!(state.on_reply(Reply::Components(Err("已取消管理员授权".into()))).unwrap().is_err());
+        assert!(!state.busy.get() && state.component_repair.get());
+        assert_eq!(state.complete.get(), Some(true));
+        state.on_reply(Reply::Components(Ok(ComponentStatus {
+            repair: false,
+            message: "组件一致".into(),
+        })));
+        assert!(!state.component_repair.get());
+        assert_eq!(state.component_note.get(), "组件一致");
     }
 
     #[test]

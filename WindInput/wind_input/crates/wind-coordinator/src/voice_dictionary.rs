@@ -10,7 +10,7 @@ use wind_reverse::ReverseLookup;
 
 use crate::Coordinator;
 
-const MAX_BYTES: usize = 64 * 1024;
+use wind_cmdbar::voice_capture::{MAX_TEXT_BYTES, TEXT_TOO_LONG};
 const MAX_NAME_CHARS: usize = 32;
 const MAX_CORRECTIONS: usize = 64;
 const MAX_CHOICES: usize = 8;
@@ -22,6 +22,44 @@ pub struct VoiceCorrection {
     pub start: usize,
     pub end: usize,
     pub alternatives: Vec<String>,
+}
+
+/// Keep successful suggestions when an unrelated dictionary cannot be read.
+/// Return names, never the transcript, parser messages or filesystem paths.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceSuggestions {
+    pub corrections: Vec<VoiceCorrection>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_libraries: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+impl VoiceSuggestions {
+    fn finish(corrections: Vec<VoiceCorrection>, skipped_libraries: Vec<String>) -> Self {
+        let warning = (!skipped_libraries.is_empty()).then(|| {
+            let names = skipped_libraries
+                .iter()
+                .take(3)
+                .map(|name| format!("「{name}」"))
+                .collect::<Vec<_>>()
+                .join("、");
+            if skipped_libraries.len() > 3 {
+                format!(
+                    "已跳过无法读取的词库 {names} 等共 {} 个。",
+                    skipped_libraries.len()
+                )
+            } else {
+                format!("已跳过无法读取的词库 {names}。")
+            }
+        });
+        Self {
+            corrections,
+            skipped_libraries,
+            warning,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -215,29 +253,41 @@ impl<'a> Lexicon<'a> {
 }
 
 impl Coordinator {
-    pub fn voice_suggestions(&self, text: &str) -> anyhow::Result<Vec<VoiceCorrection>> {
-        anyhow::ensure!(text.len() <= MAX_BYTES, "听写文本超过 64 KiB");
+    pub fn voice_suggestions(&self, text: &str) -> anyhow::Result<VoiceSuggestions> {
+        anyhow::ensure!(text.len() <= MAX_TEXT_BYTES, "{TEXT_TOO_LONG}");
         let Some(store) = &self.store else {
-            return Ok(Vec::new());
+            return Ok(VoiceSuggestions::default());
         };
+        // Selection must be readable before consulting any private library.
         let selected = store.voice_dictionary_selection()?;
         if (!selected.main && selected.libraries.is_empty()) || !text.chars().any(is_han) {
-            return Ok(Vec::new());
+            return Ok(VoiceSuggestions::default());
         }
         let reverse = self.reverse.read().unwrap_or_else(|e| e.into_inner());
         let mut lexicon = Lexicon::new(&reverse, text);
-        if selected.main {
-            store.for_each_user_word("pinyin", "", &mut |word| {
-                lexicon.insert(word.code, word.boundary, word.text, word.weight);
-                true
-            })?;
+        let mut skipped = Vec::new();
+        if selected.main
+            && store
+                .for_each_user_word("pinyin", "", &mut |word| {
+                    lexicon.insert(word.code, word.boundary, word.text, word.weight);
+                    true
+                })
+                .is_err()
+        {
+            // A failed iterator might already have emitted some entries.
+            lexicon = Lexicon::new(&reverse, text);
+            skipped.push("主词库".to_owned());
         }
         for library in selected.libraries {
-            for word in store.user_dict_entries("pinyin", &library)? {
+            let Ok(words) = store.user_dict_entries("pinyin", &library) else {
+                skipped.push(library);
+                continue;
+            };
+            for word in words {
                 lexicon.insert(&word.code, word.boundary, &word.text, word.weight);
             }
         }
-        Ok(lexicon.find(text))
+        Ok(VoiceSuggestions::finish(lexicon.find(text), skipped))
     }
 }
 
@@ -327,8 +377,22 @@ mod tests {
             store
                 .add_user_dict_entry("pinyin", "小说", "shen yan", "沈彦", 0, Some(3))
                 .unwrap();
-            let test = || core.voice_suggestions("沈燕来了").unwrap();
+            let test = || core.voice_suggestions("沈燕来了").unwrap().corrections;
             assert_eq!(test()[0].alternatives, ["沈砚", "沈彦"]);
+            store.create_user_dict("pinyin", "异常库").unwrap();
+            let path = wind_store::user_dicts::lib_path(store.user_text_dir(), "pinyin", "异常库");
+            std::fs::write(path, [0xff, 0xfe]).unwrap();
+            let partial = core.voice_suggestions("沈燕来了").unwrap();
+            assert_eq!(partial.corrections[0].alternatives, ["沈砚", "沈彦"]);
+            assert_eq!(partial.skipped_libraries, ["异常库"]);
+            assert!(partial.warning.as_ref().unwrap().contains("异常库"));
+            let wire = serde_json::to_value(&partial).unwrap();
+            assert_eq!(wire["skippedLibraries"][0], "异常库");
+            store
+                .set_voice_dictionary_enabled(Some("异常库"), false)
+                .unwrap();
+            let healthy = core.voice_suggestions("沈燕来了").unwrap();
+            assert!(healthy.warning.is_none() && healthy.skipped_libraries.is_empty());
             store.set_voice_dictionary_enabled(None, false).unwrap();
             assert_eq!(test()[0].alternatives, ["沈彦"]);
             store

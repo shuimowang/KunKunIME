@@ -147,6 +147,258 @@ fn check_phrase_presets(config: &Config, data: &Path, fixture: &Path) {
     }
 }
 
+// Each coordinator has its own store in the existing child process's portable directory.
+fn check_learning_boundaries(config: &Config, data: &Path, fixture: &Path) {
+    use std::sync::Arc;
+    use wind_keys::keymap::{VK_BACK, VK_ESCAPE, VK_NUMPAD0, VK_RETURN};
+    use wind_store::Store;
+
+    let type_code = |c: &Coordinator, code: &str| {
+        tap(c, VK_ESCAPE);
+        for letter in code.bytes() {
+            tap(c, u32::from(letter.to_ascii_uppercase()));
+        }
+        c.debug_page_texts()
+    };
+    let choose_prefix = |c: &Coordinator, code: &str, word: &str, tail: &str| {
+        let page = type_code(c, code);
+        let pos = page
+            .iter()
+            .position(|s| s == word)
+            .unwrap_or_else(|| panic!("{code}: missing {word} on {page:?}"));
+        assert!(matches!(
+            tap(c, u32::from(b'1') + pos as u32),
+            KeyAction::UpdateComposition { text, .. } if text.starts_with(word)
+        ));
+        assert_eq!(c.debug_input_buffer(), tail);
+    };
+    let history = |c: &Coordinator| {
+        let ctx = c
+            .web_data_rpc("dict.addWordContext", &serde_json::json!({}))
+            .unwrap();
+        ctx["recentText"].as_str().unwrap().to_owned()
+    };
+
+    {
+        let store = Arc::new(Store::open(fixture.join("commit-boundaries.redb")).unwrap());
+        let c = Coordinator::new_headless_with_store(config.clone(), Some(data), store.clone());
+        c.debug_capture_stat_events();
+
+        for undo in [VK_ESCAPE, VK_BACK] {
+            choose_prefix(&c, "wenxue", "稳", "xue");
+            tap(&c, undo);
+            if undo == VK_BACK {
+                assert_eq!(c.debug_input_buffer(), "wenxue");
+                tap(&c, VK_ESCAPE);
+            }
+            assert!(c.debug_input_buffer().is_empty());
+            assert!(
+                history(&c).is_empty(),
+                "uncommitted selection leaked to recent text"
+            );
+            assert!(c.debug_take_stat_events().is_empty());
+            assert_eq!(store.list_freq_paged("pinyin", "", 0, 1).unwrap().1, 0);
+            assert_eq!(store.count_temp_words("pinyin").unwrap(), 0);
+        }
+
+        choose_prefix(&c, "wenxue", "稳", "xue");
+        select(&c, "", "血", "稳血");
+        tap(&c, VK_ESCAPE);
+        assert_eq!(history(&c), "稳血");
+        let events = c.debug_take_stat_events();
+        assert_eq!(
+            events.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
+            ["稳", "血"]
+        );
+        for (code, word) in [("wen", "稳"), ("xue", "血")] {
+            assert_eq!(
+                store.get_freq("pinyin", code, word).unwrap().unwrap().count,
+                1
+            );
+        }
+        assert_eq!(
+            store.get_temp_word("pinyin", "wenxue", "稳血").unwrap(),
+            Some(1)
+        );
+
+        // The clock is a dynamic command. Select its actual value rather than
+        // calculating it again, which would make the test race a minute change.
+        choose_prefix(&c, "nitime", "你", "time");
+        let page = c.debug_page_texts();
+        let clock = page
+            .iter()
+            .find(|s| chrono::NaiveTime::parse_from_str(s, "%H:%M").is_ok())
+            .unwrap_or_else(|| panic!("time: no HH:mm candidate on {page:?}"));
+        let n = store.count_temp_words("pinyin").unwrap();
+        select(&c, "", clock, &format!("你{clock}"));
+        tap(&c, VK_ESCAPE);
+        assert_eq!(store.count_temp_words("pinyin").unwrap(), n);
+
+        choose_prefix(&c, "wenxue", "稳", "xue");
+        assert!(matches!(
+            tap(&c, VK_RETURN),
+            KeyAction::InsertText { text, .. } if text == "稳xue"
+        ));
+        let recent = history(&c);
+        assert!(
+            recent.ends_with("稳xue") && !recent.ends_with("稳稳xue"),
+            "{recent}"
+        );
+
+        // A direct numeric keypad key finishes the selection and appends the
+        // digit. Counting only the prefix would suppress the fallback statistic.
+        c.debug_capture_stat_events();
+        choose_prefix(&c, "wenxue", "稳", "xue");
+        let head = c.debug_page_texts()[0].clone();
+        assert!(matches!(
+            tap(&c, VK_NUMPAD0 + 1),
+            KeyAction::InsertText { text, .. } if text == format!("稳{head}1")
+        ));
+        let events = c.debug_take_stat_events();
+        assert_eq!(
+            events.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
+            ["稳", head.as_str(), "1"]
+        );
+    }
+
+    {
+        let mut cfg = config.clone();
+        cfg.input.alt_commit = "pinyin_plain".into();
+        cfg.keys.select_char_keys = vec!["comma_period".into()];
+        cfg.keys
+            .key_actions
+            .insert("semicolon".into(), "mix:quick_mix".into());
+        cfg.schema.mix_modes[0].members = vec!["pinyin".into()];
+        cfg.schema.mix_modes[0].free_input = wind_config::config::FreeInputMode::Off;
+        cfg.schema.pinyin.frequency.enabled = false;
+        cfg.schema.pinyin.frequency.record_always = true;
+        cfg.schema.pinyin.auto_learn.enabled = false;
+        cfg.schema.pinyin.auto_learn.promote_count = 2;
+        let store = Arc::new(Store::open(fixture.join("record-only.redb")).unwrap());
+        // Simulate a word learned once before learning was switched off.
+        assert_eq!(
+            store
+                .learn_temp_word("pinyin", "wenxue", "稳血", 200, 0b1001)
+                .unwrap(),
+            1
+        );
+        let c = Coordinator::new_headless_with_store(cfg, Some(data), store.clone());
+        let before = type_code(&c, "bus");
+        assert_eq!(before.first().map(String::as_str), Some("不是"));
+        select(&c, "", "bus", "bus");
+        assert_eq!(
+            store
+                .get_freq("pinyin", "bus", "bus")
+                .unwrap()
+                .unwrap()
+                .count,
+            1
+        );
+        assert_eq!(
+            type_code(&c, "bus"),
+            before,
+            "record-only mode changed the order"
+        );
+        tap(&c, VK_ESCAPE);
+        select(&c, "wenxue", "稳血", "稳血");
+        tap(&c, VK_ESCAPE);
+        assert_eq!(
+            store.get_temp_word("pinyin", "wenxue", "稳血").unwrap(),
+            Some(1)
+        );
+        assert!(
+            store
+                .get_user_words("pinyin", "wenxue")
+                .unwrap()
+                .iter()
+                .all(|w| w.text != "稳血")
+        );
+        // Picking a character, or its spelling, must not lose the last piece
+        // just because the prefix already emitted an explicit statistic.
+        for spell in [false, true] {
+            c.debug_capture_stat_events();
+            choose_prefix(&c, "wenxue", "稳", "xue");
+            let head = c.debug_page_texts()[0].clone();
+            let (event, suffix) = if spell {
+                (key(0x31, wind_ipc::protocol::MOD_ALT), "xue".to_owned())
+            } else {
+                (key(wind_keys::keymap::VK_COMMA, 0), head)
+            };
+            let act = c.handle_key_event(&event);
+            c.handle_key_event(&KeyEventData {
+                event_type: EVENT_KEY_UP,
+                ..event
+            });
+            assert!(
+                matches!(act, KeyAction::InsertText { ref text, .. } if text == &format!("稳{suffix}")),
+                "{act:?}"
+            );
+            let events = c.debug_take_stat_events();
+            assert_eq!(
+                events.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
+                ["稳", suffix.as_str()]
+            );
+        }
+
+        c.debug_capture_stat_events();
+        tap(&c, wind_keys::keymap::VK_SEMICOLON);
+        assert_eq!(c.debug_active_mode(), Some("mix"));
+        for ch in b"WENXUE" {
+            tap(&c, u32::from(*ch));
+        }
+        let page = c.debug_page_texts();
+        let index = page
+            .iter()
+            .position(|word| word == "稳")
+            .unwrap_or_else(|| panic!("missing 稳 on {page:?}"));
+        assert!(matches!(
+            tap(&c, u32::from(b'1') + index as u32),
+            KeyAction::UpdateComposition { .. }
+        ));
+        assert!(c.debug_take_stat_events().is_empty());
+        assert!(
+            matches!(tap(&c, VK_RETURN), KeyAction::InsertText { text, .. } if text == "稳xue")
+        );
+        let events = c.debug_take_stat_events();
+        assert_eq!(
+            events.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
+            ["稳", "xue"]
+        );
+    }
+
+    {
+        let mut cfg = config.clone();
+        cfg.schema.active = "shuangpin".into();
+        cfg.schema.pinyin.separator = "quote".into();
+        let c = Coordinator::new_headless(cfg, Some(data));
+        for vk in [
+            u32::from(b'B'),
+            wind_keys::keymap::VK_QUOTE,
+            u32::from(b'Z'),
+            wind_keys::keymap::VK_QUOTE,
+            u32::from(b'D'),
+        ] {
+            tap(&c, vk);
+        }
+        assert_eq!(c.debug_input_buffer(), "b'z'd");
+        for _ in 0..20 {
+            let page = c.debug_page_texts();
+            if let Some(pos) = page.iter().position(|text| text == "标准") {
+                assert!(matches!(
+                    tap(&c, u32::from(b'1') + pos as u32),
+                    KeyAction::UpdateComposition { .. }
+                ));
+                break;
+            }
+            tap(&c, wind_keys::keymap::VK_NEXT);
+        }
+        assert_eq!(c.debug_input_buffer(), "d");
+        tap(&c, VK_BACK);
+        assert_eq!(c.debug_input_buffer(), "b'z'd");
+        tap(&c, VK_ESCAPE);
+    }
+}
+
 #[test]
 fn pinyin_english_and_literal_typing() {
     let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -185,6 +437,7 @@ fn pinyin_english_and_literal_typing() {
     assert_eq!(config.schema.active, "pinyin");
     assert_eq!(config.schema.available, ["pinyin", "shuangpin", "english"]);
     check_phrase_presets(&config, &data, &fixture);
+    check_learning_boundaries(&config, &data, &fixture);
     assert!(!config.input.association.backspace_cancels_only);
     let user_config = fixture.join("userdata/config.toml");
     std::fs::create_dir_all(user_config.parent().unwrap()).unwrap();

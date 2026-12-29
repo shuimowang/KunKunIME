@@ -348,6 +348,7 @@ pub struct CandidateWindow {
     #[allow(dead_code)]
     config: CandidateWindowConfig,
     candidates: Vec<CandidateItem>,
+    click_revision: u32,
     preedit: String,
     /// 编码区插入符位置：`preedit` 内字节偏移（恒在字符边界）。== len 表示光标在末尾。
     preedit_caret: usize,
@@ -558,6 +559,7 @@ impl CandidateWindow {
             window,
             config,
             candidates: Vec::new(),
+            click_revision: 1,
             preedit: String::new(),
             preedit_caret: 0,
             mode_label: String::new(),
@@ -1264,11 +1266,15 @@ impl CandidateWindow {
         if input_changed {
             m.wheel_delta = 0;
         }
-        // 按下和松开之间可能打了新字、翻了页，或异步候选刚好换了同一个格子的词。
-        // 只有目标本身发生变化才取消，悬停重绘不能打断一次正常点击。
-        if let Some(tag) = m.pressed
-            && (input_changed || self.page != page || different_candidate(tag, &self.candidates, &candidates))
+        // Advance only on a semantic change. Hover and animation repaints
+        // must keep a press valid in both the local and the TSF host window.
+        if input_changed
+            || self.page != page
+            || self.candidates.len() != candidates.len()
+            || self.candidates.iter().zip(&candidates)
+                .any(|(a, b)| a.text != b.text || a.code != b.code)
         {
+            self.click_revision = self.click_revision.wrapping_add(1).max(1);
             m.pressed = None;
         }
         let target_changed = input_changed
@@ -2601,7 +2607,13 @@ impl CandidateWindow {
         self.mouse.borrow_mut().pass_hwnd = None;
     }
 
+    #[cfg(windows)]
+    pub(crate) fn click_revision(&self) -> u32 {
+        self.click_revision
+    }
+
     pub fn hide(&mut self) {
+        self.click_revision = self.click_revision.wrapping_add(1).max(1);
         self.window.hide();
         self.hide_pass_window();
         #[cfg(windows)]
@@ -3066,17 +3078,13 @@ impl CandidateMouse {
     }
 
     fn wheel(&mut self, delta: i16) {
-        const NOTCH: i32 = 120;
         if self.dragging || self.pressed.is_some() || self.tip_hold.blocks_gate() {
             self.wheel_delta = 0;
             return;
         }
-        self.wheel_delta += i32::from(delta);
-        let notches = self.wheel_delta / NOTCH;
-        self.wheel_delta %= NOTCH;
-        // 保留合并到一个消息的多格滚动，异常大值设上限，避免淹没输入事件。
-        for _ in 0..notches.abs().min(5) {
-            let _ = self.events.send(UiEvent::Page(-notches.signum()));
+        let pages = wind_ui_types::candidate_wheel_pages(&mut self.wheel_delta, i32::from(delta));
+        for _ in 0..pages.abs() {
+            let _ = self.events.send(UiEvent::Page(pages.signum()));
         }
     }
 

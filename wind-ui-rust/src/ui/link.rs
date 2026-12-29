@@ -73,6 +73,15 @@ impl Link {
 }
 
 impl Widget for Link {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node = super::accessibility::clickable(accesskit::Role::Link, &self.text.resolve());
+        if let Some(url) = &self.url {
+            node.set_url(url.as_str());
+        }
+        Some(node)
+    }
+
     fn measure(&self, _avail: Size, style: &Style, text: &mut dyn TextEngine) -> Size {
         // 绑信号时现取当前文案：换字即改测量宽度，下划线长度随之（见 paint）。
         text.measure(

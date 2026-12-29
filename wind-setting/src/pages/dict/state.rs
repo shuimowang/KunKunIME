@@ -218,6 +218,8 @@ pub struct DictManagerState {
     pub import_file_name: Signal<String>,
     /// 预览成功、可执行导入（驱动合并/替换按钮可用态）。
     pub import_ready: Signal<bool>,
+    /// 包含各段经过准入判定的数量，供用户调整「补充音节分隔」时即时更新预览。
+    import_plan: Signal<Value>,
 
     /// 字符分类的新建对话框，见 [`super::charset_new`]。
     pub charset_new: super::charset_new::CharsetNewState,
@@ -320,12 +322,13 @@ pub struct DictManagerState {
     pub edit_weight: Signal<String>,
     /// 权重框旁的说明，参照值随类别与入口（见 [`default_add_weight`]）。
     pub edit_weight_hint: Signal<String>,
+    pub edit_weight_caption: Signal<String>,
     /// 短语次序（`position`）。**仅在同编码、同权重时才决定先后**——主程序的短语层排序是
     /// 「weight 降序，然后 position 升序」，权重不同则 position 完全不起作用。
     /// 导入导出的 wdict 短语段一直带这一列，此前设置页却只能写死 0。
     pub edit_position: Signal<String>,
     /// 编辑模式的原始键 (code, text)；None = 新增模式。
-    editing_orig: Rc<RefCell<Option<(String, String, DictionaryScope)>>>,
+    editing_orig: Rc<RefCell<Option<(String, String, DictionaryScope, i64)>>>,
     /// 自动出码状态（词条一变即反查编码）。所有**外部改写** `edit_code`/`edit_text` 的地方
     /// 都要跟一句 `auto_encode.reseed()`，否则那次改写会被判成「用户手改编码」而停掉自动。
     pub auto_encode: AutoEncode,
@@ -381,9 +384,12 @@ pub struct DictManagerState {
     ///
     /// **跨页保留**：用户翻页挑词是常态；切类别、改搜索/筛选或删除完成时清空——
     /// 选中集不在当前列表里的话，「删除选中」会删到用户看不见的东西。
-    selected: Rc<RefCell<std::collections::BTreeMap<SelectedRowKey, WordRow>>>,
+    /// 仅保存稳定键。动态规则额外携带删除协议要求的显示文本，绝不保存权重快照。
+    selected: Rc<RefCell<std::collections::BTreeMap<SelectedRowKey, Option<String>>>>,
     /// 已勾选条数（驱动「删除选中 (N)」按钮文案与可用态）。
     pub selected_count: Signal<usize>,
+    /// 与「快捷输入触发键」控件共用文案，避免引导和实际绑定不一致。
+    pub(crate) quick_trigger_label: Signal<String>,
     /// 类别选择器的选项标签。开对话框时填充。
     ///
     /// ⚠️ 必须是信号、不能在构建期算好：对话框只构建一次，而那一刻列表数据还没加载——
@@ -692,6 +698,7 @@ impl DictManagerState {
             import_preview_msg: signal(String::new()),
             import_file_name: signal(String::new()),
             import_ready: signal(false),
+            import_plan: signal(Value::Null),
             charset_new: super::charset_new::CharsetNewState::new(),
             pending_import: Rc::new(RefCell::new(None)),
             pending_import_path: Rc::new(RefCell::new(None)),
@@ -728,6 +735,7 @@ impl DictManagerState {
             edit_text: signal(String::new()),
             edit_weight: signal("0".to_string()),
             edit_weight_hint: signal(weight_hint_for(WordCategory::UserDict)),
+            edit_weight_caption: signal(weight_hint(default_add_weight(WordCategory::UserDict))),
             edit_position: signal("0".to_string()),
             editing_orig: Rc::new(RefCell::new(None)),
             auto_encode: AutoEncode::new(),
@@ -750,6 +758,7 @@ impl DictManagerState {
             temp_idle_days: signal(String::new()),
             selected: Rc::new(RefCell::new(Default::default())),
             selected_count: signal(0),
+            quick_trigger_label: signal("未设置".into()),
             quick_kind_idx: signal(0),
             quick_kind_labels: signal(Vec::new()),
             quick_var_text: signal(String::new()),
@@ -1955,7 +1964,8 @@ impl DictManagerState {
     /// 归属：判据在 `row_ops` 一处，菜单与操作列都读它——两处各判一遍迟早漂移，
     /// 而症状是「菜单里能点、点了报错」。
     pub fn open_quick_edit(&self, row: &WordRow) {
-        *self.editing_orig.borrow_mut() = Some((row.kind.clone(), row.code.clone(), self.current_scope()));
+        *self.editing_orig.borrow_mut() =
+            Some((row.kind.clone(), row.code.clone(), self.current_scope(), 0));
         let opts = self.quick_kind_options();
         self.quick_kind_idx
             .set(opts.iter().position(|k| *k == row.kind).unwrap_or(0));
@@ -2415,7 +2425,7 @@ impl DictManagerState {
         let key = SelectedRowKey::from_row(row);
         let mut sel = self.selected.borrow_mut();
         if sel.remove(&key).is_none() {
-            sel.insert(key, row.clone());
+            sel.insert(key, (!row.cand_id.is_empty()).then(|| row.text.clone()));
         }
         let n = sel.len();
         drop(sel);
@@ -2444,15 +2454,14 @@ impl DictManagerState {
     /// 只刷新行内勾选框，保留表格控件本身和滚动位置。
     pub fn toggle_select_page(&self) {
         let all = self.page_fully_selected();
-        let rows = self.display_rows.borrow().clone();
         {
             let mut sel = self.selected.borrow_mut();
-            for r in rows {
-                let key = SelectedRowKey::from_row(&r);
+            for r in self.display_rows.borrow().iter() {
+                let key = SelectedRowKey::from_row(r);
                 if all {
                     sel.remove(&key);
                 } else {
-                    sel.insert(key, r);
+                    sel.insert(key, (!r.cand_id.is_empty()).then(|| r.text.clone()));
                 }
             }
         }
@@ -2481,17 +2490,38 @@ impl DictManagerState {
         }
     }
 
-    /// 勾选的行（按 (编码, 词) 序）。
-    pub(crate) fn selected_rows(&self) -> Vec<WordRow> {
-        self.selected.borrow().values().cloned().collect()
+    /// 选中的个人词只按编码和文本定位，服务在移动时读取最新值。
+    pub(super) fn selected_word_keys(&self) -> Vec<(String, String)> {
+        self.selected
+            .borrow()
+            .keys()
+            .filter_map(|key| match key {
+                SelectedRowKey::Word(code, text) => Some((code.clone(), text.clone())),
+                SelectedRowKey::Candidate(..) => None,
+            })
+            .collect()
     }
 
-    /// 按编码和词条区分同码候选，将当前类别的选中项打包为一次提交。
     fn selected_delete_params(&self) -> Option<Value> {
-        self.batch_delete_params(self.selected.borrow().values())
+        let selected = self.selected.borrow();
+        self.delete_keys(selected.iter().map(|(key, text)| match key {
+            SelectedRowKey::Word(code, word) => (code.as_str(), word.as_str(), ""),
+            SelectedRowKey::Candidate(code, id) => {
+                (code.as_str(), text.as_deref().unwrap_or(""), id.as_str())
+            }
+        }))
     }
 
     fn batch_delete_params<'a>(&self, rows: impl Iterator<Item = &'a WordRow>) -> Option<Value> {
+        self.delete_keys(
+            rows.map(|row| (row.code.as_str(), row.text.as_str(), row.cand_id.as_str())),
+        )
+    }
+
+    fn delete_keys<'a>(
+        &self,
+        rows: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> Option<Value> {
         let spec = self.current_spec();
         if !spec.ops.multi_select {
             return None;
@@ -2502,11 +2532,11 @@ impl DictManagerState {
             spec.rpc.remove
         };
         let entries: Vec<Value> = rows
-            .map(|row| {
-                let mut entry = json!({ "code": row.code, "text": row.text });
+            .map(|(code, text, cand_id)| {
+                let mut entry = json!({ "code": code, "text": text });
                 // 动态短语候选优先使用稳定 ID，因为显示文本会随求值时间变化。
-                if spec.ops.remove_rule && !row.cand_id.is_empty() {
-                    entry["candId"] = json!(row.cand_id);
+                if spec.ops.remove_rule && !cand_id.is_empty() {
+                    entry["candId"] = json!(cand_id);
                 }
                 entry
             })
@@ -3001,6 +3031,8 @@ impl DictManagerState {
         self.edit_text.set(String::new());
         self.edit_weight.set(w.to_string());
         self.edit_weight_hint.set(weight_hint_for(cat));
+        self.edit_weight_caption
+            .set(weight_hint(default_add_weight(cat)));
         self.edit_position.set("0".into());
         self.edit_title.set(title.into());
         self.edit_l_code.set(lc.into());
@@ -3120,6 +3152,7 @@ impl DictManagerState {
         self.edit_code.set(code);
         self.edit_text.set(text.to_string());
         self.edit_weight.set(PREFILL_WEIGHT.to_string());
+        self.edit_weight_caption.set(weight_hint(PREFILL_WEIGHT));
         self.edit_weight_hint
             .set(weight_hint_for(WordCategory::UserDict));
         self.edit_position.set("0".to_string());
@@ -3143,11 +3176,14 @@ impl DictManagerState {
             WordCategory::PhraseUser => ("编辑短语", "编码", "短语"),
             _ => return,
         };
-        *self.editing_orig.borrow_mut() = Some((code.into(), text.into(), self.current_scope()));
+        *self.editing_orig.borrow_mut() =
+            Some((code.into(), text.into(), self.current_scope(), weight));
         self.edit_code.set(code.into());
         self.edit_text.set(text.into());
         self.edit_weight.set(weight.to_string());
         self.edit_weight_hint.set(weight_hint_for(cat));
+        self.edit_weight_caption
+            .set("权重影响排序。固定名次请用「候选调整」。".into());
         self.edit_position.set(position.to_string());
         self.edit_title.set(title.into());
         self.edit_l_code.set(lc.into());
@@ -3303,7 +3339,7 @@ impl DictManagerState {
         let code = self.edit_code.get();
         let text = self.edit_text.get();
         let orig = match self.editing_orig.borrow().clone() {
-            Some((code, text, scope)) if scope == self.current_scope() => Some((code, text)),
+            Some((code, text, scope, _)) if scope == self.current_scope() => Some((code, text)),
             Some(_) => return Err("词库位置已改变，请在目标词库重新打开词条。".into()),
             None => None,
         };
@@ -3347,6 +3383,9 @@ impl DictManagerState {
                 if let Some((old_code, old_text)) = orig {
                     params.insert("oldCode".into(), json!(old_code));
                     params.insert("oldText".into(), json!(old_text));
+                    if let Some((_, _, _, weight)) = self.editing_orig.borrow().as_ref() {
+                        params.insert("oldWeight".into(), json!(weight));
+                    }
                     Ok((vec![(spec.rpc.update, Value::Object(params))], "已更新"))
                 } else {
                     Ok((vec![(spec.rpc.add, Value::Object(params))], "已添加"))
@@ -3429,6 +3468,15 @@ impl DictManagerState {
             Ok((calls, ok)) => {
                 if !self.run_calls(calls, ok) {
                     return;
+                }
+                if let Some((code, text, _, _)) = self.editing_orig.borrow().as_ref()
+                    && self.current_spec().ops.multi_select
+                    && (code != &self.edit_code.get()
+                        || text != &escape_input_newlines(&self.edit_text.get()))
+                {
+                    // 改码、改词后原键失效。只改权重时保留选择，跨页的同码词不受影响。
+                    self.deselect(code, text);
+                    self.table_rows.update(|_| {});
                 }
                 // 三个对话框共用 edit_* 字段与本提交路径，各有自己的可见性信号。
                 // 无条件关掉全部，比在这里再判一次当前类别更不容易错（判错的症状是
@@ -3867,6 +3915,7 @@ impl DictManagerState {
             return;
         }
         self.import_options_open.set(false);
+        self.import_plan.set(Value::Null);
         self.import_file_name.set(String::new());
         self.import_preview_msg.set(String::new());
         self.import_ready.set(false);
@@ -3980,6 +4029,9 @@ impl DictManagerState {
     /// 这一步只回答「这文件里有多少词」。出码要等点导入——不做出码预览换来的正是
     /// 选文件的即时响应（否则这里就得同步跑完整批出码，几千词卡住一两秒）。
     fn apply_word_list(&self, content: &str) {
+        self.import_plan.set(Value::Null);
+        self.import_boundary_pending.set(0);
+        self.import_boundary_rejected.set(0);
         let parsed = super::wordlist::parse_word_list(content);
         self.io_format_note.set("纯词列表".into());
         self.import_compatible.set(true);
@@ -4062,24 +4114,19 @@ impl DictManagerState {
         }
     }
 
-    /// 给 `dict.previewImport` / `dict.import` 的载荷挂上文本来源：**有路径就传路径**，
-    /// 否则回落整份内容。
-    ///
-    /// ★ 预览与导入必须共用这一个函数。两处各写各的，早晚会一处传了 path、另一处还传
-    /// content——预览通过、真导入却撞帧长上限，而这两步之间用户什么也没改，最难自查。
-    ///
-    /// 回落那条路留给纯词列表：它的 TSV 是内存里现拼的，没有文件可指。⚠️ 那条路因此仍
-    /// 受 16MB 约束（约 50 万词），本轮未处理——见 issue #101 的收尾说明。
+    /// 文件导入只传路径与所选内容的摘要，始终不把大文件塞进一帧 RPC。
+    /// 确认时服务在同一份读取结果上核验、解析，覆盖前端复核到真正写入之间的竞态。
+    pub(super) fn bind_import_path(params: &mut Value, path: &str, content: &str) {
+        use sha2::{Digest, Sha256};
+        params["path"] = json!(path);
+        params["sourceSha256"] = json!(format!("{:x}", Sha256::digest(content.as_bytes())));
+    }
+
     fn attach_import_source(&self, params: &mut Value, content: &str) {
         let path = self.pending_import_path.borrow().clone();
-        let obj = params.as_object_mut().expect("params 必是对象");
         match path {
-            Some(p) => {
-                obj.insert("path".into(), Value::String(p));
-            }
-            None => {
-                obj.insert("content".into(), Value::String(content.to_string()));
-            }
+            Some(p) => Self::bind_import_path(params, &p, content),
+            None => params["content"] = json!(content),
         }
     }
 
@@ -4129,13 +4176,14 @@ impl DictManagerState {
                 let (pending, rejected) = Self::boundary_counts(&v);
                 self.import_boundary_pending.set(pending);
                 self.import_boundary_rejected.set(rejected);
-                self.import_preview_msg
-                    .set(self.format_import_preview_for_target(&v));
+                self.import_plan.set(v);
+                self.refresh_import_counts();
                 // 不兼容（如五笔词库导入拼音方案）：保留内容但禁止导入。
                 self.import_ready.set(compatible);
             }
             Err(e) => {
                 self.import_preview_msg.set(format!("无法导入：{e}"));
+                self.import_plan.set(Value::Null);
                 *self.pending_import.borrow_mut() = None;
                 self.import_ready.set(false);
             }
@@ -4243,14 +4291,45 @@ impl DictManagerState {
         }
     }
 
-    /// 依预览响应里的 sections，把适用类型的勾选设为「文件是否含该段」。
+    fn usable_rows(sec: &Value, fill: bool) -> u64 {
+        let n = |key: &str| sec.get(key).and_then(Value::as_u64).unwrap_or(0);
+        // count 是解析成功数，解析时跳过的行没有包含在内，不能二次扣减。
+        n("count")
+            .saturating_sub(n("rejected"))
+            .saturating_sub(n("boundarySkipped"))
+            .saturating_sub(if fill { 0 } else { n("boundaryFilled") })
+    }
+
+    fn refresh_import_counts(&self) {
+        let mut preview = self.import_plan.get();
+        if !self.io_fill_boundary.get()
+            && let Some(sections) = preview.get_mut("sections").and_then(Value::as_array_mut)
+        {
+            for section in sections {
+                let filled = section["boundaryFilled"].as_u64().unwrap_or(0);
+                let skipped = section["skipped"].as_u64().unwrap_or(0);
+                section["skipped"] = json!(skipped + filled);
+                section["boundarySkipped"] = json!(filled);
+                section["boundaryFilled"] = json!(0);
+                section["boundaryNoReading"] = json!(0);
+            }
+        }
+        self.import_preview_msg.set(self.format_import_preview_for_target(&preview));
+    }
+
+    pub(super) fn toggle_import_boundary(&self) {
+        self.io_fill_boundary.set(!self.io_fill_boundary.get());
+        self.refresh_import_counts();
+    }
+
+    /// 自动勾选文件内有有效记录的段，空段不可作为清空指令。
     fn apply_import_preview_sections(&self, v: &Value) {
         let present = |key: &str| {
             v.get("sections")
                 .and_then(|s| s.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .any(|x| x.get("key").and_then(|k| k.as_str()) == Some(key))
+                        .any(|x| x.get("key").and_then(|k| k.as_str()) == Some(key) && Self::usable_rows(x, true) > 0)
                 })
                 .unwrap_or(false)
         };
@@ -4339,7 +4418,7 @@ impl DictManagerState {
         if let Some(arr) = v.get("sections").and_then(|x| x.as_array()) {
             for sec in arr {
                 let key = sec.get("key").and_then(|x| x.as_str()).unwrap_or("");
-                let count = sec.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+                let count = Self::usable_rows(sec, true);
                 skipped_total += sec.get("skipped").and_then(|x| x.as_u64()).unwrap_or(0);
                 let part = format!("{} {}", Self::section_label(key), count);
                 if applicable.contains(&key) {
@@ -4371,7 +4450,7 @@ impl DictManagerState {
                 skipped_sections.join(" · ")
             ));
         }
-        s.push_str("\n\n勾选上方类型决定导入哪些；合并保留本地已有，替换先清空所选类型后导入。");
+        s.push_str("\n\n合并保留本地已有词条。替换只覆盖勾选且含有效数据的类型，空段不会清空旧数据。");
         s
     }
 
@@ -4381,7 +4460,23 @@ impl DictManagerState {
     /// 过滤到空还照发 `dict.import`，后端拿一个空 sections 回一句成功，界面弹绿 toast。
     /// 「点了、报成功、零条」是最难自查的一类假象，宁可让按钮灰着。
     pub fn import_enabled(&self) -> bool {
-        self.import_ready.get() && !self.io_selected_sections().is_empty()
+        if !self.import_ready.get() {
+            return false;
+        }
+        let selected = self.io_selected_sections();
+        if selected.is_empty() {
+            return false;
+        }
+        let fill = self.io_fill_boundary.get();
+        self.import_plan.with(|v| {
+            let Some(sections) = v.get("sections").and_then(Value::as_array) else {
+                return true; // 纯词列表在生成编码后再次判空
+            };
+            sections.iter().any(|sec| {
+                let key = sec["key"].as_str().unwrap_or("");
+                selected.iter().any(|k| k == key) && Self::usable_rows(sec, fill) != 0
+            })
+        })
     }
 
     /// 分批出码：把词列表送 `dict.encodeWords`，回收 `(code, text)`（丢弃出不了码的）。
@@ -4436,11 +4531,38 @@ impl DictManagerState {
         Ok((rows, unencodable))
     }
 
-    /// 纯词列表导入：分批出码 → 拼 TSV → 走既有 `dict.import` 通道。
-    ///
-    /// 复用 TSV 而不新开一条导入协议，是因为出好码之后这就是标准的
-    /// `code<TAB>text<TAB>weight`——那条路的解析、去重、merge/replace 语义全部现成，
-    /// core 侧因此只需新增一个批量出码 RPC，`wind-store` 一行都不用动。
+    /// 超过单帧的替换仍是一笔导入。分批出码后将全部 TSV 暂存到同一个临时文件，
+    /// 传入摘要并在 RPC 返回时自动删除。写文件失败时尚未触碰旧词库。
+    pub(super) fn staged_word_list(
+        schema: &str,
+        batches: &[&[(String, String)]],
+        weight: i64,
+    ) -> Result<(tempfile::NamedTempFile, Value), String> {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+
+        let mut file = tempfile::Builder::new()
+            .prefix("kunkun-import-")
+            .suffix(".tsv")
+            .tempfile()
+            .map_err(|e| format!("无法暂存待导入词条：{e}"))?;
+        let mut digest = Sha256::new();
+        for batch in batches {
+            let tsv = super::wordlist::to_tsv(batch, weight);
+            file.write_all(tsv.as_bytes()).map_err(|e| format!("暂存词条失败：{e}"))?;
+            digest.update(tsv.as_bytes());
+        }
+        file.flush().map_err(|e| format!("暂存词条失败：{e}"))?;
+        let path = file.path().to_str().ok_or("临时文件路径无效")?;
+        let params = json!({
+            "schemaId": schema, "path": path,
+            "sourceSha256": format!("{:x}", digest.finalize()),
+            "strategy": "replace", "sections": ["userWords"]
+        });
+        Ok((file, params))
+    }
+
+    /// 纯词列表分批生成编码。合并可分批写入，替换必须一次提交。
     fn import_word_list(&self, strategy: &str, words: &[String]) {
         let Some(schema) = self.io_target_schema_id() else {
             self.notify_err("暂无已启用方案");
@@ -4470,38 +4592,47 @@ impl DictManagerState {
             ));
             return;
         }
-        self.import_confirm_visible.set(false);
-        self.import_ready.set(false);
-        *self.pending_import.borrow_mut() = None;
-        *self.pending_wordlist.borrow_mut() = None;
-
-        // 分批发送：这条路的 TSV 是内存里现拼的、没有文件可指，只能走 `content`，于是
-        // 仍受 16MB 读帧上限约束。词表规模由用户决定，我们无从预知，故按字节切批。
         let batches =
             super::wordlist::import_batches(&rows, weight, super::wordlist::IMPORT_BATCH_BYTES);
-        let mut reports: Vec<Value> = Vec::with_capacity(batches.len());
-        for (i, batch) in batches.iter().enumerate() {
-            let tsv = super::wordlist::to_tsv(batch, weight);
-            let params = Self::word_list_batch_params(&schema, &tsv, i, strategy);
-            match rpc::call_core("dict.import", &params) {
+        let mut reports = Vec::with_capacity(batches.len());
+        if strategy == "replace" && batches.len() > 1 {
+            let result = Self::staged_word_list(&schema, &batches, weight)
+                .and_then(|(_file, params)| rpc::call_core("dict.import", &params));
+            match result {
                 Ok(v) => reports.push(v),
                 Err(e) => {
-                    // 部分成功要如实说：前面几批已经落库了，不能只报一句「导入失败」，
-                    // 那会让用户以为什么都没发生，于是重来一遍、把前面的又导一次。
-                    self.reload();
-                    let done: u64 = reports
-                        .iter()
-                        .map(|v| Self::sum_section_field(v, "added"))
-                        .sum();
-                    self.notify_err(&format!(
-                        "导入中断（第 {}/{} 批）：{e}；此前已导入 {done} 条，可重新导入剩余部分（已在库的会按合并处理）",
-                        i + 1,
-                        batches.len()
-                    ));
+                    self.notify_err(&format!("替换导入失败：{e}"));
                     return;
                 }
             }
+        } else {
+            for (i, batch) in batches.iter().enumerate() {
+                let tsv = super::wordlist::to_tsv(batch, weight);
+                let params = json!({
+                    "schemaId": schema, "content": tsv,
+                    "strategy": strategy, "sections": ["userWords"]
+                });
+                match rpc::call_core("dict.import", &params) {
+                    Ok(v) => reports.push(v),
+                    Err(e) => {
+                        self.reload();
+                        if reports.is_empty() {
+                            self.notify_err(&format!("导入失败：{e}"));
+                        } else {
+                            let done: u64 = reports.iter()
+                                .map(|v| Self::sum_section_field(v, "added"))
+                                .sum();
+                            self.notify_err(&format!(
+                                "合并导入在第 {}/{} 批中断：{e}。此前已导入 {done} 条。可重新合并剩余词条。",
+                                i + 1, batches.len()
+                            ));
+                        }
+                        return;
+                    }
+                }
+            }
         }
+        self.cancel_import();
         self.navigate_to(
             self.io_target.get() + GLOBAL_DOMAINS,
             self.landing_sub(LogicalTab::UserDict),
@@ -4512,25 +4643,6 @@ impl DictManagerState {
             msg.push_str(&format!("；{unencodable} 个词出不了码已跳过"));
         }
         self.notify_ok(&msg);
-    }
-
-    /// 纯词列表第 `index` 批的 `dict.import` 载荷。
-    ///
-    /// ★★ **只有第一批能用用户选的策略，其余一律 merge。**
-    ///
-    /// `replace` 的语义是「先清空所选类型，再导入」。每批都照做的话，第二批会把第一批
-    /// 刚写进去的清掉，最终库里只剩最后一批——用户选了替换、导入 50 万词、界面报成功，
-    /// 实际只进去最后几万条。
-    ///
-    /// ⚠️ 抽成纯函数正是为了能测：这个 bug 只在**切得出第二批**时出现，而日常用的词表
-    /// 都只有一批，走 RPC 的集成测试永远绿着。
-    fn word_list_batch_params(schema: &str, tsv: &str, index: usize, chosen: &str) -> Value {
-        json!({
-            "schemaId": schema,
-            "content": tsv,
-            "strategy": if index == 0 { chosen } else { "merge" },
-            "sections": ["userWords"],
-        })
     }
 
     /// 把多批 `dict.import` 的响应合成一份，供 [`Self::format_import_result`] 照常渲染。
@@ -4587,8 +4699,33 @@ impl DictManagerState {
             .position(|x| *x == tab)
     }
 
+    /// 预览后外部同步或编辑器可能改写同一路径。更新预览，并要求再确认一次。
+    /// 只读此处的临时内容不够，正式写入时服务还会核对所选内容的摘要。
+    fn source_unchanged(&self) -> bool {
+        let Some(path) = self.pending_import_path.borrow().clone() else {
+            return true;
+        };
+        match crate::text_file::read_utf8(std::path::Path::new(&path)) {
+            Ok(now) if self.pending_import.borrow().as_ref() == Some(&now) => true,
+            Ok(now) => {
+                *self.pending_import.borrow_mut() = Some(now.clone());
+                self.apply_picked_content(&now, false);
+                self.notify_err("文件已更改，已重新预览。请核对后再导入。");
+                false
+            }
+            Err(e) => {
+                self.import_ready.set(false);
+                self.import_preview_msg.set(format!("无法重新读取文件：{e}。请重新选择文件。"));
+                false
+            }
+        }
+    }
+
     /// 确认导入（strategy: "merge" | "replace"）：按勾选的数据类型导入。
     pub fn confirm_import(&self, strategy: &str) {
+        if !self.import_enabled() || !self.source_unchanged() {
+            return;
+        }
         // 纯词列表走独立通道（客户端出码 + TSV），与多段导入无关。
         let wl = self
             .pending_wordlist
@@ -4604,9 +4741,7 @@ impl DictManagerState {
             self.notify_err("没有可导入的数据类型：请改选目标方案或勾选类型");
             return;
         }
-        self.import_confirm_visible.set(false);
-        self.import_ready.set(false);
-        let Some(content) = self.pending_import.borrow_mut().take() else {
+        let Some(content) = self.pending_import.borrow().clone() else {
             return;
         };
         let Some(schema) = self.io_target_schema_id() else {
@@ -4621,6 +4756,7 @@ impl DictManagerState {
         self.attach_import_source(&mut params, &content);
         match rpc::call_core("dict.import", &params) {
             Ok(v) => {
+                self.cancel_import();
                 // 导入目标可能不是当前正看着的域（自动匹配或手动改过）。留在原地只会让人
                 // 再次得出"导了但没有"的结论——把视图带到刚写入的方案与类型上，眼见为实。
                 let sub = landing.and_then(|t| self.landing_sub(t));
@@ -4628,7 +4764,11 @@ impl DictManagerState {
                 self.reload();
                 self.notify_ok(&Self::format_import_result(&v));
             }
-            Err(e) => self.notify_err(&format!("导入失败: {e}")),
+            Err(e) => {
+                if self.source_unchanged() {
+                    self.notify_err(&format!("导入失败：{e}"));
+                }
+            }
         }
     }
 
@@ -4685,6 +4825,8 @@ impl DictManagerState {
     }
 
     pub fn cancel_import(&self) {
+        self.import_plan.set(Value::Null);
+        *self.pending_import_path.borrow_mut() = None;
         *self.pending_import.borrow_mut() = None;
         *self.pending_wordlist.borrow_mut() = None;
         self.import_ready.set(false);
@@ -7005,6 +7147,57 @@ mod tests {
         assert!(!msg.contains("符号或外文"), "没有就别提：{msg}");
     }
 
+    #[test]
+    fn import_guard_counts_only_the_effective_selection() {
+        let st = DictManagerState::new();
+        with_schemas(&st, vec![schema("pinyin", "拼音", "pinyin")]);
+        st.io_target.set(0);
+        st.import_ready.set(true);
+        let preview = json!({
+            "format":"tsv", "compatible":true,
+            "sections":[{"key":"userWords","count":2,"rejected":1,"skipped":1,"boundaryFilled":1}]
+        });
+        st.io_fill_boundary.set(true);
+        st.import_plan.set(preview.clone());
+        st.apply_import_preview_sections(&preview);
+        st.refresh_import_counts();
+        assert!(st.import_enabled());
+        assert!(st.import_preview_msg.get().contains("用户词库 1"));
+        st.toggle_import_boundary();
+        assert!(!st.import_enabled());
+        assert!(st.import_preview_msg.get().contains("用户词库 0"));
+        st.toggle_import_boundary();
+        assert!(st.import_enabled());
+
+        let rejected = json!({"sections":[{"key":"userWords","count":1,"rejected":1}]});
+        st.import_plan.set(rejected.clone());
+        st.apply_import_preview_sections(&rejected);
+        st.io_user_words.set(true);
+        assert!(!st.import_enabled());
+    }
+
+    #[test]
+    fn import_guard_word_list_changed_after_preview_requires_another_confirmation() {
+        let st = DictManagerState::new();
+        with_schemas(&st, vec![schema("pinyin", "拼音", "pinyin")]);
+        st.io_target.set(0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("names.txt");
+        std::fs::write(&path, "沈砚\n").unwrap();
+        *st.pending_import_path.borrow_mut() = Some(path.to_string_lossy().to_string());
+        *st.pending_import.borrow_mut() = Some("沈砚\n".into());
+        st.apply_picked_content("沈砚\n", false);
+        assert!(st.source_unchanged());
+        std::fs::write(&path, "李华\n").unwrap();
+        assert!(!st.source_unchanged());
+        assert_eq!(st.pending_import.borrow().as_deref(), Some("李华\n"));
+        assert_eq!(st.pending_wordlist.borrow().as_ref().unwrap().words, ["李华"]);
+        assert!(st.source_unchanged());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!st.source_unchanged());
+        assert!(!st.import_enabled());
+    }
+
     /// 导入载荷：**选了文件就传路径，没有文件才回落整份内容**。
     ///
     /// ★ 这条守的是 issue #101 的修法本身。传 content 时整库要穿过一帧 JSON-RPC，
@@ -7105,36 +7298,24 @@ mod tests {
         assert!(import_batches(&[], 100, 32).is_empty(), "空输入不产生空批");
     }
 
-    /// ★★ 分批下 `replace` 只能清一次：首批替换，其余合并。
-    ///
-    /// 每批都 replace 的话，后一批会把前一批刚写进去的清掉——用户选了替换、导了 50 万词、
-    /// 界面报成功，库里只剩最后一批。这个 bug 只在切得出第二批时出现，日常词表都只有
-    /// 一批，走 RPC 的集成测试永远绿着，只能在这里锁。
     #[test]
-    fn word_list_replace_only_clears_on_first_batch() {
-        let p0 = DictManagerState::word_list_batch_params("pinyin", "a\t啊\t100\n", 0, "replace");
-        assert_eq!(p0["strategy"], json!("replace"), "首批用用户选的策略");
+    fn word_list_replace_stages_all_batches_as_one_verified_source() {
+        use sha2::{Digest, Sha256};
 
-        for i in 1..4 {
-            let p =
-                DictManagerState::word_list_batch_params("pinyin", "b\t吧\t100\n", i, "replace");
-            assert_eq!(
-                p["strategy"],
-                json!("merge"),
-                "★ 第 {i} 批必须降为 merge，否则会清掉前面已导入的"
-            );
-        }
-
-        // merge 本就无副作用，各批一致
-        for i in 0..3 {
-            let p = DictManagerState::word_list_batch_params("pinyin", "c\t次\t100\n", i, "merge");
-            assert_eq!(p["strategy"], json!("merge"));
-        }
-
-        // 其余字段每批都得齐全（漏 sections 会让 core 收到空选择、回一句成功零条）
-        assert_eq!(p0["schemaId"], json!("pinyin"));
-        assert_eq!(p0["sections"], json!(["userWords"]));
-        assert_eq!(p0["content"], json!("a\t啊\t100\n"));
+        let words = [("shen yan".to_string(), "沈砚".to_string()), ("li hua".into(), "李华".into())];
+        let batches = super::super::wordlist::import_batches(&words, 100, 1);
+        assert_eq!(batches.len(), 2);
+        let (file, params) = DictManagerState::staged_word_list("pinyin", &batches, 100).unwrap();
+        let path = file.path().to_path_buf();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content, super::super::wordlist::to_tsv(&words, 100));
+        assert_eq!(params["strategy"], "replace");
+        assert_eq!(params["sections"], json!(["userWords"]));
+        assert_eq!(params["sourceSha256"], format!("{:x}", Sha256::digest(content.as_bytes())));
+        assert_eq!(params["path"], path.to_str().unwrap());
+        assert!(params.get("content").is_none());
+        drop(file);
+        assert!(!path.exists());
     }
 
     /// 导入结果 toast 要把「少掉的词」按原因分开讲。
@@ -7772,6 +7953,47 @@ mod tests {
     }
 
     #[test]
+    fn editing_checked_word_retains_weight_selection_but_drops_renamed_key() {
+        with_mock(|| {
+            for (code, text, keep) in [("aa", "甲", true), ("ab", "甲", false), ("aa", "丙", false)]
+            {
+                let st = DictManagerState::new();
+                with_schemas(&st, vec![schema("wb", "五笔", "codetable")]);
+                st.domain.set(GLOBAL_DOMAINS);
+                st.sub_tab.set(0);
+                st.on_nav_changed();
+                let a = WordRow {
+                    code: "aa".into(),
+                    text: "甲".into(),
+                    weight: 10,
+                    ..Default::default()
+                };
+                let b = WordRow {
+                    code: "aa".into(),
+                    text: "乙".into(),
+                    weight: 88,
+                    ..Default::default()
+                };
+                st.toggle_selected(&a);
+                st.toggle_selected(&b);
+                st.open_edit(&a.code, &a.text, 10, 0);
+                st.edit_code.set(code.into());
+                st.edit_text.set(text.into());
+                st.edit_weight.set("99".into());
+                let (calls, _) = st.save_calls().unwrap();
+                assert_eq!(calls[0].1["oldWeight"], 10);
+                crate::rpc::force_mock_reply("dict.editEntry", Some(json!({"ok":true})));
+                st.submit_word();
+                crate::rpc::force_mock_reply("dict.editEntry", None);
+                assert!(!st.edit_visible.get());
+                assert_eq!(st.is_selected(&a), keep);
+                assert!(st.is_selected(&b));
+                assert_eq!(st.selected_count.get(), if keep { 2 } else { 1 });
+            }
+        });
+    }
+
+    #[test]
     fn save_calls_dict_edit_weight_only_uses_update() {
         let st = DictManagerState::new();
         with_schemas(&st, vec![schema("wb", "五笔", "codetable")]);
@@ -7941,6 +8163,7 @@ mod tests {
         st.sub_tab.set(0);
         st.open_add();
         assert_eq!(st.edit_weight.get(), "0");
+        assert!(st.edit_weight_caption.get().contains("默认 0"));
         let user = st.edit_weight_hint.get();
         assert!(
             user.contains("手动新增默认 0")
@@ -7950,10 +8173,12 @@ mod tests {
         );
 
         st.open_edit("aaaa", "工", 7, 0);
+        assert!(!st.edit_weight_caption.get().contains("默认"));
         assert_eq!(st.edit_weight_hint.get(), user);
 
         st.prefill_add_word("工", "aaaa");
         assert_eq!(st.edit_weight.get(), "1200");
+        assert!(st.edit_weight_caption.get().contains("默认 1200"));
         assert_eq!(st.edit_weight_hint.get(), user);
 
         st.domain.set(0);

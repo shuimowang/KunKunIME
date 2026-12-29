@@ -32,6 +32,15 @@ impl DictSection {
         }
     }
 
+    fn label(&self) -> &'static str {
+        match self {
+            Self::UserWords => "用户词库",
+            Self::TempWords => "临时词库",
+            Self::Freq => "词频",
+            Self::Shadow => "候选调整",
+        }
+    }
+
     /// wdict 段标签（`--- !<tag>`）。
     pub fn tag(&self) -> &'static str {
         match self {
@@ -69,6 +78,24 @@ pub struct SectionImport {
 #[derive(Debug, Clone, Default)]
 pub struct DictImportReport {
     pub sections: Vec<SectionImport>,
+}
+
+/// 先完成整份导入的解析和准入检查，再开始写入，不能边清旧段边解析下一段。
+enum ImportRows {
+    User(Vec<WordIo>),
+    Temp(Vec<WordIo>),
+    Freq(Vec<FreqIo>),
+    Shadow(Vec<wdict::ShadowActionIo>),
+}
+
+impl ImportRows {
+    fn len(&self) -> usize {
+        match self {
+            Self::User(v) | Self::Temp(v) => v.len(),
+            Self::Freq(v) => v.len(),
+            Self::Shadow(v) => v.len(),
+        }
+    }
 }
 
 impl Store {
@@ -154,7 +181,7 @@ impl Store {
     }
 
     /// 从多段 wdict 文本导入所选数据段。**只处理文件中实际存在的段**（防 replace 误清空
-    /// 文件未携带的段）。replace=先清该段再导入；否则 Merge。
+    /// 文件未携带的段）。替换时仅写入有有效记录的段，绝不把空段作为清空指令。
     ///
     /// `contract` 是**词条准入闸口**：解析之后、落库之前，对 `words` 与 `temp_words` 两段
     /// 的行做过滤与补齐（拼音词条的音节边界求解在此发生）。
@@ -175,79 +202,129 @@ impl Store {
     ) -> anyhow::Result<DictImportReport> {
         let present = wdict::sections_present(text);
         let has = |tag: &str| present.iter().any(|t| t == tag);
-        let mut rep = DictImportReport::default();
+        use wind_userdata::record::Target;
+
+        let mut pending = Vec::new();
         for sec in sections {
-            if !has(sec.tag()) {
-                continue; // 文件无此段，跳过（不清空、不计入）
+            if !has(sec.tag()) || pending.iter().any(|(key, _, _)| key == sec) {
+                continue;
             }
-            match sec {
-                DictSection::UserWords => {
-                    let (rows, skipped) =
-                        wdict::parse_words_wdict(text).map_err(|e| anyhow::anyhow!(e))?;
+            let (records, skipped) = match sec {
+                DictSection::UserWords | DictSection::TempWords => {
+                    let (rows, skipped) = match sec {
+                        DictSection::UserWords => wdict::parse_words_wdict(text),
+                        _ => wdict::parse_temp_words_wdict(text),
+                    }
+                    .map_err(|e| anyhow::anyhow!(e))?;
                     let parsed = rows.len();
                     let rows = contract(*sec, rows);
-                    let rejected = parsed - rows.len();
+                    let skipped = skipped + parsed.saturating_sub(rows.len());
                     if replace {
-                        self.clear_user_words(schema)?;
+                        for row in &rows {
+                            let (code, _) = wdict::split_spaced_code(&row.code);
+                            anyhow::ensure!(
+                                !code.is_empty() && !row.text.is_empty(),
+                                "编码或词条为空，已取消替换"
+                            );
+                            anyhow::ensure!(
+                                code.chars().count() <= wind_userdata::runtime::USER_CODE_MAX_CHARS
+                                    && row.text.chars().count()
+                                        <= wind_userdata::runtime::USER_TEXT_MAX_CHARS,
+                                "编码或词条过长，已取消替换"
+                            );
+                        }
                     }
-                    let counts = self.import_user_words(schema, &rows)?;
-                    rep.sections.push(SectionImport {
-                        key: sec.key(),
-                        words: Some(counts),
-                        imported: rows.len(),
-                        skipped: skipped + rejected,
-                    });
-                }
-                DictSection::TempWords => {
-                    let (rows, skipped) =
-                        wdict::parse_temp_words_wdict(text).map_err(|e| anyhow::anyhow!(e))?;
-                    let parsed = rows.len();
-                    // 临时词同样过闸：它会随 `promote_temp_word` 晋升成用户词并**带着
-                    // boundary 一起走**，放它进来等于给不变量开一条绕行路。
-                    let rows = contract(*sec, rows);
-                    let rejected = parsed - rows.len();
-                    if replace {
-                        self.clear_temp_words(schema)?;
-                    }
-                    let n = self.import_temp_word_rows(schema, &rows)?;
-                    rep.sections.push(SectionImport {
-                        key: sec.key(),
-                        words: None,
-                        imported: n,
-                        skipped: skipped + rejected,
-                    });
+                    let records = match sec {
+                        DictSection::UserWords => ImportRows::User(rows),
+                        _ => ImportRows::Temp(rows),
+                    };
+                    (records, skipped)
                 }
                 DictSection::Freq => {
                     let (rows, skipped) =
                         wdict::parse_freq_wdict(text).map_err(|e| anyhow::anyhow!(e))?;
-                    if replace {
-                        self.clear_freq(schema)?;
-                        // 联想历史与词频同属「选词学习」，.wdict 不带它：替换词频即一并清空，
-                        // 免得留下与新词频不同源的旧历史（同备份还原的 freq 段）。
-                        self.clear_assoc_history(schema)?;
-                    }
-                    let n = self.import_freq_rows(schema, &rows)?;
-                    rep.sections.push(SectionImport {
-                        key: sec.key(),
-                        words: None,
-                        imported: n,
-                        skipped,
-                    });
+                    (ImportRows::Freq(rows), skipped)
                 }
                 DictSection::Shadow => {
-                    let (actions, skipped) =
+                    let (rows, skipped) =
                         wdict::parse_shadow_wdict(text).map_err(|e| anyhow::anyhow!(e))?;
-                    if replace {
-                        self.clear_shadow(schema)?;
-                    }
-                    let n = self.import_shadow_actions(schema, &actions)?;
-                    rep.sections.push(SectionImport {
-                        key: sec.key(),
-                        words: None,
-                        imported: n,
-                        skipped,
-                    });
+                    (ImportRows::Shadow(rows), skipped)
                 }
+            };
+            if replace && records.len() == 0 {
+                // 导出器会为没有内容的类型写一个空段。这样的段既不阻止其它
+                // 非空段还原，也不清掉本地数据。若有行但全被拒，提示用户纠正后再试。
+                anyhow::ensure!(
+                    skipped == 0,
+                    "「{}」没有可导入的有效记录，已取消替换",
+                    sec.label()
+                );
+                continue;
+            }
+            pending.push((*sec, records, skipped));
+        }
+
+        anyhow::ensure!(
+            !replace || !pending.is_empty(),
+            "没有可导入的有效记录，已取消替换"
+        );
+        let mut rep = DictImportReport::default();
+        let mut replacement = wind_userdata::runtime::DictionaryReplacement::default();
+        for (sec, records, skipped) in pending {
+            let mut outcome = SectionImport {
+                key: sec.key(),
+                imported: records.len(),
+                skipped,
+                ..Default::default()
+            };
+            if records.len() == 0 {
+                if sec == DictSection::UserWords {
+                    outcome.words = Some(WordsImportCounts::default());
+                }
+                rep.sections.push(outcome);
+                continue;
+            }
+            match records {
+                ImportRows::User(rows) => {
+                    self.check_words_not_held(schema)?;
+                    self.ensure_user_text(schema);
+                    replacement.user = crate::user_words::user_rows(&rows);
+                }
+                ImportRows::Temp(rows) => {
+                    self.check_learned_not_held(Target::Temp, schema)?;
+                    replacement.temp = Self::temp_rows(&rows);
+                }
+                ImportRows::Freq(rows) => {
+                    // 词频文件不含联想历史，保留用户尚未备份的联想记录。
+                    self.check_learned_not_held(Target::Freq, schema)?;
+                    replacement.freq = Self::freq_rows(&rows);
+                }
+                ImportRows::Shadow(rows) => {
+                    let table = self.shadow_table(schema)?;
+                    self.check_not_editing(table.path())?;
+                    replacement.shadow = Some((table, Self::shadow_import(rows, replace)?));
+                }
+            }
+            rep.sections.push(outcome);
+        }
+        if rep.sections.iter().any(|section| section.imported > 0) {
+            let words_changed = !replacement.user.is_empty() || !replacement.temp.is_empty();
+            let counts = self
+                .runtime()
+                .import_dictionary(schema, replacement, replace)?;
+            if words_changed {
+                self.bump_words_gen(schema);
+            }
+            if let Some(words) = rep
+                .sections
+                .iter_mut()
+                .find(|s| s.key == DictSection::UserWords.key())
+            {
+                words.words = Some(WordsImportCounts {
+                    added: counts.added,
+                    updated: counts.updated,
+                    unchanged: counts.unchanged,
+                });
             }
         }
         Ok(rep)
@@ -323,6 +400,441 @@ mod tests {
         let p = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&p);
         p
+    }
+
+    fn word(code: &str, text: &str, weight: i32) -> WordIo {
+        WordIo {
+            code: code.into(),
+            text: text.into(),
+            weight,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn replace_guards_empty_invalid_and_repeated_keys() {
+        let path = tmp("wind_dict_replace_guards.redb");
+        let s = Store::open(&path).unwrap();
+        s.import_user_words("wb", &[word("a", "甲", 88), word("a", "乙", 40)])
+            .unwrap();
+        let target = s.user_text_path("wb");
+        let original = std::fs::read(&target).unwrap();
+        for invalid in [
+            vec![],
+            vec![word("b", "新", 30), word("c", &"丙".repeat(10001), 10)],
+            vec![word("  ", "空码", 15)],
+        ] {
+            assert!(s.replace_user_words("wb", &invalid).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), original);
+            assert_eq!(s.count_user_words("wb").unwrap(), 2);
+        }
+        let rows = [
+            word("b", "丁", 14),
+            word("b", "丙", 16),
+            word("b", "丁", 16),
+        ];
+        let counts = s.replace_user_words("wb", &rows).unwrap();
+        assert_eq!((counts.added, counts.updated), (2, 1));
+        assert!(s.get_user_words("wb", "a").unwrap().is_empty());
+        let mut new_rows = s.get_user_words("wb", "b").unwrap();
+        new_rows.sort_by_key(|row| row.order);
+        assert_eq!(new_rows.len(), 2);
+        assert_eq!(new_rows[0].text, "丁");
+        assert_eq!(new_rows[0].weight, 16);
+        assert_eq!(new_rows[1].text, "丙");
+    }
+
+    #[test]
+    fn replace_validates_later_sections_before_writing_any_section() {
+        let path = tmp("wind_dict_replace_sections.redb");
+        let s = Store::open(&path).unwrap();
+        s.import_user_words("wb", &[word("a", "甲", 100)]).unwrap();
+        s.learn_temp_word("wb", "b", "乙", 50, 0).unwrap();
+        let d = DictWdict {
+            words: Some(vec![word("c", "丙", 60)]),
+            temp_words: Some(vec![word("d", "丁", 81)]),
+            freq: Some(vec![]),
+            ..Default::default()
+        };
+        let content = wdict::export_dict_sections(&d, "t", "wb", "codetable");
+        let sections = [
+            DictSection::UserWords,
+            DictSection::TempWords,
+            DictSection::Freq,
+        ];
+        let mut reject = |sec: DictSection, rows: Vec<WordIo>| {
+            if sec == DictSection::TempWords {
+                vec![]
+            } else {
+                rows
+            }
+        };
+        assert!(
+            s.import_dict_sections_wdict("wb", &content, &sections, true, &mut reject)
+                .is_err()
+        );
+        assert_eq!(s.get_user_words("wb", "a").unwrap().len(), 1);
+        assert_eq!(s.get_temp_words("wb", "b").unwrap().len(), 1);
+        s.record_freq("wb", "a", "甲").unwrap();
+        let report = s
+            .import_dict_sections_wdict("wb", &content, &sections, true, &mut pass_through)
+            .unwrap();
+        assert_eq!(report.sections.len(), 2, "空段不清空已有记录");
+        assert!(s.get_freq("wb", "a", "甲").unwrap().is_some());
+        assert!(s.get_user_words("wb", "a").unwrap().is_empty());
+        assert!(s.get_temp_words("wb", "b").unwrap().is_empty());
+        assert_eq!(s.get_user_words("wb", "c").unwrap().len(), 1);
+        assert_eq!(s.get_temp_words("wb", "d").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn replace_with_partial_rejection_keeps_all_accepted_homophones_and_new_weights() {
+        let path = tmp("wind_dict_replace_mix.redb");
+        let s = Store::open(&path).unwrap();
+        s.import_user_words(
+            "pinyin",
+            &[word("shen yan", "沈砚", 999), word("shen yan", "沈彦", 88)],
+        )
+        .unwrap();
+        let text = wdict::export_words_wdict(
+            &[
+                word("shen yan", "沈砚", 12),
+                word("wgkq", "工", 20),
+                word("shen yan", "沈言", 23),
+            ],
+            "t",
+        );
+        let report = s
+            .import_dict_sections_wdict(
+                "pinyin",
+                &text,
+                &[DictSection::UserWords],
+                true,
+                &mut |_, rows| rows.into_iter().filter(|r| r.code != "wgkq").collect(),
+            )
+            .unwrap();
+        let section = &report.sections[0];
+        assert_eq!((section.imported, section.skipped), (2, 1));
+        assert_eq!(s.count_user_words("pinyin").unwrap(), 2);
+        let mut actual = s.get_user_words("pinyin", "shenyan").unwrap();
+        actual.sort_by_key(|r| r.order);
+        assert_eq!(
+            actual
+                .iter()
+                .map(|r| (r.text.as_str(), r.weight))
+                .collect::<Vec<_>>(),
+            [("沈砚", 12), ("沈言", 23)]
+        );
+    }
+
+    #[test]
+    fn replace_empty_wdict_does_not_clear_any_section() {
+        let path = tmp("wind_dict_replace_empty.redb");
+        let s = Store::open(&path).unwrap();
+        s.import_user_words("wb", &[word("x", "旧", 99)]).unwrap();
+        s.learn_temp_word("wb", "m", "临时", 80, 0).unwrap();
+        s.pin_shadow("wb", "n", "固定", None, 3).unwrap();
+        s.record_freq("wb", "f", "原词").unwrap();
+        let sections = [
+            DictSection::UserWords,
+            DictSection::TempWords,
+            DictSection::Freq,
+            DictSection::Shadow,
+        ];
+        let before = s
+            .export_dict_sections_wdict("wb", &sections, "now", "codetable")
+            .unwrap();
+        let empty = DictWdict {
+            words: Some(vec![]),
+            temp_words: Some(vec![]),
+            freq: Some(vec![]),
+            shadow: Some(vec![]),
+        };
+        let text = wdict::export_dict_sections(&empty, "t", "wb", "codetable");
+        assert!(
+            s.import_dict_sections_wdict("wb", &text, &sections, true, &mut pass_through)
+                .is_err()
+        );
+        assert_eq!(
+            before,
+            s.export_dict_sections_wdict("wb", &sections, "now", "codetable")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn replace_wdict_writes_each_selected_section_once() {
+        use std::sync::{Arc, Mutex};
+        let path = tmp("wind_dict_replace_only_once.redb");
+        let s = Store::open(&path).unwrap();
+        let sections = [
+            DictSection::UserWords,
+            DictSection::TempWords,
+            DictSection::Freq,
+            DictSection::Shadow,
+        ];
+        s.import_user_words("wb", &[word("x", "主", 99)]).unwrap();
+        s.learn_temp_word("wb", "m", "临时", 80, 0).unwrap();
+        s.pin_shadow("wb", "n", "固定", None, 3).unwrap();
+        s.record_freq("wb", "f", "原词").unwrap();
+        let text = s
+            .export_dict_sections_wdict("wb", &sections, "t", "codetable")
+            .unwrap();
+        let thread = std::thread::current().id();
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let writes = paths.clone();
+        let _guard =
+            wind_userdata::text::fold::add_before_rename_path_hook(Box::new(move |path| {
+                if std::thread::current().id() == thread {
+                    writes
+                        .lock()
+                        .unwrap()
+                        .push(path.file_name().unwrap().to_str().unwrap().to_owned());
+                }
+            }));
+        let result = s
+            .import_dict_sections_wdict("wb", &text, &sections, true, &mut pass_through)
+            .unwrap();
+        assert_eq!(result.sections.len(), 4);
+        let paths = paths.lock().unwrap();
+        assert_eq!(paths.len(), 4, "每个目标应只提交一次：{paths:?}");
+        assert_eq!(
+            *paths,
+            [
+                "user.dict.yaml",
+                "temp.dict.yaml",
+                "freq.table.yaml",
+                "shadow.dict.yaml"
+            ]
+        );
+        assert_eq!(
+            s.export_dict_sections_wdict("wb", &sections, "t", "codetable")
+                .unwrap(),
+            text
+        );
+    }
+
+    #[test]
+    fn replace_wdict_late_shadow_conflict_reverts_previous_files_and_keeps_journal() {
+        late_conflict("wind_dict_late_conflict.redb", true);
+    }
+
+    #[test]
+    fn merge_wdict_late_shadow_conflict_reverts_previous_files_and_keeps_journal() {
+        late_conflict("wind_dict_late_merge_conflict.redb", false);
+    }
+
+    fn late_conflict(name: &str, replace: bool) {
+        let path = tmp(name);
+        let s = Store::open(&path).unwrap();
+        let sections = [
+            DictSection::UserWords,
+            DictSection::TempWords,
+            DictSection::Freq,
+            DictSection::Shadow,
+        ];
+        s.import_user_words("wb", &[word("a", "甲", 19)]).unwrap();
+        s.learn_temp_word("wb", "b", "乙", 80, 0).unwrap();
+        s.record_freq("wb", "c", "丙").unwrap();
+        s.pin_shadow("wb", "d", "丁", None, 3).unwrap();
+        let shadow = s.shadow_path("wb");
+        let user = s.user_text_path("wb");
+        let prior = std::fs::read(&user).unwrap();
+        let external = std::fs::read_to_string(&shadow)
+            .unwrap()
+            .replace('丁', "外改");
+        let import = DictWdict {
+            words: Some(vec![word("a", "新词", 1)]),
+            temp_words: Some(vec![word("b", "新临时词", 1)]),
+            freq: Some(vec![FreqIo {
+                code: "c".into(),
+                text: "新词频".into(),
+                count: 1,
+                last_used: 15,
+            }]),
+            shadow: Some(vec![wdict::ShadowActionIo {
+                code: "d".into(),
+                word: "新规则".into(),
+                action: "pin".into(),
+                position: 1,
+                cand_id: None,
+            }]),
+        };
+        let text = wdict::export_dict_sections(&import, "t", "wb", "codetable");
+        let race_path = shadow.clone();
+        let raced = external.clone();
+        let thread = std::thread::current().id();
+        let _guard =
+            wind_userdata::text::fold::add_before_rename_path_hook(Box::new(move |file| {
+                if std::thread::current().id() == thread && file == race_path {
+                    std::fs::write(file, &raced).unwrap();
+                }
+            }));
+        assert!(
+            s.import_dict_sections_wdict("wb", &text, &sections, replace, &mut pass_through)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&user).unwrap(), prior);
+        assert_eq!(std::fs::read_to_string(&shadow).unwrap(), external);
+        assert_eq!(s.get_user_words("wb", "a").unwrap()[0].text, "甲");
+        assert_eq!(s.get_temp_words("wb", "b").unwrap()[0].text, "乙");
+        assert!(s.get_freq("wb", "c", "丙").unwrap().is_some());
+        assert!(s.get_freq("wb", "c", "新词频").unwrap().is_none());
+        drop(_guard);
+        s.flush_user_data().unwrap();
+        drop(s);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.get_user_words("wb", "a").unwrap()[0].text, "甲");
+        assert_eq!(reopened.get_temp_words("wb", "b").unwrap()[0].text, "乙");
+        assert!(reopened.get_freq("wb", "c", "丙").unwrap().is_some());
+    }
+
+    #[test]
+    fn merge_wdict_preserves_homophones_comments_pending_words_and_associations() {
+        let path = tmp("wind_dict_merge_all_sections.redb");
+        let s = Store::open(&path).unwrap();
+        let sections = [
+            DictSection::UserWords,
+            DictSection::TempWords,
+            DictSection::Freq,
+            DictSection::Shadow,
+        ];
+        s.import_user_words("wb", &[word("a", "同", 20), word("a", "桐", 10)])
+            .unwrap();
+        s.pin_shadow("wb", "d", "原词", None, 3).unwrap();
+        s.delete_shadow("wb", "z", "旁组").unwrap();
+        s.learn_temp_word("wb", "b", "原临时词", 8, 0).unwrap();
+        s.record_freq("wb", "c", "原词频").unwrap();
+        s.record_assoc_pick("wb", "输入", "输入法").unwrap();
+        s.flush_user_data().unwrap();
+        let targets = [
+            "user.dict.yaml",
+            "temp.dict.yaml",
+            "freq.table.yaml",
+            "shadow.dict.yaml",
+        ];
+        let files = targets.map(|name| s.user_text_dir().join("wb").join(name));
+        for p in &files {
+            let raw = std::fs::read_to_string(p).unwrap();
+            std::fs::write(
+                p,
+                format!(
+                    "\u{feff}# 合并应保留注释\r\n{}",
+                    raw.replace("\r\n", "\n").replace('\n', "\r\n")
+                ),
+            )
+            .unwrap();
+        }
+        s.add_user_word("wb", "a", "童", 6, 0).unwrap();
+        s.learn_temp_word("wb", "x", "待提交", 89, 0).unwrap();
+        s.record_freq("wb", "c", "原词频").unwrap();
+        let import = DictWdict {
+            words: Some(vec![
+                word("a", "同", 5),
+                word("a", "桐", 70),
+                word("a", "铜", 19),
+                word("a", "铜", 3),
+            ]),
+            temp_words: Some(vec![word("b", "新词", 6)]),
+            freq: Some(vec![FreqIo {
+                code: "c".into(),
+                text: "原词频".into(),
+                count: 1,
+                last_used: 100,
+            }]),
+            shadow: Some(vec![wdict::ShadowActionIo {
+                code: "d".into(),
+                word: "新词".into(),
+                action: "pin".into(),
+                position: 1,
+                cand_id: None,
+            }]),
+        };
+        let text = wdict::export_dict_sections(&import, "t", "wb", "codetable");
+        let result = s
+            .import_dict_sections_wdict("wb", &text, &sections, false, &mut pass_through)
+            .unwrap();
+        assert_eq!(
+            result.sections[0].words,
+            Some(WordsImportCounts {
+                added: 1,
+                updated: 1,
+                unchanged: 2
+            })
+        );
+        for path in files {
+            let file = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                file.starts_with("\u{feff}# 合并应保留注释\r\n"),
+                "{}",
+                path.display()
+            );
+            assert!(
+                !file.replace("\r\n", "").contains('\n'),
+                "{}",
+                path.display()
+            );
+        }
+        let check = |s: &Store| {
+            let rows = s.get_user_words("wb", "a").unwrap();
+            assert_eq!(rows.len(), 4);
+            for (expected, weight) in [("同", 20), ("桐", 70), ("童", 6), ("铜", 19)] {
+                assert!(
+                    rows.iter()
+                        .any(|r| r.text == expected && r.weight == weight),
+                    "{expected}"
+                );
+            }
+            assert_eq!(s.get_temp_words("wb", "b").unwrap().len(), 2);
+            assert_eq!(s.get_temp_words("wb", "x").unwrap()[0].text, "待提交");
+            assert_eq!(s.get_freq("wb", "c", "原词频").unwrap().unwrap().count, 2);
+            assert_eq!(s.assoc_history("wb", "输入", 0).unwrap().len(), 1);
+            assert_eq!(
+                s.get_shadow_rules("wb", "d").unwrap().unwrap().pinned.len(),
+                2
+            );
+            assert!(
+                s.get_shadow_rules("wb", "z")
+                    .unwrap()
+                    .unwrap()
+                    .deleted
+                    .iter()
+                    .any(|w| w == "旁组")
+            );
+        };
+        check(&s);
+        drop(s);
+        check(&Store::open(&path).unwrap());
+    }
+
+    #[test]
+    fn replace_user_words_commits_once_and_does_not_overwrite_racing_edits() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let path = tmp("wind_dict_replace_commit.redb");
+        let s = Store::open(&path).unwrap();
+        s.import_user_words("wb", &[word("a", "甲", 100)]).unwrap();
+        let target = s.user_text_path("wb");
+        let other = target.clone();
+        let old = std::fs::read(&target).unwrap();
+        let thread = std::thread::current().id();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let writes = calls.clone();
+        let _guard = wind_userdata::text::fold::add_before_rename_hook(Box::new(move || {
+            if std::thread::current().id() != thread {
+                return;
+            }
+            if writes.fetch_add(1, Ordering::SeqCst) == 1 {
+                std::fs::write(&other, &old).unwrap();
+            }
+        }));
+        s.replace_user_words("wb", &[word("b", "乙", 20)]).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(s.replace_user_words("wb", &[word("c", "丙", 50)]).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(std::fs::read_to_string(&target).unwrap().contains('甲'));
     }
 
     /// **freq 段的 code 列也要带音节空格**，与 words / temp_words 两段同形；
@@ -435,9 +947,9 @@ mod tests {
         let _ = std::fs::remove_file(&path2);
     }
 
-    /// .wdict 不带联想历史：Freq 段 replace 导入时一并清空该方案的联想历史，merge 不动。
+    /// .wdict 不带联想历史：只替换词频不得连带删除无法还原的联想记录。
     #[test]
-    fn freq_replace_clears_assoc_history() {
+    fn freq_replace_preserves_assoc_history() {
         let path = tmp("wind_dict_freq_assoc.redb");
         let s = Store::open(&path).unwrap();
         s.record_freq("wb", "a", "工").unwrap();
@@ -460,9 +972,10 @@ mod tests {
         );
         s.import_dict_sections_wdict("wb", &text, &[DictSection::Freq], true, &mut pass_through)
             .unwrap();
-        assert!(
-            s.assoc_history("wb", "荷", 0).unwrap().is_empty(),
-            "replace 清本方案"
+        assert_eq!(
+            s.assoc_history("wb", "荷", 0).unwrap().len(),
+            1,
+            "replace 只影响选中的词频"
         );
         assert_eq!(
             s.assoc_history("py", "荷", 0).unwrap().len(),

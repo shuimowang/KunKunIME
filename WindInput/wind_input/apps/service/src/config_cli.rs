@@ -1,12 +1,13 @@
 //! `wind_input config ...` 命令行：配置的查看/读写/导入导出。
 //!
 //! - list/describe/get/export/check 纯本地（registry + Config，无需运行中的 core）。
-//! - set/import 优先经 RPC 发给运行中的 core（即时热重载），连不上则离线直写
+//! - set/import 优先经 RPC 发给运行中的 core（即时热重载），确认服务未启动时才离线写入
 //!   用户配置文件（下次启动生效）。
 //! - 写入前一律按 config_schema 注册表校验（未知键/类型/枚举越界即拒绝）。
 
 mod custom_check;
 
+use crate::cli_util::{RpcFailure, rpc};
 use serde_json::{Value, json};
 use wind_config::Config;
 use wind_config::config_schema::{
@@ -466,32 +467,35 @@ fn cmd_import(path: &str) -> i32 {
     apply_items(entries)
 }
 
-/// 把若干 `(key, value)` 写入配置：优先 RPC 让运行中的 core 即时热重载；
-/// 连不上则离线直写用户配置文件。
+/// set/import 都只提交一次。连接存在但无法确认结果时，禁止改走本地再次写入。
 fn apply_items(items: Vec<(String, toml::Value)>) -> i32 {
-    let json_items: Vec<Value> = items
+    let json_items: Result<Vec<_>, _> = items
         .iter()
-        .filter_map(|(k, v)| {
-            serde_json::to_value(v)
-                .ok()
-                .map(|jv| json!({ "key": k, "value": jv }))
-        })
+        .map(|(k, v)| serde_json::to_value(v).map(|value| json!({ "key": k, "value": value })))
         .collect();
+    let Ok(json_items) = json_items else {
+        eprintln!("无法编码配置项，未提交更改。");
+        return 1;
+    };
+    let reply = rpc("config.setItems", json!({ "items": json_items }));
+    finish_apply(items, reply, Config::set_user_values)
+}
 
-    match wind_rpc::client::call(
-        wind_config::variant::pipe_suffix(),
-        "config.setItems",
-        json!({ "items": json_items }),
-    ) {
+fn finish_apply(
+    items: Vec<(String, toml::Value)>,
+    reply: Result<Value, RpcFailure>,
+    write_offline: impl FnOnce(Vec<(Vec<String>, toml::Value)>) -> anyhow::Result<()>,
+) -> i32 {
+    match reply {
         Ok(res) => {
             let restart = res
                 .get("needsRestart")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let applied = res
-                .get("applied")
-                .and_then(Value::as_u64)
-                .unwrap_or(items.len() as u64);
+            let Some(applied) = res.get("applied").and_then(Value::as_u64) else {
+                eprintln!("服务未返回已应用数量，请先核对当前配置。");
+                return 1;
+            };
             // 正常情况 CLI 已预校验，skipped 应为空；防御性呈现 core 的跳过项。
             let skipped = res
                 .get("skipped")
@@ -508,24 +512,28 @@ fn apply_items(items: Vec<(String, toml::Value)>) -> i32 {
             } else {
                 "（已热重载）"
             };
+            if !skipped.is_empty() || applied != items.len() as u64 {
+                eprintln!("服务已应用 {applied}/{} 项，请核对未应用的配置。", items.len());
+                return 1;
+            }
             println!("✓ 已应用 {applied} 项{note}");
-            // 全部被跳过（一个都没应用）视为失败。
-            if applied == 0 && !skipped.is_empty() {
-                1
-            } else {
-                0
-            }
+            0
         }
-        Err(_) => {
-            // core 未运行：离线直写，下次启动生效。
-            for (k, v) in &items {
-                let parts: Vec<&str> = k.split('.').collect();
-                if let Err(e) = Config::set_user_value(&parts, v.clone()) {
-                    eprintln!("写入 {k} 失败: {e}");
-                    return 1;
-                }
+        Err(RpcFailure::Remote(error)) => {
+            eprintln!("配置请求未能确认，未尝试离线写入。{error:#}");
+            1
+        }
+        Err(RpcFailure::Offline) => {
+            let count = items.len();
+            let values = items
+                .into_iter()
+                .map(|(k, v)| (k.split('.').map(str::to_owned).collect(), v))
+                .collect();
+            if let Err(e) = write_offline(values) {
+                eprintln!("离线写入配置失败。{e:#}");
+                return 1;
             }
-            println!("✓ 已写入 {} 项（core 未运行，下次启动生效）", items.len());
+            println!("✓ 已写入 {count} 项（core 未运行，下次启动生效）");
             0
         }
     }
@@ -571,6 +579,42 @@ fn format_value(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_writes_never_replay_rejected_or_ambiguous_requests() {
+        let batch = vec![("ui.candidate.per_page".into(), toml::Value::Integer(5))];
+        for reply in [
+            Err(RpcFailure::Remote(anyhow::anyhow!("目标副本不匹配"))),
+            Err(RpcFailure::Remote(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())),
+            Ok(Value::Null),
+            Ok(json!({"applied": 0, "skipped": [{"key":"ui.candidate.per_page"}]})),
+        ] {
+            let status = finish_apply(batch.clone(), reply, |_| panic!("unexpected disk write"));
+            assert_eq!(status, 1);
+        }
+        let ok = Ok(json!({"applied": 1, "skipped": []}));
+        assert_eq!(finish_apply(batch, ok, |_| panic!("duplicate write")), 0);
+    }
+
+    #[test]
+    fn config_offline_commits_a_whole_validated_batch_once() {
+        let batch = vec![
+            ("ui.candidate.per_page".into(), toml::Value::Integer(5)),
+            ("input.url.enabled".into(), toml::Value::Boolean(true)),
+        ];
+        let mut wrote = false;
+        let status = finish_apply(batch, Err(RpcFailure::Offline), |values| {
+            assert_eq!(values.len(), 2);
+            assert_eq!(values[0].0, ["ui", "candidate", "per_page"]);
+            assert_eq!(values[0].1, toml::Value::Integer(5));
+            assert_eq!(values[1].0, ["input", "url", "enabled"]);
+            assert_eq!(values[1].1, toml::Value::Boolean(true));
+            wrote = true;
+            Ok(())
+        });
+        assert_eq!(status, 0);
+        assert!(wrote);
+    }
 
     #[test]
     fn parse_value_typed_by_registry() {

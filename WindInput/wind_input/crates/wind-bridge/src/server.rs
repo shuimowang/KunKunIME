@@ -542,6 +542,14 @@ pub(crate) fn dispatch_command(
                 mgr.note_focus(ctx.conn_id, ctx.pid);
             }
             if let Ok(fg) = decode_focus_gained(payload) {
+                handler.handle_focus_document(
+                    fg.client_token,
+                    wind_ipc::codec::focus_input_state(payload)
+                        .and_then(wind_ipc::codec::decode_document_epoch),
+                );
+                if let Some(caps) = wind_ipc::codec::decode_focus_caps_lock(payload) {
+                    handler.handle_caps_snapshot(caps);
+                }
                 // 同步 caret（首键前必须就绪，纯字段写入，对齐 Go applyFocusGainedCaret）。
                 // ⚠ 必须走 handle_focus_gained_caret 而**不是** handle_caret_update：
                 // 后者带副作用（消费首显等待 → 立即显示候选），会让焦点事件那一刻的
@@ -613,6 +621,13 @@ pub(crate) fn dispatch_command(
             #[cfg(windows)]
             if let Some(mgr) = host_render {
                 mgr.note_focus(ctx.conn_id, ctx.pid);
+            }
+            handler.handle_focus_document(
+                token,
+                payload.get(8..).and_then(wind_ipc::codec::decode_document_epoch),
+            );
+            if let Some(caps) = payload.get(8..).and_then(wind_ipc::codec::decode_caps_lock) {
+                handler.handle_caps_snapshot(caps);
             }
             // handler 内部完成 activation + push ActivationStatusPush
             handler.handle_ime_activated(token);

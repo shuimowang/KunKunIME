@@ -114,6 +114,7 @@ fn weight_in(line: &str, weight_col: Option<usize>) -> i32 {
 /// Explicit edit of the selected dictionary key; both representations may name the same row.
 pub struct WordEdit<'a> {
     pub old: (&'a str, &'a str),
+    pub old_weight: Option<i32>,
     pub new: (&'a str, &'a str),
     pub boundary: u64,
     pub weight: i32,
@@ -168,6 +169,10 @@ impl WordEdit<'_> {
             .iter()
             .filter(|e| e.code == old_code && e.text == old_text)
         {
+            anyhow::ensure!(
+                self.old_weight.is_none_or(|w| w == entry.weight),
+                "原词条权重已变化，请刷新后再编辑。"
+            );
             found = true;
             let line = &mut lines[entry.line];
             if code != old_code

@@ -215,6 +215,40 @@ function Test-InstallWriteAccess([string]$Root) {
     }
 }
 
+# The service and MCP clients share an EXE. Only the service can be stopped
+# through system.stopForUninstall. A hidden MCP client must never be mistaken
+# for a settings window or discovered only after removing TSF registration.
+function Test-ServiceProcess($Process) {
+    try {
+        $row = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId=" + [int]$Process.Id) -Property CommandLine -ErrorAction Stop
+        return [bool]($row -and $row.CommandLine -match '^\s*(?:"[^"]+"|[^\s]+)\s+"?--(?:service|restarted)"?(?:\s|$)')
+    } catch { return $false }
+}
+
+function Get-SettingsWindows($Plan) {
+    $windows = @()
+    foreach ($p in @(Get-Process -Name KunKunIME -ErrorAction SilentlyContinue)) {
+        if ($p.Path -ne $Plan.Exe -or $p.HasExited -or (Test-ServiceProcess $p)) { continue }
+        if (-not $p.MainWindowHandle) {
+            throw '此安装仍有后台客户端（例如 MCP）在使用。请先断开客户端再卸载，当前输入法尚未移除。'
+        }
+        $windows += $p
+    }
+    return $windows
+}
+
+function Confirm-RemovalAccess($Plan) {
+    Test-InstallWriteAccess $Plan.Root
+    # An unwritable Installed Apps key must not be discovered after deletion.
+    $parent = Get-UninstallRegistryParent
+    if ($parent) { $parent.Dispose() }
+    foreach ($path in @($Plan.Manifest, $Plan.Exe)) {
+        if (([IO.File]::GetAttributes((Assert-PlainPath $path)) -band [IO.FileAttributes]::ReadOnly)) {
+            throw "程序或清单为只读，未移除当前输入法。请检查文件属性：$path"
+        }
+    }
+}
+
 function Complete-Uninstall($Plan) {
     # Check access before removing the last executable. Keep the entry and manifest usable on failure.
     $parent = Get-UninstallRegistryParent
@@ -263,26 +297,29 @@ function Start-KunKunUninstall {
         $erase = Show-UninstallPrompt $plan $scope $status.machineNeeded
         if ($null -eq $erase) { return }
         Confirm-PackageIdentity $plan
-        Test-InstallWriteAccess $plan.Root
+        Confirm-RemovalAccess $plan
         $now = (Invoke-KunKunCli $plan.Exe $statusArgs) | ConvertFrom-Json
         if ($status.foreignRegistration -ne $now.foreignRegistration -or $status.machineNeeded -ne $now.machineNeeded) {
             throw 'Windows 输入法注册发生变化，请重新打开卸载向导。'
         }
         # Ask only settings windows belonging to this exact installation to save and close.
-        $localWindows = Get-Process -Name KunKunIME -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $plan.Exe -and $_.MainWindowHandle }
+        $localWindows = @(Get-SettingsWindows $plan)
         foreach ($p in $localWindows) {
             if (-not $p.CloseMainWindow() -or -not $p.WaitForExit(6000)) { throw '请先关闭困困输入法设置窗口再重试。' }
         }
-        if (-not $status.foreignRegistration) {
-            $null = Invoke-KunKunCli $plan.Exe @('system','register-ime','unregister-user')
-        }
+        # No change to registration, associations, data or the running backend
+        # until the clients have been checked and UAC has succeeded.
+        if (@(Get-SettingsWindows $plan).Count) { throw '仍有设置窗口在使用当前输入法，请关闭后重试。' }
         if (-not $status.foreignRegistration -and $status.machineNeeded) {
             try {
                 $machine = Start-Process -FilePath $plan.Exe -ArgumentList @('system','register-ime','unregister-machine') -Verb RunAs -WindowStyle Hidden -Wait -PassThru
             } catch {
-                throw "当前账户的困困输入法选项已移除，程序文件仍在。Windows 未完成系统组件卸载，请重新打开向导。$($_.Exception.Message)"
+                throw "未获管理员授权，当前用户的输入法和程序文件已保留。$($_.Exception.Message)"
             }
             if ($machine.ExitCode -ne 0) { throw 'Windows 输入法组件未能全部移除。请关闭正在使用它的应用，再从同一目录重试。' }
+        }
+        if (-not $status.foreignRegistration) {
+            $null = Invoke-KunKunCli $plan.Exe @('system','register-ime','unregister-user')
         }
         $null = Invoke-KunKunCli $plan.Exe @('system','register-ime','unregister-associations')
         $null = Invoke-KunKunCli $plan.Exe @('system','uninstall','--stop-service')

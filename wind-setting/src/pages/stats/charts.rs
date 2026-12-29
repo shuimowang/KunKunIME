@@ -11,7 +11,7 @@
 use std::rc::Rc;
 
 use windui::core::{EventCtx, Widget};
-use windui::event::{Event, PointerKind};
+use windui::event::{Event, Key, KeyEvent, PointerKind};
 use windui::geometry::{Color, Rect, Size};
 use windui::prelude::*;
 use windui::render::{Canvas, Paint};
@@ -196,6 +196,42 @@ fn grid_for(width: f32, days: usize, first_weekday: usize) -> Grid {
     }
 }
 
+/// Give each chart a single tab stop. The keyboard cursor is independent of
+/// hover, so moving a mouse or leaving the chart never changes what is read.
+fn chart_step(
+    key: &KeyEvent,
+    current: usize,
+    first: usize,
+    last: usize,
+    stride: usize,
+) -> Option<usize> {
+    if !key.pressed || key.ctrl || key.alt || key.shift || key.meta || first > last {
+        return None;
+    }
+    let next = match key.key {
+        Key::Home => first,
+        Key::End => last,
+        Key::Left => current.saturating_sub(stride),
+        Key::Right => current.saturating_add(stride),
+        Key::Up if stride == 7 => current.saturating_sub(1),
+        Key::Down if stride == 7 => current.saturating_add(1),
+        _ => return None,
+    };
+    Some(next.clamp(first, last))
+}
+
+#[cfg(target_os = "windows")]
+fn chart_accessibility(label: &str, value: String, help: &str) -> windui::accesskit::Node {
+    use windui::accesskit::{Action, Node, Role};
+    let mut node = Node::new(Role::Group);
+    node.set_label(label);
+    node.set_value(value.replace('\n', "，"));
+    node.set_description(help);
+    node.set_read_only();
+    node.add_action(Action::Focus);
+    node
+}
+
 /// 日历热力图：一列一周、一行一个星期几，格子深浅表示当日输入量。
 ///
 /// 用自绘而非 180+ 个 `Element`：其一，节点与信号数会随天数线性膨胀；
@@ -206,11 +242,19 @@ struct Heatmap {
     days: Rc<Vec<(String, u32)>>,
     /// 首日的周内序号（周一 = 0）。
     first_weekday: usize,
+    first_visible: std::cell::Cell<usize>,
+    cursor: Option<usize>,
     /// 当前命中的天索引，`tooltip()` 据此给文案。
     last_hit: std::cell::Cell<Option<usize>>,
 }
 
 impl Heatmap {
+    fn active_day(&self) -> Option<usize> {
+        let last = self.days.len().checked_sub(1)?;
+        let first = self.first_visible.get().min(last);
+        Some(self.cursor.unwrap_or(last).clamp(first, last))
+    }
+
     /// 网格总高度（7 行 + 间距 + 图例带）。
     fn height_of(g: &Grid) -> f32 {
         7.0 * g.step - CELL_GAP + LEGEND_GAP + LEGEND_BAND_H
@@ -271,6 +315,19 @@ impl Heatmap {
 }
 
 impl Widget for Heatmap {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<windui::accesskit::Node> {
+        Some(chart_accessibility(
+            "输入日历",
+            self.describe(self.active_day()?)?,
+            "上下键逐日查看，左右键逐周查看，Home 和 End 跳到首尾。",
+        ))
+    }
+
+    fn focusable(&self) -> bool {
+        !self.days.is_empty()
+    }
+
     fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         let g = grid_for(avail.w as f32, self.days.len(), self.first_weekday);
         Size::new(avail.w, Self::height_of(&g).ceil() as i32)
@@ -280,7 +337,7 @@ impl Widget for Heatmap {
         &self,
         _bounds: Rect,
         content: Rect,
-        _focused: bool,
+        focused: bool,
         _enabled: bool,
         canvas: &mut dyn Canvas,
         _style: &Style,
@@ -288,6 +345,8 @@ impl Widget for Heatmap {
         let dark = dark_sig().get();
         let scale = if dark { HEAT_DARK } else { HEAT_LIGHT };
         let g = grid_for(content.w as f32, self.days.len(), self.first_weekday);
+        self.first_visible.set(g.skip_days);
+        let active = if focused { self.active_day() } else { None };
         let (ox, oy) = (content.x as f32, content.y as f32);
         let label_color = Color::hex(if dark { 0x8B949E } else { 0x8C959F });
         let radius = (g.cell * 0.18).clamp(1.5, 3.0);
@@ -313,6 +372,17 @@ impl Widget for Heatmap {
                 radius,
                 &Paint::fill(Color::hex(scale[data::heat_level(*chars)])),
             );
+            if active == Some(i) {
+                canvas.stroke_round_rect(
+                    ox + WEEKDAY_W + col as f32 * g.step,
+                    oy + row as f32 * g.step,
+                    g.cell,
+                    g.cell,
+                    radius,
+                    2.0,
+                    &Paint::fill(windui::theme::current().palette.text),
+                );
+            }
         }
 
         // 图例带：左侧悬停说明、右侧「少 ▢▢▢▢▢ 多」，与网格拉开 LEGEND_GAP。
@@ -321,6 +391,17 @@ impl Widget for Heatmap {
         // 可用宽度（820px 下网格右缘比内容区右缘靠左约 90px）。若按内容区右对齐，图例会
         // 孤零零悬在网格右侧的空白之下，看着像"上方缺了一块"。
         let band_y = oy + 7.0 * g.step - CELL_GAP + LEGEND_GAP;
+        if let Some(selected) = active.and_then(|idx| self.describe(idx)) {
+            Self::text_at(
+                canvas,
+                &selected.replace('\n', "  "),
+                TextBox::new(ox, band_y, content.w as f32, LEGEND_BAND_H),
+                windui::theme::current().palette.text,
+                Align::Start,
+                12.0,
+            );
+            return;
+        }
         let legend_y = band_y + (LEGEND_BAND_H - g.cell) / 2.0;
         let box_step = g.cell + CELL_GAP;
         let boxes_w = 5.0 * box_step - CELL_GAP;
@@ -345,6 +426,18 @@ impl Widget for Heatmap {
     }
 
     fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
+        if let Event::Key(key) = ev {
+            let Some(current) = self.active_day() else {
+                return false;
+            };
+            let first = self.first_visible.get().min(self.days.len() - 1);
+            if let Some(next) = chart_step(key, current, first, self.days.len() - 1, 7) {
+                self.cursor = Some(next);
+                ctx.mark_dirty();
+                return true;
+            }
+            return false;
+        }
         let Event::Pointer(p) = ev else { return false };
         let hit = match p.kind {
             PointerKind::Move | PointerKind::Enter => {
@@ -375,6 +468,8 @@ pub fn heatmap(days: Vec<(String, u32)>, first_weekday: usize) -> Element {
         .widget(Heatmap {
             days: Rc::new(days),
             first_weekday,
+            first_visible: std::cell::Cell::new(0),
+            cursor: None,
             last_hit: std::cell::Cell::new(None),
         })
         .width_match()
@@ -400,11 +495,17 @@ struct HourBars {
     hours: [u32; 24],
     /// 当日总量（算占比用；恒等于 hours 之和，但由调用方给以免重复求和）。
     total: u32,
+    cursor: Option<usize>,
     /// 当前命中的时段，`tooltip()` 据此给文案。
     last_hit: std::cell::Cell<Option<usize>>,
 }
 
 impl HourBars {
+    fn active_hour(&self) -> usize {
+        self.cursor
+            .unwrap_or_else(|| self.hours.iter().rposition(|&count| count > 0).unwrap_or(0))
+    }
+
     /// 第 `i` 根柱子的左边界与宽度。
     fn bar_x(width: f32, i: usize) -> (f32, f32) {
         let step = width / 24.0;
@@ -426,6 +527,19 @@ impl HourBars {
 }
 
 impl Widget for HourBars {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<windui::accesskit::Node> {
+        Some(chart_accessibility(
+            "今日分时输入量",
+            self.describe(self.active_hour())?,
+            "左右键逐小时查看，Home 和 End 跳到首尾。",
+        ))
+    }
+
+    fn focusable(&self) -> bool {
+        true
+    }
+
     fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(avail.w, (HOUR_AREA_H + HOUR_LABEL_H) as i32)
     }
@@ -434,7 +548,7 @@ impl Widget for HourBars {
         &self,
         _bounds: Rect,
         content: Rect,
-        _focused: bool,
+        focused: bool,
         _enabled: bool,
         canvas: &mut dyn Canvas,
         _style: &Style,
@@ -459,6 +573,25 @@ impl Widget for HourBars {
             canvas.fill_round_rect(ox + bx, base - h, bw, h, 2.0, &Paint::fill(color));
         }
 
+        // Reuse the axis band for a keyboard readout without moving the chart.
+        if focused {
+            let index = self.active_hour();
+            let (x, bw) = Self::bar_x(w, index);
+            let text = windui::theme::current().palette.text;
+            canvas.stroke_round_rect(ox + x, oy, bw, HOUR_AREA_H, 2.0, 1.5, &Paint::fill(text));
+            if let Some(selected) = self.describe(index) {
+                Heatmap::text_at(
+                    canvas,
+                    &selected.replace('\n', "  "),
+                    TextBox::new(ox, base, w, HOUR_LABEL_H),
+                    text,
+                    Align::Start,
+                    12.0,
+                );
+            }
+            return;
+        }
+
         // 刻度：每 3 小时一个，标在对应柱子下方。
         for t in HOUR_TICKS {
             let (bx, _) = Self::bar_x(w, t);
@@ -468,6 +601,14 @@ impl Widget for HourBars {
     }
 
     fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
+        if let Event::Key(key) = ev {
+            if let Some(next) = chart_step(key, self.active_hour(), 0, self.hours.len() - 1, 1) {
+                self.cursor = Some(next);
+                ctx.mark_dirty();
+                return true;
+            }
+            return false;
+        }
         let Event::Pointer(p) = ev else { return false };
         let hit = match p.kind {
             PointerKind::Move | PointerKind::Enter => {
@@ -498,6 +639,7 @@ pub fn hour_bars(hours: [u32; 24], total: u32) -> Element {
         .widget(HourBars {
             hours,
             total,
+            cursor: None,
             last_hit: std::cell::Cell::new(None),
         })
         .width_match()
@@ -515,6 +657,8 @@ mod tests {
         Heatmap {
             days: Rc::new(v),
             first_weekday: fw,
+            first_visible: std::cell::Cell::new(0),
+            cursor: None,
             last_hit: std::cell::Cell::new(None),
         }
     }
@@ -655,8 +799,69 @@ mod tests {
         HourBars {
             hours,
             total: hours.iter().sum(),
+            cursor: None,
             last_hit: std::cell::Cell::new(None),
         }
+    }
+
+    #[test]
+    fn accessibility_chart_navigation_stays_on_visible_days_and_hours() {
+        let k = KeyEvent::pressed;
+        assert_eq!(chart_step(&k(Key::Left), 12, 7, 20, 7), Some(7));
+        assert_eq!(chart_step(&k(Key::Right), 12, 7, 20, 7), Some(19));
+        assert_eq!(chart_step(&k(Key::Up), 9, 7, 20, 7), Some(8));
+        assert_eq!(chart_step(&k(Key::Down), 9, 7, 20, 7), Some(10));
+        assert_eq!(chart_step(&k(Key::Home), 12, 7, 20, 7), Some(7));
+        assert_eq!(chart_step(&k(Key::End), 12, 7, 20, 7), Some(20));
+        assert_eq!(chart_step(&k(Key::Right), 23, 0, 23, 1), Some(23));
+        assert_eq!(chart_step(&k(Key::Left), 6, 0, 23, 1), Some(5));
+        assert_eq!(chart_step(&k(Key::Tab), 6, 0, 23, 1), None);
+        let mut ctrl = k(Key::Right);
+        ctrl.ctrl = true;
+        assert_eq!(chart_step(&ctrl, 6, 0, 23, 1), None);
+        let mut hm = map_of(21, 0);
+        assert_eq!(hm.active_day(), Some(20));
+        hm.cursor = Some(2);
+        hm.first_visible.set(7);
+        assert_eq!(hm.active_day(), Some(7));
+        assert!(!map_of(0, 0).focusable());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn accessibility_chart_values_follow_keyboard_selection_without_hover() {
+        use windui::accesskit::{Action, Role};
+        use windui::core::Tree;
+        let mut hours = [0u32; 24];
+        hours[9] = 300;
+        hours[14] = 700;
+        let mut tree = Tree::new();
+        let root = Element::col()
+            .child(heatmap(
+                (0..7)
+                    .map(|n| (format!("2026-01-{:02}", n + 5), n * 11))
+                    .collect(),
+                0,
+            ))
+            .child(hour_bars(hours, 1000))
+            .build(&mut tree);
+        tree.root = Some(root);
+        tree.layout_root(Size::new(500, 350), &mut windui::text::NullTextEngine);
+        let order = tree.focusable_order();
+        assert_eq!(order.len(), 2);
+        let [days, hours] = [order[0], order[1]];
+        let read = |tree: &Tree, id| tree.get(id).unwrap().widget.accessibility_node().unwrap();
+        let calendar = read(&tree, days);
+        assert_eq!(calendar.role(), Role::Group);
+        assert!(calendar.is_read_only() && calendar.supports_action(Action::Focus));
+        assert!(calendar.value().unwrap().contains("66 字"));
+        tree.dispatch_key(KeyEvent::pressed(Key::Up), Some(days));
+        assert!(read(&tree, days).value().unwrap().contains("55 字"));
+        let latest = read(&tree, hours);
+        assert!(latest.value().unwrap().contains("14:00"));
+        assert!(latest.value().unwrap().contains("70.0%"));
+        tree.dispatch_key(KeyEvent::pressed(Key::Left), Some(hours));
+        assert!(read(&tree, hours).value().unwrap().contains("13:00"));
     }
 
     /// 24 根柱子必须铺满且不溢出可用宽度。

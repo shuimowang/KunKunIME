@@ -65,7 +65,7 @@ try {
 
     $protected = @(
         'portable_mode', 'userdata/config.toml', 'userdata/data/pinyin/dicts/小说人物.dict.yaml',
-        'data_custom/个人词表.txt', 'data_custom/custom.toml'
+        'data_custom/个人词表.txt', 'data_custom/custom.toml', 'data_custom/config.toml'
     )
     $dict = Join-Path $app $protected[2]
     $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dict))
@@ -74,6 +74,7 @@ try {
     [IO.File]::WriteAllText($dict, "---`nname: 小说人物`ncolumns: [code, text, weight]`n...`nshen yan`t沈晏`t1000`nshen yan`t沈砚`t900`n")
     [IO.File]::WriteAllText((Join-Path $app $protected[3]), '个人词条')
     [IO.File]::AppendAllText((Join-Path $app $protected[4]), "`n# local customization`n")
+    [IO.File]::AppendAllText((Join-Path $app $protected[5]), "`n# locally documented defaults`n")
     $before = Get-Inventory $app
     $dll = Join-Path $app 'kunkun_tsf.dll'
     $priorDll = Join-Path $testDir 'prior-tsf.dll'
@@ -88,7 +89,9 @@ try {
     } finally { $locked.Dispose() }
     Assert-Inventory $before (Get-Inventory $app) 'Failed update'
 
-    Invoke-TestUpgrade $packageHash
+    $notice = [KunkunPackageUpgrade]::ApplyWithNotice($exe, $newZip.FullName, $newVersion, $packageHash, $newZip.Length)
+    Assert-Condition ($notice.Contains('data_custom/config.toml') -and $notice.Contains('词组最多超出')) 'Skipped settings must be explained.'
+    Assert-Condition ($notice.Contains('data_custom/custom.toml') -and !$notice.Contains('userdata/')) 'Report only affected package files.'
     Assert-Condition ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -eq $newVersion) 'The program was not upgraded in place.'
     $after = Get-Inventory $app
     foreach ($file in $protected) {

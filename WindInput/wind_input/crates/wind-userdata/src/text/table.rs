@@ -150,6 +150,13 @@ pub fn render_table(columns: &[&str], kind: &str, rows: &[Vec<String>]) -> Strin
     s
 }
 
+/// 一次词库导入对候选规则的修改。合并时必须在小表锁内重放，避免用旧缓存
+/// 覆盖用户刚刚保存的同码候选。每组补丁只涉及一个实际导入的编码。
+pub enum TableImport {
+    Replace(Vec<Vec<String>>),
+    Merge(Box<dyn FnOnce(&TableDoc) -> anyhow::Result<Vec<GroupEdit>>>),
+}
+
 /// 一组编辑：分组键的取值（按 `group_cols` 序）与该组的新行全集（按 `columns` 列序）。
 pub type GroupEdit = (Vec<String>, Vec<Vec<String>>);
 
@@ -187,16 +194,51 @@ pub fn patch_groups(
         .iter()
         .map(|c| col(&doc, c).ok_or_else(|| ParseError::BadHeader(format!("缺列 {c}"))))
         .collect::<Result<_, _>>()?;
+    // 候选规则按码成组重写，不能按行号拷贝自定义列，否则新的置顶词会
+    // 接收别人的备注。静态词按文本匹配，动态词按其稳定 id 匹配。
+    fn shadow_key<'a>(code: &'a str, text: &'a str, id: &'a str) -> (&'a str, bool, &'a str) {
+        (code, !id.is_empty(), if id.is_empty() { text } else { id })
+    }
+    let mut extended = std::collections::HashMap::new();
+    if kind == "shadow"
+        && doc
+            .columns
+            .iter()
+            .any(|name| !columns.contains(&name.as_str()))
+    {
+        for r in &doc.rows {
+            let key = shadow_key(
+                doc.get(r, "code"),
+                doc.get(r, "text"),
+                doc.get(r, "cand_id"),
+            );
+            extended.entry(key).or_insert(r);
+        }
+    }
     // 新行（按 columns 列序）→ 文件列序的一行文本
     let render_row = |r: &Vec<String>| -> String {
+        let field = |name: &str| {
+            columns
+                .iter()
+                .position(|c| *c == name)
+                .and_then(|i| r.get(i))
+                .map(String::as_str)
+        };
+        let old = if extended.is_empty() {
+            None
+        } else {
+            extended.get(&shadow_key(
+                field("code").unwrap_or_default(),
+                field("text").unwrap_or_default(),
+                field("cand_id").unwrap_or_default(),
+            ))
+        };
         doc.columns
             .iter()
             .map(|fc| {
-                let v = columns
-                    .iter()
-                    .position(|c| c == fc)
-                    .and_then(|i| r.get(i))
-                    .map_or("", String::as_str);
+                let v = field(fc)
+                    .or_else(|| old.map(|row| doc.get(row, fc)))
+                    .unwrap_or_default();
                 escape_field(doc.escape, v)
             })
             .collect::<Vec<_>>()
@@ -399,6 +441,73 @@ impl TextTable {
         self.install(st, &out)
     }
 
+    /// 锁住小表，与主库及词频共同提交。在全部文件落盘前，不发布新的候选调整。
+    pub(crate) fn with_import(
+        &self,
+        input: TableImport,
+        commit: impl FnOnce(super::fold::Replacement) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut st = self.lock();
+        self.reload_locked(&mut st)?;
+        anyhow::ensure!(
+            !st.isolated,
+            "{} 无法解析，请先修复或删除它",
+            self.path.display()
+        );
+        let original = super::fold::read_text(&self.path)?.map(|(bytes, _)| bytes);
+        anyhow::ensure!(
+            super::fold::fingerprint(original.as_deref()) == st.fp,
+            "{} 已在外部修改，已取消导入",
+            self.path.display()
+        );
+        let (content, expected) = match input {
+            TableImport::Replace(rows) => {
+                (render_table(self.columns, self.kind, &rows), rows.len())
+            }
+            TableImport::Merge(build) => {
+                let edits = build(&st.doc)?;
+                anyhow::ensure!(
+                    edits.iter().all(|(key, _)| key.len() == 1),
+                    "候选规则缺少编码"
+                );
+                let keys: std::collections::BTreeSet<_> =
+                    edits.iter().map(|(key, _)| key[0].as_str()).collect();
+                let kept = st
+                    .doc
+                    .rows
+                    .iter()
+                    .filter(|r| !keys.contains(st.doc.get(r, "code")))
+                    .count();
+                let expected = kept + edits.iter().map(|(_, rows)| rows.len()).sum::<usize>();
+                let patched = patch_groups(
+                    original.as_deref().unwrap_or_default(),
+                    &self.path,
+                    &["code"],
+                    &edits,
+                    self.columns,
+                    self.kind,
+                )
+                .map_err(|e| anyhow::anyhow!("合并候选规则失败：{e:?}"))?;
+                (String::from_utf8(patched)?, expected)
+            }
+        };
+        let doc = parse_table(content.as_bytes(), &self.path)
+            .map_err(|e| anyhow::anyhow!("导入内容解析失败：{e:?}"))?;
+        anyhow::ensure!(
+            !doc.rows.is_empty() && doc.rows.len() == expected,
+            "候选调整回读校验未通过，已取消导入"
+        );
+        let fp = super::fold::fingerprint(Some(content.as_bytes()));
+        commit(super::fold::Replacement {
+            path: self.path.clone(),
+            original,
+            content,
+        })?;
+        st.fp = fp;
+        st.doc = Arc::new(doc);
+        Ok(())
+    }
+
     /// 整文件替换（清空 / 还原 / 迁移）：不复核指纹，隔离的文件也照样替换。
     pub fn replace_all(&self, rows: &[Vec<String>]) -> anyhow::Result<()> {
         let mut st = self.lock();
@@ -517,6 +626,35 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "\u{feff}---\r\ncolumns: [code, text, action, position, cand_id]\r\nwind: {kind: shadow, escape: true}\r\n...\r\n# 我的规则\r\naa\t共\tpin\t1\t\r\ncc\t从\tpin\t2\t\r\nzz\t在\tdelete\t\t\r\n"
         );
+    }
+
+    #[test]
+    fn import_patch_keeps_shadow_notes_with_the_original_candidate() {
+        let src = "---\ncolumns: [text, code, action, note, position, cand_id]\nwind: {kind: shadow}\n...\n旧词\taa\tpin\t不要丢\t1\t\n昨天\taa\tpin\t每日\t2\tdate\n";
+        let edits = vec![(
+            row(&["aa"]),
+            vec![
+                row(&["aa", "新词", "pin", "0", ""]),
+                row(&["aa", "今天", "pin", "1", "date"]),
+                row(&["aa", "旧词", "pin", "2", ""]),
+            ],
+        )];
+        let out = patch_groups(
+            src.as_bytes(),
+            Path::new("s"),
+            &["code"],
+            &edits,
+            COLS,
+            "shadow",
+        )
+        .unwrap();
+        let doc = parse_table(&out, Path::new("s")).unwrap();
+        let notes = doc
+            .rows
+            .iter()
+            .map(|r| doc.get(r, "note"))
+            .collect::<Vec<_>>();
+        assert_eq!(notes, ["", "每日", "不要丢"]);
     }
 
     /// 新文件：渲染表头（含 `# no comment`），按给定列序输出；新行按文件列序（列序不同也对）。

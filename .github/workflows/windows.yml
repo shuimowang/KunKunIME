@@ -119,6 +119,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path WindInput/wind_input/Cargo.toml --profile $env:KUNKUN_CARGO_PROFILE -p wind_service --bin KunKunIME register_ime::
 
+      - name: Protect personal dictionaries and reject mismatched clients
+        env:
+          RUST_MIN_STACK: '12582912'
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
+          $env:KUNKUN_INSTALL_ROOT = Join-Path $env:RUNNER_TEMP 'kunkun-dictionary-tests'
+          New-Item -ItemType Directory -Force -Path $env:KUNKUN_INSTALL_ROOT | Out-Null
+          New-Item -ItemType File -Force -Path (Join-Path $env:KUNKUN_INSTALL_ROOT 'portable_mode') | Out-Null
+          cargo test --locked --manifest-path WindInput/wind_input/Cargo.toml --profile $env:KUNKUN_CARGO_PROFILE -p wind-store -p wind-userdata -p wind-wdict -p wind-webdata -p wind-rpc --lib -- --test-threads=2 dict_export::tests replace_imported_ import_patch_ dict_import_ numeric_import_ user_dicts::tests client::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path WindInput/wind_input/Cargo.toml --profile $env:KUNKUN_CARGO_PROFILE -p wind-engine -p wind-coordinator --lib -- --test-threads=2 pinyin::viterbi::tests terminal_evidence_ overlapping_pairs_ caps_cancel_ only_current_thread_resyncs_caps host_wheel_ learn_phrase_promotes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path WindInput/wind_input/Cargo.toml --profile $env:KUNKUN_CARGO_PROFILE -p wind_service --bin KunKunIME -- config_cli::tests::config_offline_
+
       - name: Verify uninstall cleanup in disposable directories
         run: ./tests/windows/uninstall_cleanup.ps1
 
@@ -187,6 +201,11 @@ jobs:
           cargo test --locked --manifest-path wind-setting/Cargo.toml --profile $env:KUNKUN_SETTINGS_PROFILE --lib windows_update_ -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path wind-setting/Cargo.toml --profile $env:KUNKUN_SETTINGS_PROFILE --lib voice -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RUST_MIN_STACK = '12582912'
+          cargo test --locked --manifest-path wind-setting/Cargo.toml --profile $env:KUNKUN_SETTINGS_PROFILE --lib -- --test-threads=1 accessibility_ moving_ editing_checked_word_ shadow_table_keeps_ import_guard_ import_dict_file_ word_list_replace_ compact_dict_headers_ quick_help_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path wind-setting/Cargo.toml --profile $env:KUNKUN_SETTINGS_PROFILE -p windui --lib -- --test-threads=2 accessibility_
 
   publish:
     name: Publish the verified Windows release

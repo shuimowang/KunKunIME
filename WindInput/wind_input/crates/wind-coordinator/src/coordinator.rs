@@ -387,12 +387,20 @@ pub(crate) fn settings_app_path() -> Option<String> {
     std::env::current_exe().ok().map(|path| path.display().to_string())
 }
 
-/// 组合区「逐步转换」已确认的一段（拼音专属；码表选词消费整串、绝不进入此态）。
-///
-/// 此前是个五元组，`(raw_code, _, _, _, _)` 这样的解构在文件里到处都是；加第六个成员
-/// （`learn`）之后可读性撑不住，改成具名结构体。字段语义与旧元组逐位一一对应。
+/// 仅在组合区的部分选择。跟随段一起撤销或丢弃，不提前写词频和上屏历史。
+#[derive(Debug, Clone)]
+pub(crate) struct PendingSelection {
+    pub(crate) owner: Option<String>,
+    pub(crate) freq_code: String,
+    pub(crate) freq_text: Option<String>,
+    pub(crate) position: i32,
+    pub(crate) origin: CommitSource,
+}
+
+/// 组合区逐步选择的一段。只有真正提交时才结算 pending。
 #[derive(Debug, Clone)]
 pub(crate) struct CommittedSeg {
+    pub(crate) pending: Option<PendingSelection>,
     /// **原始输入空间**的消费码（双拼下是击键 `hc`）。退格回退（`pop_*_seg`）把它并回
     /// 输入缓冲，故必须与缓冲同域。
     pub(crate) raw_code: String,
@@ -555,6 +563,10 @@ pub(crate) struct State {
     pub(crate) ime_active: bool,
     /// 仅 IME_DEACTIVATED 置位。普通线程失焦也会清 ime_active，不能据此判定输入法已停用。
     pub(crate) ime_deactivated: bool,
+    /// Partial high-resolution scroll units for host-rendered candidates.
+    pub(crate) host_wheel_delta: i32,
+    /// Receipt destination for the current Windows candidate list.
+    pub(crate) commit_document: Option<(u64, u32)>,
     /// 焦点当前是否落在可编辑控件里。focus_gained 置真；FocusLost 的 `CtxLost` /
     /// `NoEditCtx` / `Thread` reason 置假（`DocChanged` 不动——换文档后由随后的
     /// focus_gained 或 no-edit-ctx 分支重新定夺）。
@@ -3152,6 +3164,8 @@ impl Coordinator {
                 toolbar_visible: config.ui.toolbar.visible, // 启动初值来自配置(运行时可菜单切换)
                 ime_active: false, // 启动未激活：工具栏待 IME_ACTIVATED/FocusGained 才显示
                 ime_deactivated: false,
+                host_wheel_delta: 0,
+                commit_document: None,
                 has_edit_context: false, // 同上：焦点尚未落到任何可编辑控件
                 focus_no_edit_ctx: false, // 尚无权威判定，不表态
                 caps_lock: false,
@@ -4472,16 +4486,26 @@ impl Coordinator {
         }
     }
 
-    /// 取消大小写锁定，**不看配置开关**。仅供语义前提为「我要用中文打字」的动作调用
-    /// （目前只有切方案，见 `finish_user_schema_switch`）。
-    ///
-    /// CapsLock 未开时返回 false 且不注入——「没开着」与「开关关着」在调用方看来都是
-    /// 「本次没取消」，两者都不该触发归位记账。
+    /// 在 Windows 上只向获焦的新组件请求取消大写。返回 true 表示请求已送入
+    /// 对应客户端的队列，实际锁定状态等该线程的按键或状态快照同步。
     pub(crate) fn force_cancel_caps_lock(&self) -> bool {
+        #[cfg(windows)]
+        let destination;
         {
             let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !s.caps_lock {
                 return false;
+            }
+            #[cfg(windows)]
+            {
+                let Some((token, epoch)) = s.commit_document else {
+                    // An application still using an older DLL cannot verify this request.
+                    return false;
+                };
+                if token == 0 || epoch == 0 || token != self.push_server.active_token() {
+                    return false;
+                }
+                destination = (token, epoch);
             }
         }
         // 防抖：同一轮切换动作内不重复注入（一次注入的系统回环在几十 ms 内完成）。
@@ -4499,19 +4523,38 @@ impl Coordinator {
                 debug!("cancel_caps_lock: 注入防抖期内，跳过");
                 return false;
             }
+            #[cfg(windows)]
+            {
+                let (token, epoch) = destination;
+                let issued = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } as u32;
+                if issued == 0 || self.push_server.active_token() != token {
+                    return false;
+                }
+                let mut body = [0u8; 8];
+                body[..4].copy_from_slice(&issued.to_le_bytes());
+                body[4..].copy_from_slice(&epoch.to_le_bytes());
+                let msg = wind_ipc::codec::encode_sync_config(
+                    wind_ipc::protocol::CONFIG_KEY_CANCEL_CAPS,
+                    &body,
+                );
+                // The ordinary config queue can coalesce or drop a frame. A
+                // cancellation is a one-shot action, so require actual enqueue.
+                if !self.push_server.push_commit_to_token(token, &msg) {
+                    return false;
+                }
+            }
             *last = Some(std::time::Instant::now());
         }
-        // SendInput 敲击 VK_CAPITAL；失败（非 Windows/注入受限）不动镜像，行为退回「没取消」。
-        if let Err(e) = wind_keys::key_inject::tap_caps_lock() {
-            warn!("cancel_caps_lock: 注入 CapsLock 失败: {e}");
-            return false;
+        #[cfg(not(windows))]
+        {
+            if wind_keys::key_inject::tap_caps_lock().is_err() {
+                return false;
+            }
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .caps_lock = false;
         }
-        // 乐观同步镜像（后续按键立即按新状态处理）；注入回环的 CapsLock key_up
-        // 状态通知（toggles bit=0）随后到达时与此幂等。
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .caps_lock = false;
         true
     }
 
@@ -7197,6 +7240,13 @@ impl Coordinator {
             // 见 `main_freq_code`。
             let freq_code = self.main_freq_code(&state.input_buffer, &cand);
             self.record_selection_cand(&freq_code, &cand);
+            let (start, _) = self.page_range(state);
+            self.record_commit(
+                &cand.text,
+                state.input_buffer.len() as u32,
+                idx.saturating_sub(start) as i32,
+                CommitSource::Candidate,
+            );
             out.push_str(&self.cand_convert_text(state, &cand));
         }
         state.input_buffer.clear();
@@ -7209,11 +7259,14 @@ impl Coordinator {
         // 不是漏接。
         // `numpad_raw_output`：小键盘恒半角时不转全角（普通模式 direct 档的落点，
         // 也是这个开关最常被触发的一条路——空缓冲下按小键盘数字就走这里）。
-        out.push_str(&if state.full_width && !self.numpad_raw_output(state) {
+        let tail = if state.full_width && !self.numpad_raw_output(state) {
             to_full_width(&ch.to_string())
         } else {
             ch.to_string()
-        });
+        };
+        // 前缀和高亮候选已经分别记账，顶层兜底不会再统计这个字符。
+        self.record_commit(&tail, 0, -1, CommitSource::Punctuation);
+        out.push_str(&tail);
         Self::commit_action(out, state.chinese_mode)
     }
 
@@ -7230,6 +7283,17 @@ impl Coordinator {
     /// 取出并清空「已转换前缀」（简体），用于非选词的终结性上屏（回车/空格上屏原码/标点键）。
     /// 码表模式恒为空串，无副作用。
     pub(crate) fn take_committed(&self, state: &mut State) -> String {
+        self.finish_segments(state, true);
+        Self::take_segment_text(state)
+    }
+
+    /// 原样提交由调用者一次性记包括前缀在内的整段历史，避免重复记录。
+    pub(crate) fn take_committed_for_raw(&self, state: &mut State) -> String {
+        self.finish_segments(state, false);
+        Self::take_segment_text(state)
+    }
+
+    fn take_segment_text(state: &mut State) -> String {
         state.committed_segs.clear();
         std::mem::take(&mut state.committed_text)
     }
@@ -10494,7 +10558,8 @@ impl Coordinator {
                         // 有待输入：上屏「引导字母 + 已转换前缀 committed_text + 剩余原码」。
                         // 符号引导符不输出、字母引导符归还，判据见 `guide_to_return`
                         // ——与临拼/mix 的回车上屏共用同一条，三处必须同进同出。
-                        // committed 段已在选词时记过，此处只记本次实际上屏的原码（来源模式切换）。
+                        // 先结算已选前缀，再记本次实际上屏的原码（来源模式切换）。
+                        self.finish_segments(state, true);
                         let guide = cased(Self::guide_to_return(&prefix, &state.committed_text));
                         let buf = cased(buf);
                         let code = format!("{}{}", guide, buf);
@@ -10539,7 +10604,7 @@ impl Coordinator {
                 preedit_cursor::cased_or_buffer(&state.input_buffer, &state.input_buffer_cased)
                     .to_string(),
             );
-            // 模式切换上屏：committed 段已在选词时记过，此处只记剩余原码（来源模式切换）。
+            // take_committed 已结算前缀，这里只记剩余原码（来源模式切换）。
             self.record_commit(
                 &raw_code,
                 raw_code.len() as u32,
@@ -17990,6 +18055,53 @@ mod capslock_tests {
         // 关闭智能符号，避免 CommitAndHoldComposition 干扰标点断言
         cfg.input.symbol.smart_mode = false;
         Coordinator::new_headless(cfg, None)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn caps_cancel_rejects_legacy_changed_and_disconnected_clients_without_state_drift() {
+        let c = coord_cn();
+        let rx = c.push_server.attach_capture_client(71);
+        c.state.lock().unwrap().caps_lock = true;
+        for old in [None, Some((72, 17)), Some((71, 0))] {
+            c.state.lock().unwrap().commit_document = old;
+            assert!(!c.force_cancel_caps_lock());
+            assert!(c.state.lock().unwrap().caps_lock);
+            assert!(rx.try_recv().is_err());
+        }
+        drop(rx);
+        c.state.lock().unwrap().commit_document = Some((71, 17));
+        assert!(!c.force_cancel_caps_lock());
+        assert!(c.state.lock().unwrap().caps_lock);
+        assert!(c.last_caps_inject.lock().unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn caps_cancel_is_bound_to_editor_and_waits_for_foreground_confirmation() {
+        let c = coord_cn();
+        let other = c.push_server.attach_capture_client(90);
+        let receiver = c.push_server.attach_capture_client(91);
+        {
+            let mut state = c.state.lock().unwrap();
+            state.caps_lock = true;
+            state.commit_document = Some((91, 112));
+        }
+        assert!(c.force_cancel_caps_lock());
+        let packet = receiver.try_recv().unwrap();
+        let body = &packet[packet.len() - 8..];
+        assert_eq!(&body[4..], &112u32.to_le_bytes());
+        assert_ne!(&body[..4], &[0, 0, 0, 0]);
+        assert_eq!(
+            packet,
+            wind_ipc::codec::encode_sync_config(wind_ipc::protocol::CONFIG_KEY_CANCEL_CAPS, body)
+        );
+        assert!(other.try_recv().is_err());
+        assert!(c.state.lock().unwrap().caps_lock);
+        assert!(!c.force_cancel_caps_lock());
+        assert!(receiver.try_recv().is_err());
+        set_caps_lock(&c, false);
+        assert!(!c.state.lock().unwrap().caps_lock);
     }
 
     /// 构造最简按键事件

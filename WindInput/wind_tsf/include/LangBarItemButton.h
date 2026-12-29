@@ -75,7 +75,7 @@ public:
 
     // Thread-safe commit text from async thread (posts message to UI thread)
     // This ensures EndComposition is called before InsertText on the correct thread
-    void PostCommitText(const std::wstring& text);
+    void PostCommitText(const std::wstring& text, uint32_t epoch);
 
     // Thread-safe replace-backward from async thread (undo commit push):
     // delete `count` chars before caret then insert text on the UI thread
@@ -91,7 +91,7 @@ public:
 
     // Thread-safe update composition from async thread (posts message to UI thread)
     // Used for mouse click partial confirm in pinyin mode
-    void PostUpdateComposition(const std::wstring& text, int caretPos);
+    void PostUpdateComposition(const std::wstring& text, int caretPos, uint32_t epoch);
 
     // Thread-safe service-ready notification from async reader thread.
     // Triggers _DoFullStateSync() on the TSF thread so the toolbar appears

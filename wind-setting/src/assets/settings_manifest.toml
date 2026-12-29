@@ -2787,7 +2787,7 @@ group = "dict"
 section = "候选调整"
 type = "select"
 label = "置顶词条"
-hint = "将候选词固定到首位。快捷输入里另有专用的选词键（见下方「快捷输入选词」），同一组合键在那里归选词"
+hint = "将候选词固定到首位。快捷输入模式下优先使用「快捷输入 → 快捷输入选词」。"
 width = 180
 options = [
   { value = "ctrl+number", label = "Ctrl + 数字" },

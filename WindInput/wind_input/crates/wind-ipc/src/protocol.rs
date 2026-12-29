@@ -379,6 +379,10 @@ pub const CMD_EXT: u16 = 0x0E01;
 /// 扩展信封的 `kind` 常量登记处。**新增 kind 必须在此登记**（而不是在调用点写裸串），
 /// 否则两端拼写不一致的错误只会表现为「消息静默丢失」。
 pub mod ext_kind {
+    /// TSF thread regained focus without a document change: client token and Caps Lock bit.
+    pub const CAPS_SNAPSHOT: &str = "caps.snapshot";
+    /// A candidate commit for one TSF editing session. Body = epoch + nested IPC frame.
+    pub const EDITOR_ACTION: &str = "editor.action";
     /// 下行：请求 `.app` 打开设置应用。body = `{"args":["--page=dict", …]}`。
     pub const SETTINGS_OPEN: &str = "settings.open";
     /// 上行：候选窗被拖动到新位置。body = `{"x":123,"y":456}`，wire 坐标系（屏幕左上为
@@ -615,6 +619,8 @@ pub const CONFIG_KEY_SPACE_BEFORE_DIGIT: &str = "space_before_digit";
 /// 按**客户端 pid** 现算（compat 规则 `multiline_commit`），逐客户端推送；DLL 每次重连从
 /// commit 起步，故握手必推。认不出的值 DLL 按 commit 处理。
 pub const CONFIG_KEY_MULTILINE_COMMIT: &str = "multiline_commit";
+/// One-shot request to the active TSF thread. Payload: issuing tick and document epoch (u32 LE).
+pub const CONFIG_KEY_CANCEL_CAPS: &str = "cancel_caps_if_on";
 /// 「本进程可能命中 compat 标题规则」开关（采不采窗口标题）同步键名。格式：`enabled(u8)`。
 ///
 /// 开着时 DLL 才在 FocusGained 里附上焦点顶层窗口的标题（变长段 ③，见 [`FocusGainedPayload`]）；
@@ -945,6 +951,8 @@ pub mod caret_source {
     /// 多是上一次组合的旧值，带上就会被锁成本次组合的锚点、连打时整场偏一截（偏差小于逃生阀
     /// 阈值）。不带，锚点就跟着逐帧的 caret 走，宿主写入新值的下一帧即纠正。
     pub const IMM_CANDIDATE_FORM: i32 = 9;
+    /// Focused control geometry, not verified text coordinates.
+    pub const WINDOW_ESTIMATE: i32 = 10;
 
     /// 是否属 TSF 语义域——即「这个坐标和组合起点出自同一个 context」。
     /// 只有这一类才可作权威坐标，也只有这一类才可与组合起点做距离比较。
@@ -971,6 +979,7 @@ pub mod caret_source {
             PRE_REFLOW => "pre_reflow",
             TSF_DEFAULT_POS => "tsf_default_pos",
             IMM_CANDIDATE_FORM => "imm_candidate_form",
+            WINDOW_ESTIMATE => "window_estimate",
             _ => "unknown",
         }
     }
@@ -1517,7 +1526,7 @@ pub struct SharedRenderHeader {
     /// @56 穿透装饰层（[`Self::FLAG_PASS_LAYER`]）像素相对 SHM 基址的偏移，与主层同尺寸同 stride；
     /// 0 = 本帧没有。只 Windows DLL host-render 用。
     pub pass_offset: u32,
-    pub reserved: u32, // @60..64
+    pub reserved: u32, // @60..64 candidate click revision (0 = legacy frame)
 }
 
 impl SharedRenderHeader {
@@ -2452,6 +2461,7 @@ mod tests {
             (caret_source::GUI_CARET, "gui_caret"),
             (caret_source::CONSOLE, "console"),
             (caret_source::LAST_KNOWN, "last_known"),
+            (caret_source::WINDOW_ESTIMATE, "window_estimate"),
             (caret_source::PRE_REFLOW, "pre_reflow"),
             (caret_source::TSF_DEFAULT_POS, "tsf_default_pos"),
             (caret_source::IMM_CANDIDATE_FORM, "imm_candidate_form"),
@@ -2512,6 +2522,7 @@ mod tests {
             ("CARET_SRC_GUI_CARET", caret_source::GUI_CARET),
             ("CARET_SRC_CONSOLE", caret_source::CONSOLE),
             ("CARET_SRC_LAST_KNOWN", caret_source::LAST_KNOWN),
+            ("CARET_SRC_WINDOW_ESTIMATE", caret_source::WINDOW_ESTIMATE),
             ("CARET_SRC_PRE_REFLOW", caret_source::PRE_REFLOW),
             ("CARET_SRC_TSF_DEFAULT_POS", caret_source::TSF_DEFAULT_POS),
             (

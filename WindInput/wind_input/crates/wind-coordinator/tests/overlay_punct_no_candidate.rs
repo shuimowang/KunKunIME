@@ -162,10 +162,11 @@ fn temp_pinyin_commit_keeps_segments_raw_and_punct() {
     assert_eq!(
         coord.debug_take_stat_events(),
         vec![
+            (CommitSource::TempPinyin, "你".to_string()),
             (CommitSource::TempPinyin, "vvvvvvvv".to_string()),
             (CommitSource::Punctuation, "，".to_string()),
         ],
-        "剩余原码按临拼来源记（已选段选词时已记），标点单独记"
+        "剩余原码按临拼来源记（已选段在上屏时结算），标点单独记"
     );
     assert!(!coord.debug_in_temp_pinyin(), "上屏后应退出临拼");
     assert_repeat(&coord, "你vvvvvvvv");
@@ -254,6 +255,7 @@ fn quick_input_commit_keeps_segments_raw_and_punct() {
     assert_eq!(
         coord.debug_take_stat_events(),
         vec![
+            (CommitSource::Mix, "你".to_string()),
             (CommitSource::Mix, "vvvvvvvv".to_string()),
             (CommitSource::Punctuation, "，".to_string()),
         ]

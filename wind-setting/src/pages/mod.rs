@@ -1251,6 +1251,11 @@ fn about_page(app: &Rc<RefCell<AppState>>, state: &AppState) -> Element {
     }
     #[cfg(windows)]
     {
+        panel = panel.child(crate::search::anchor::wrap(
+            state.dict_mgr.registration.component_row(),
+            "about:components",
+            state.jump,
+        ));
         let button = Element::button("卸载困困输入法…")
             .small()
             .outline_soft()

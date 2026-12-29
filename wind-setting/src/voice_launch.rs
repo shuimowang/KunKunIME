@@ -1,51 +1,5 @@
 //! Run the saved dictation command for a settings test, without requiring a TSF client.
-use std::ffi::OsString;
-use std::fs::File;
-use std::os::windows::ffi::OsStringExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::PathBuf;
-
 use serde::Deserialize;
-use windows::Win32::{
-    Foundation::HANDLE,
-    System::{
-        Pipes::GetNamedPipeServerProcessId,
-        Threading::{
-            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
-        },
-    },
-};
-use windows::core::PWSTR;
-
-/// Only act on replies from this installation's input service, on the same
-/// connected pipe that will carry the request and response.
-pub(crate) fn verify_service(pipe: &File) -> Result<(), String> {
-    let error = |e: windows::core::Error| format!("无法核对语音输入服务：{e}");
-    let mut pid = 0;
-    let mut buffer = vec![0u16; 32768];
-    let mut size = buffer.len() as u32;
-    unsafe {
-        GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid).map_err(error)?;
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(error)?;
-        let _owner = OwnedHandle::from_raw_handle(handle.0);
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buffer.as_mut_ptr()),
-            &mut size,
-        )
-        .map_err(error)?;
-    }
-    let server = PathBuf::from(OsString::from_wide(&buffer[..size as usize]));
-    let local = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map_err(|e| e.to_string())?;
-    if server.canonicalize().map_err(|e| e.to_string())? != local {
-        return Err("语音输入服务与设置来自不同的安装目录。".to_owned());
-    }
-    Ok(())
-}
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Correction {
@@ -95,18 +49,22 @@ pub(crate) fn complete(
             }
             end = item.end;
         }
-        Ok(items)
+        let warning = value
+            .get("warning")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        Ok((items, warning))
     });
     Ok(match suggestions {
-        Ok(corrections) => PracticeResult {
+        Ok((corrections, warning)) => PracticeResult {
             original,
             corrections,
-            warning: None,
+            warning,
         },
         Err(error) => PracticeResult {
             original,
             corrections: vec![],
-            warning: Some(error),
+            warning: Some(format!("校对暂不可用：{error}")),
         },
     })
 }

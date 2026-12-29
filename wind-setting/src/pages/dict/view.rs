@@ -91,6 +91,13 @@ pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Vec<Element
     let title_row = pane_header(&mgr);
     let context_mgr = mgr.clone();
     let help = Element::host_signal(mgr.table_epoch, move |_| {
+        if context_mgr.current_category() == WordCategory::QuickFormat {
+            return Element::label_signal(context_mgr.quick_trigger_label.map(|s| quick_help(s)))
+                .font_size(12.0)
+                .fg_role(Role::TextMuted)
+                .width_match()
+                .max_lines(2);
+        }
         category_help(&context_mgr).map_or_else(
             || Element::leaf().height(0),
             |text| {
@@ -103,7 +110,10 @@ pub fn build_page_for_with_controls(mgr: DictManagerState, controls: Vec<Element
         )
     });
     let help_vis = mgr.clone();
-    let help = help.visible_when(move || category_help(&help_vis).is_some());
+    let help = help.visible_when(move || {
+        help_vis.current_category() == WordCategory::QuickFormat
+            || category_help(&help_vis).is_some()
+    });
 
     // ── 工具栏：搜索 + 筛选 / 全选本页 ──
     // 系统词库表既没有批量操作也不搜索：整行收起，不留一条空行。
@@ -651,6 +661,7 @@ fn build_toolbar(mgr: &DictManagerState) -> Element {
     let phrase_mgr = mgr.clone();
     let phrase_vis = mgr.clone();
     let phrase_filter = Element::segmented(vec!["已启用", "已停用"], mgr.system_phrase_filter)
+        .accessibility_label("系统短语筛选")
         .on_segment_change(move |_, _| phrase_mgr.rebuild_list())
         .width(154)
         .visible_when(move || phrase_vis.current_category() == WordCategory::PhraseSystem);
@@ -794,6 +805,33 @@ fn build_page_nav(mgr: &DictManagerState) -> Element {
         })
 }
 
+/// Compact columns share approximately 382 logical pixels. The action menu
+/// keeps 1.1 units. Reserve two readable characters and the sort marker even
+/// on the smallest numeric columns. Keep sort indices stable across resizes.
+fn compact_column(cat: WordCategory, c: &ColumnSpec) -> (&'static str, f32) {
+    use WordCategory::*;
+    use WordField::*;
+    let name = if c.field == LastUsed {
+        "最近"
+    } else {
+        c.header
+    };
+    let weight = match (cat, c.field) {
+        (Temp | Freq, Code) => 1.76,
+        (Temp | Freq, Text) => 1.18,
+        (Temp | Freq, Count) => 1.16,
+        (Temp | Freq, LastUsed) => 1.24,
+        (PhraseSystem | PhraseUser | UserDict | UserLib, Code) => 2.0,
+        (UserDict | UserLib, Weight) => 1.26,
+        (QuickFormat, Kind) => 1.45,
+        (Shadow, Code) => 1.72,
+        (Shadow, Text | Position | Kind) => 1.18,
+        (_, Weight) => c.weight.max(1.4),
+        _ => c.weight,
+    };
+    (name, weight)
+}
+
 /// 构建当前类别的可排序表格（服务端排序模式）：正文绑定 `table_rows` 信号，点表头
 /// 更新 `sort` 后触发 `on_sort_changed`（分页类归零分页走服务端排序、非分页类客户端重排）；
 /// 行悬停高亮为表格内建。编码/类型列自定义渲染，尾部操作列按显示下标生成。
@@ -808,21 +846,18 @@ fn build_table(mgr: &DictManagerState) -> Element {
         .columns
         .iter()
         .map(|c| {
-            // The first column has a fixed checkbox and a code badge. Leave room
-            // for a two-syllable spelling even at the minimum window width.
-            let personal = matches!(spec.category, WordCategory::UserDict | WordCategory::UserLib);
-            let weight = if personal && c.field == WordField::Code {
-                if compact { 2.0 } else { 1.28 }
-            } else if compact && personal && c.field == WordField::Weight {
-                1.26
-            } else if compact && c.field == WordField::Code && spec.ops.multi_select {
-                c.weight.max(1.5)
-            } else if compact && c.field == WordField::Weight {
-                c.weight.max(1.55)
+            let (name, weight) = if compact {
+                compact_column(spec.category, c)
+            } else if matches!(
+                spec.category,
+                WordCategory::UserDict | WordCategory::UserLib
+            ) && c.field == WordField::Code
+            {
+                (c.header, 1.28)
             } else {
-                c.weight
+                (c.header, c.weight)
             };
-            (c.header.to_string(), weight)
+            (name.to_owned(), weight)
         })
         .collect();
     let columns = spec.columns;
@@ -836,9 +871,9 @@ fn build_table(mgr: &DictManagerState) -> Element {
     })
     .sort_indicator(SortStyle {
         leading: Some(true),
-        size: Some(14.0),
-        slot: Some(12),
-        gap: Some(4),
+        size: Some(if compact { 11.0 } else { 14.0 }),
+        slot: Some(if compact { 8 } else { 12 }),
+        gap: Some(if compact { 2 } else { 4 }),
         ..Default::default()
     })
     .sortable_columns(move |i| {
@@ -851,8 +886,13 @@ fn build_table(mgr: &DictManagerState) -> Element {
         if compact { 1.1 } else { spec.actions_weight() },
         move |disp| {
             if compact {
+                let Some(row) = m_act.display_row(disp) else {
+                    return Element::leaf();
+                };
+                let target = row_accessibility_target(spec.category, &row, disp);
                 let m = m_act.clone();
                 Element::button("操作")
+                    .accessibility_label(format!("打开操作菜单，{target}"))
                     .small()
                     .outline_soft()
                     .tooltip("查看当前词条的所有操作")
@@ -883,20 +923,30 @@ fn build_table(mgr: &DictManagerState) -> Element {
     .fill()
 }
 
+fn quick_help(keys: &str) -> String {
+    match keys {
+        "" | "未设置" => "先点「快捷输入触发键」旁的「设置」，选一个按键后即可使用。".into(),
+        "正在读取…" => "正在读取快捷输入触发键…".into(),
+        _ => {
+            let key = keys.split(" 等 ").next().unwrap_or(keys);
+            format!("拼音中文状态下按「{key}」，输入 1+2*3，再按空格上屏 7。")
+        }
+    }
+}
+
 fn category_help(mgr: &DictManagerState) -> Option<&'static str> {
     match mgr.current_category() {
         WordCategory::PhraseSystem => {
             Some("在拼音中文状态下，直接输入「触发码」一列的字母，再选候选。遇到符号组，先选组名，再选符号。")
         }
         WordCategory::PhraseUser => Some("触发码由你自己定。例如把常用地址设为 dz，在拼音中文状态输入 dz 就能从候选里选地址。"),
-        WordCategory::QuickFormat => Some("拼音中文状态下按触发键，输入 1+2*3，再按空格上屏 7。"),
         // The email mode row already explains how @ starts a completion.
         WordCategory::MailSuffix => None,
         WordCategory::Freq => Some("词频随选词变化。固定位置请用「候选调整」。"),
         WordCategory::Shadow if mgr.domain_kind() == DomainKind::Mixed => {
             Some("按编码调整位置或隐藏候选。添加词条请切换到码表或拼音。")
         }
-        WordCategory::Shadow => Some("按编码固定候选位置或隐藏候选。"),
+        WordCategory::Shadow => None,
         cat => cat.completion_form().map(|form| form.usage),
     }
 }
@@ -954,6 +1004,66 @@ fn star_hint_visible(cat: WordCategory, kind: DomainKind, rows: &[WordRow]) -> b
             || rows.iter().any(WordRow::is_all_codes))
 }
 
+/// 给重复的按钮和复选框提供同一行的可读名称。只引用界面上的短词与编码，
+/// 不把补全历史、命令模板、求值结果、词库路径或内部 id 复制到每个动作上。
+fn row_accessibility_target(cat: WordCategory, row: &WordRow, disp: usize) -> String {
+    use WordCategory::*;
+    let number = disp + 1;
+    let word = row.text.trim();
+    let code = row.code.trim();
+    let short_word = |s: &str| {
+        !s.is_empty()
+            && s.chars().take(25).count() <= 24
+            && s.chars()
+                .all(|c| c.is_alphabetic() || " ·，。！？、（）-".contains(c))
+    };
+    let mut target = match cat {
+        UrlHistory => return format!("第 {number} 条网址记录"),
+        QuickHistory => return format!("第 {number} 条快捷输入记录"),
+        MailSuffix => return format!("第 {number} 个邮箱后缀"),
+        QuickFormat => return format!("第 {number} 行的{}格式", kind_label(&row.kind)),
+        SysDicts | Charsets | CommonChars => {
+            let kind = match cat {
+                SysDicts => "词库",
+                Charsets => "字符类",
+                _ => "字符",
+            };
+            return if short_word(word) {
+                format!("{kind}「{word}」")
+            } else {
+                format!("第 {number} 行的{kind}")
+            };
+        }
+        PhraseSystem if short_word(&row.group) => format!("系统短语「{}」", row.group),
+        PhraseSystem => format!("第 {number} 条系统短语"),
+        PhraseUser if !short_word(word) || word.contains(|c: char| c.is_ascii_alphabetic()) => {
+            format!("第 {number} 条用户短语")
+        }
+        Shadow if row.cand_id.starts_with("phrase:") => format!("第 {number} 条短语规则"),
+        _ if short_word(word) => format!("「{word}」"),
+        _ => format!("第 {number} 行的词条"),
+    };
+    if row.is_all_codes() {
+        target.push_str("，全部编码");
+    } else if !code.is_empty()
+        && code.len() <= 64
+        && code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " '-_".contains(c))
+    {
+        target.push_str("，编码 ");
+        target.push_str(code);
+    }
+    if cat == Shadow {
+        match row.kind.as_str() {
+            "pin" => target.push_str(&format!("，固定在第 {} 位", row.position.saturating_add(1))),
+            "delete" => target.push_str("，隐藏候选"),
+            _ => {}
+        }
+    }
+    target
+}
+
 /// 自定义单元格：编码列渲染为边框徽章、候选调整类型列渲染为彩色标签（置顶=强调色），
 /// 其余列返回 `None` 走默认文本渲染。排序仍按单元格文本。
 ///
@@ -1000,7 +1110,10 @@ fn render_cell(
                 );
             }
             let sig = signal(r.enabled);
-            let cb = Element::checkbox("", sig).small();
+            let target = row_accessibility_target(cat, &r, row);
+            let cb = Element::checkbox("", sig)
+                .accessibility_label(format!("启用{target}"))
+                .small();
             let m = mgr.clone();
             Some(cb.on_toggle(move |_| {
                 let next = !sig.get();
@@ -1018,10 +1131,11 @@ fn render_cell(
         }
         WordField::Code => {
             let r = mgr.display_row(row)?;
+            let narrow = mgr.cats.narrow.get();
             let badge = Element::label(text)
-                .font_size(12.5)
+                .font_size(if narrow { 12.0 } else { 12.5 })
                 .fg_role(Role::TextMuted)
-                .padding_xy(6, 2)
+                .padding_xy(if narrow { 3 } else { 6 }, 2)
                 .corner(4.0)
                 .bg_role(Role::Surface)
                 .border_role(Role::Border, 1)
@@ -1067,6 +1181,7 @@ fn render_cell(
             // 多选类别：编码徽章前挂勾选框（t63）。挂在单元格里而不另起一列——表头
             // 不支持非数据列，另起一列会与排序列下标错位。
             if mgr.current_spec().ops.multi_select {
+                let target = row_accessibility_target(mgr.current_category(), &r, row);
                 let version = mgr.table_rows.version();
                 let checked = signal(mgr.is_selected(&r));
                 let m = mgr.clone();
@@ -1081,9 +1196,14 @@ fn render_cell(
                             .width_match()
                             .cross(Align::Center)
                             .spacing(4)
-                            .child(Element::checkbox("", checked).small().on_toggle(move |_| {
-                                m.toggle_rendered_row(row, version, &r);
-                            }))
+                            .child(
+                                Element::checkbox("", checked)
+                                    .accessibility_label(format!("选择{target}"))
+                                    .small()
+                                    .on_toggle(move |_| {
+                                        m.toggle_rendered_row(row, version, &r);
+                                    }),
+                            )
                             .child(badge),
                     ),
                 );
@@ -1532,6 +1652,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
     };
     // 与右键菜单同源的行级能力（见 `row_menu_items` 里的同名变量）。
     let rops = super::spec::row_ops(spec.category, &row);
+    let target = row_accessibility_target(spec.category, &row, disp);
     let mut r = Element::row().cross(Align::Center).spacing(6);
 
     // 启用开关（短语）：勾选即调 `phrase.setEnabled` 即时生效。
@@ -1542,17 +1663,22 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
     if spec.ops.set_enabled && !spec.columns.iter().any(|c| c.field == WordField::Enabled) {
         let sig = signal(row.enabled);
         let m = mgr.clone();
-        let target = row.clone();
+        let phrase = row.clone();
         let label = if spec.category == WordCategory::PhraseSystem {
             "启用"
         } else {
             ""
         };
-        r = r.child(Element::checkbox(label, sig).small().on_toggle(move |_| {
-            let v = !sig.get();
-            sig.set(v);
-            m.do_set_enabled(&target, v);
-        }));
+        r = r.child(
+            Element::checkbox(label, sig)
+                .accessibility_label(format!("启用{target}"))
+                .small()
+                .on_toggle(move |_| {
+                    let v = !sig.get();
+                    sig.set(v);
+                    m.do_set_enabled(&phrase, v);
+                }),
+        );
     }
 
     // 行内调序（快捷输入）。windui 没有拖拽重排控件，只能一对小按钮。
@@ -1573,6 +1699,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
         r = r
             .child(
                 Element::button("↑")
+                    .accessibility_label(format!("上移{target}"))
                     .small()
                     .outline_soft()
                     .enabled(can_up)
@@ -1580,6 +1707,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
             )
             .child(
                 Element::button("↓")
+                    .accessibility_label(format!("下移{target}"))
                     .small()
                     .outline_soft()
                     .enabled(can_down)
@@ -1592,6 +1720,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
         let (m, id) = (mgr.clone(), row.code.clone());
         r = r.child(
             Element::button("查看")
+                .accessibility_label(format!("查看{target}"))
                 .small()
                 .outline_soft()
                 .on_click(move |_| m.enter_sys_dict(&id)),
@@ -1602,6 +1731,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
         let (c, t, w, pos) = (row.code.clone(), row.text.clone(), row.weight, row.position);
         r = r.child(
             Element::button("查看")
+                .accessibility_label(format!("查看{target}"))
                 .small()
                 .outline_soft()
                 .on_click(move |_| m.open_view(&c, &t, w, pos)),
@@ -1612,6 +1742,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
         let (m, id) = (mgr.clone(), row.code.clone());
         r = r.child(
             Element::button("信息")
+                .accessibility_label(format!("查看{target}的信息"))
                 .small()
                 .outline_soft()
                 .on_click(move |_| m.open_sys_info(&id)),
@@ -1621,6 +1752,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
         let m = mgr.clone();
         r = r.child(
             Element::button("加进用户词库")
+                .accessibility_label(format!("加进用户词库，{target}"))
                 .small()
                 .outline_soft()
                 .on_click(move |_| m.add_sys_entry_to_user(disp)),
@@ -1655,6 +1787,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
         let m = mgr.clone();
         r = r.child(
             Element::button("操作…")
+                .accessibility_label(format!("打开操作菜单，{target}"))
                 .small()
                 .outline_soft()
                 .on_click(move |ctx| {
@@ -1675,6 +1808,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
             let row_q = row.clone();
             r = r.child(
                 Element::button("编辑")
+                    .accessibility_label(format!("编辑{target}"))
                     .small()
                     .outline_soft()
                     .on_click(move |_| m.open_quick_edit(&row_q)),
@@ -1690,6 +1824,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
             };
             r = r.child(
                 Element::button(label)
+                    .accessibility_label(format!("将{target}{label}"))
                     .small()
                     .outline_soft()
                     .on_click(move |_| m.toggle_common_row(&row_c)),
@@ -1707,6 +1842,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
             );
             r = r.child(
                 Element::button("编辑")
+                    .accessibility_label(format!("编辑{target}"))
                     .small()
                     .outline_soft()
                     .on_click(move |_| m.open_shadow_edit(&c, &t, &k, pos, &cid)),
@@ -1715,6 +1851,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
             let (c, t, w, pos) = (row.code.clone(), row.text.clone(), row.weight, row.position);
             r = r.child(
                 Element::button("编辑")
+                    .accessibility_label(format!("编辑{target}"))
                     .small()
                     .outline_soft()
                     .on_click(move |_| m.open_edit(&c, &t, w, pos)),
@@ -1727,6 +1864,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
         let (c, t) = (row.code.clone(), row.text.clone());
         r = r.child(
             Element::button("转正")
+                .accessibility_label(format!("转为正式词条，{target}"))
                 .small()
                 .outline_soft()
                 .on_click(move |_| m.do_promote(&c, &t)),
@@ -1738,6 +1876,7 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
         let rule = row.clone();
         r = r.child(
             Element::button("撤销")
+                .accessibility_label(format!("撤销{target}"))
                 .small()
                 .outline_soft()
                 .on_click(move |_| m.undo_shadow_rule(&rule)),
@@ -1759,12 +1898,15 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
         let quick_row =
             (spec.category == super::spec::WordCategory::QuickFormat).then(|| row.clone());
         r = r.child(
-            Element::button("删除").small().outline_soft().danger().on_click(
-                move |_| match &quick_row {
+            Element::button("删除")
+                .accessibility_label(format!("删除{target}"))
+                .small()
+                .outline_soft()
+                .danger()
+                .on_click(move |_| match &quick_row {
                     Some(rq) => m.request_quick_delete(rq),
                     None => m.request_delete_row(&c, &t),
-                },
-            ),
+                }),
         );
     }
     r
@@ -1773,6 +1915,163 @@ fn build_row_actions(mgr: &DictManagerState, disp: usize) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dict_accessibility_names_follow_homophones_in_both_table_layouts() {
+        let mgr = DictManagerState::new();
+        *mgr.schemas.borrow_mut() = vec![SchemaInfo {
+            id: "pinyin".into(),
+            name: "拼音".into(),
+            kind: "pinyin".into(),
+            ..Default::default()
+        }];
+        mgr.domain.set(GLOBAL_DOMAINS);
+        mgr.sub_tab.set(0);
+        let names = || {
+            let mut tree = Tree::new();
+            let root = build_table(&mgr).build(&mut tree);
+            tree.root = Some(root);
+            layout(&mut tree);
+            let mut stack = vec![root];
+            let mut result = Vec::new();
+            while let Some(id) = stack.pop() {
+                let node = tree.get(id).unwrap();
+                if let Some(label) = &node.accessibility_label {
+                    result.push(label.resolve().into_owned());
+                }
+                stack.extend(node.children.iter().copied());
+            }
+            result
+        };
+        for category in [WordCategory::UserDict, WordCategory::UserLib] {
+            if category == WordCategory::UserLib {
+                mgr.libs
+                    .memory
+                    .borrow_mut()
+                    .insert("pinyin".into(), "人名".into());
+            }
+            assert_eq!(mgr.current_category(), category);
+            mgr.apply_rows(&json!({"items": [
+                {"code": "shenyan", "text": "沈砚"},
+                {"code": "shenyan", "text": "沈燕"}
+            ], "total": 2}));
+            mgr.cats.narrow.set(false);
+            let wide = names();
+            assert!(wide.iter().any(|s| s.starts_with("按编码排序")));
+            mgr.cats.narrow.set(true);
+            let compact = names();
+            for word in ["沈砚", "沈燕"] {
+                let target = format!("「{word}」，编码 shenyan");
+                for action in ["选择", "编辑", "删除"] {
+                    assert!(wide.contains(&format!("{action}{target}")), "{wide:?}");
+                }
+                assert!(compact.contains(&format!("选择{target}")));
+                assert!(compact.contains(&format!("打开操作菜单，{target}")));
+            }
+        }
+        mgr.domain.set(DOMAIN_PHRASE);
+        mgr.sub_tab.set(0);
+        mgr.cats.narrow.set(false);
+        mgr.apply_rows(&json!([
+            {"code": "huobi", "category": "货币符号", "text": "$SYMBOL", "enabled": true, "isSystem": true}
+        ]));
+        let phrases = names();
+        for action in ["启用", "查看"] {
+            assert!(phrases.contains(&format!("{action}系统短语「货币符号」，编码 huobi")));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dict_accessibility_identifies_system_phrase_filter() {
+        let mgr = DictManagerState::new();
+        mgr.domain.set(DOMAIN_PHRASE);
+        mgr.sub_tab.set(0);
+        let mut tree = Tree::new();
+        tree.root = Some(build_toolbar(&mgr).build(&mut tree));
+        layout(&mut tree);
+        let count = tree
+            .focusable_order()
+            .into_iter()
+            .filter_map(|id| tree.get(id)?.accessibility_label.as_ref())
+            .filter(|label| label.resolve() == "系统短语筛选")
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn dict_accessibility_separates_rule_scope_and_omits_templates_and_history() {
+        let mut row = WordRow {
+            code: "shenyan".into(),
+            text: "沈砚".into(),
+            kind: "pin".into(),
+            position: 1,
+            ..Default::default()
+        };
+        let target = |cat, row: &WordRow| row_accessibility_target(cat, row, 2);
+        assert_eq!(
+            target(WordCategory::Shadow, &row),
+            "「沈砚」，编码 shenyan，固定在第 2 位"
+        );
+        row.kind = "delete".into();
+        row.code = "*".into();
+        assert_eq!(
+            target(WordCategory::Shadow, &row),
+            "「沈砚」，全部编码，隐藏候选"
+        );
+        row.code = "example".into();
+        row.text = "https://example.invalid/?token=sample".into();
+        row.cand_id = "phrase:example:$TEMPLATE".into();
+        for cat in [
+            WordCategory::Shadow,
+            WordCategory::UrlHistory,
+            WordCategory::QuickHistory,
+            WordCategory::PhraseUser,
+            WordCategory::QuickFormat,
+            WordCategory::MailSuffix,
+        ] {
+            let name = target(cat, &row);
+            assert!(name.contains('3'));
+            assert!(!name.contains("token") && !name.contains("TEMPLATE"));
+        }
+    }
+
+    #[test]
+    fn compact_dict_headers_and_trigger_codes_fit_at_minimum_width() {
+        for cat in [
+            WordCategory::Freq,
+            WordCategory::Temp,
+            WordCategory::PhraseSystem,
+            WordCategory::QuickFormat,
+            WordCategory::Shadow,
+        ] {
+            let spec = super::super::spec::spec_for(cat);
+            let cols = spec
+                .columns
+                .iter()
+                .map(|c| compact_column(cat, c))
+                .collect::<Vec<_>>();
+            let sum = cols.iter().map(|(_, w)| *w).sum::<f32>() + 1.1;
+            for (name, weight) in cols {
+                let width = 382.0 * weight / sum;
+                let minimum = 2.0 * 14.0 + 8.0 + 2.0 + 14.0 * name.chars().count() as f32;
+                assert!(width >= minimum, "{cat:?} {name} {width} < {minimum}");
+                if cat == WordCategory::PhraseSystem && name == "触发码" {
+                    assert!(width >= 116.0, "leave room for bianhao without truncation");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quick_help_uses_the_current_trigger_and_handles_unbound_state() {
+        assert!(quick_help("未设置").contains("设置"));
+        assert!(!quick_help("未设置").contains("1+2*3"));
+        assert!(quick_help("分号 ( ; )").contains("分号 ( ; )"));
+        assert!(quick_help("斜杠 ( / ) 等 2 个").contains("斜杠 ( / )"));
+    }
+
     use crate::pages::dict::spec::{LogicalTab, WordCategory};
     use crate::state::SchemaInfo;
     use serde_json::json;

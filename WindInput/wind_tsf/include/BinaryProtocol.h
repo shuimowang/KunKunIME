@@ -368,6 +368,8 @@ constexpr int32_t CARET_SRC_TSF_DEFAULT_POS = 8;
 // 旧值，报了就会被服务端锁成本次组合的锚点。
 // 与 TSF_DEFAULT_POS 相反——那个说「这里没有插入点」，这个说「插入点在这儿」。
 constexpr int32_t CARET_SRC_IMM_CANDIDATE_FORM = 9;
+// A visible editor's bounds are only a last estimate, never a reusable text caret.
+constexpr int32_t CARET_SRC_WINDOW_ESTIMATE = 10;
 
 // Caret position payload v2 (24 bytes) = CaretPayload + source
 //
@@ -613,7 +615,7 @@ struct SharedRenderHeader
     // Byte offset from SHM base to the pass-through decor layer (SHARED_FLAG_PASS_LAYER);
     // 0 = none. Same width/height/stride as the main pixels.
     uint32_t passOffset;
-    uint32_t reserved;   // Padding to 64 bytes
+    uint32_t reserved;   // @60: click revision. 0 for legacy frames.
 };
 static_assert(sizeof(SharedRenderHeader) == 64, "SharedRenderHeader must be 64 bytes");
 
@@ -734,7 +736,7 @@ struct PushTokenHandshake
 };
 static_assert(sizeof(PushTokenHandshake) == 8, "PushTokenHandshake must be 8 bytes");
 
-// CMD_IME_ACTIVATED payload (8 bytes, carries client token)
+// CMD_IME_ACTIVATED fixed payload. The foreground thread may append a Caps Lock byte.
 struct IMEActivatedPayload
 {
     uint64_t clientToken;
@@ -972,6 +974,8 @@ constexpr const char* CONFIG_KEY_SPACE_BEFORE_DIGIT = "space_before_digit";
 // 含换行的上屏是否改走剪贴板粘贴。格式：mode(u8)，0 = commit（默认）、1 = paste；认不出的值按 commit。
 // 服务端按本客户端 pid 的 compat 规则 multiline_commit 现算后逐客户端推送，见 MultilineCommit.h。
 constexpr const char* CONFIG_KEY_MULTILINE_COMMIT = "multiline_commit";
+// Only to the active TSF instance: u32 issuing tick, u32 original document epoch.
+constexpr const char* CONFIG_KEY_CANCEL_CAPS = "cancel_caps_if_on";
 // 「本进程可能命中 compat 标题规则」开关（采不采窗口标题）。格式：enabled(u8)。**默认关**，重连从关起步，
 // core 握手必推、compat 重载后广播。关着时 OnSetFocus 一次标题都不取（标题是用户数据）。
 constexpr const char* CONFIG_KEY_COMPAT_TITLE_MATCH = "compat_title_match";

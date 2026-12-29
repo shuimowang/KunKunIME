@@ -108,6 +108,7 @@ fn handle(state: &DispatchState, method: &str, params: &Value) -> anyhow::Result
             "version": APP_VERSION,
             "platform": platform_name(),
             "dataDir": Config::data_dir().map(|p| p.display().to_string()).unwrap_or_default(),
+            "userConfigDir": Config::user_config_dir().map(|p| p.display().to_string()),
             "running": true,
             "engine": APP_VERSION,
             // 构建标识（git 短哈希[-dirty]），与主题预览构建标识同源；未注入为 null。

@@ -547,83 +547,78 @@ impl DictManagerState {
         out
     }
 
-    /// 移动一条 = 先加到目标、再从当前删（加失败则原条目不动）。没写权重的（0）不带权重，
-    /// 由目标按方案默认权重处理。
-    pub(crate) fn move_calls(
-        &self,
-        rows: &[super::spec::WordRow],
-        to: &MoveTarget,
-    ) -> Vec<[(&'static str, Value); 2]> {
-        let Some(id) = self.current_schema_id() else {
-            return Vec::new();
+    /// 把同一次勾选交给服务统一处理。服务复核来源、目标和所有键，读取最新权重。
+    fn move_keys(&self, keys: &[(String, String)], to: &MoveTarget, label: &str) {
+        let Some(schema) = self.current_schema_id() else {
+            return;
         };
-        rows.iter()
-            .map(|r| {
-                let mut add = json!({ "schemaId": id, "code": r.code, "text": r.text });
-                if r.weight != 0 {
-                    add["weight"] = json!(r.weight);
-                }
-                let method = match to {
-                    MoveTarget::Main => "dict.add",
-                    MoveTarget::Lib(name) => {
-                        add["name"] = json!(name);
-                        "userDicts.addEntry"
-                    }
-                };
-                [(method, add), self.delete_call(&r.code, &r.text)]
+        if keys.is_empty() || !self.move_targets().iter().any(|(_, target)| target == to) {
+            self.notify_err("词库位置已变化，请刷新后重新选择。");
+            return;
+        }
+        let target = match to {
+            MoveTarget::Main => None,
+            MoveTarget::Lib(name) => Some(name.as_str()),
+        };
+        let entries: Vec<_> = keys
+            .iter()
+            .map(|(code, text)| {
+                json!({
+                    "code": code, "text": text,
+                })
             })
-            .collect()
-    }
-
-    /// 把这些词条移到 `to`（`label` 是提示里的名字）。逐条执行，首错即停并报已移了几条。
-    pub fn move_rows(&self, rows: Vec<super::spec::WordRow>, to: &MoveTarget, label: &str) {
-        let calls = self.move_calls(&rows, to);
-        let n = calls.len();
-        let mut done = 0;
-        'rows: for (i, pair) in calls.into_iter().enumerate() {
-            for (step, (m, p)) in pair.into_iter().enumerate() {
-                if let Err(e) = rpc::call_core(m, &p) {
-                    // 第二步（从原处删）失败时，这一条已经加进目标：两边各有一份，要说清楚。
-                    let extra = if step == 1 {
-                        format!("；「{}」已加到目标，但没从原处删掉", rows[i].text)
-                    } else {
-                        String::new()
-                    };
-                    self.notify_err(&format!("已移动 {done}/{n} 条后失败：{e}{extra}"));
-                    break 'rows;
+            .collect();
+        let params = json!({
+            "schemaId": schema, "from": self.selected_lib(), "to": target, "entries": entries,
+        });
+        let n = keys.len();
+        let result = rpc::call_core("userDicts.moveEntries", &params);
+        match result {
+            Ok(v) if v["ok"] == true && v["moved"].as_u64() == Some(n as u64) => {
+                for (code, text) in keys {
+                    self.deselect(code, text);
                 }
+                let off = matches!(to, MoveTarget::Lib(name)
+                    if self.libs.list.get().iter().any(|l| &l.name == name && !l.enabled));
+                let label = label.strip_suffix("（已停用）").unwrap_or(label);
+                let note = if off { "（已停用）" } else { "" };
+                self.notify_ok(&format!("已移动 {n} 条到「{label}」{note}"));
             }
-            done += 1;
+            Ok(_) => self.notify_err("无法确认移动结果，请核对来源和目标词库。"),
+            Err(e) => self.notify_err(&format!("移动失败。{e}")),
         }
-        for r in &rows[..done] {
-            self.deselect(&r.code, &r.text);
-        }
-        if done == n {
-            let off = matches!(to, MoveTarget::Lib(name)
-                if self.libs.list.get().iter().any(|l| &l.name == name && !l.enabled));
-            // 菜单名里停用的分库已带「（已停用）」，挪到引号外。
-            let label = label.strip_suffix("（已停用）").unwrap_or(label);
-            let note = if off { "（已停用）" } else { "" };
-            self.notify_ok(&format!("已移动 {n} 条到「{label}」{note}"));
-        }
-        // 两边的条目数都变了。
         self.reload_with_libs();
     }
 
-    /// 「移动到…」的菜单项：每个目标一项，点了就移 `rows`。
-    pub fn move_menu_items(&self, rows: Vec<super::spec::WordRow>) -> Vec<MenuItem> {
+    fn move_menu_for_keys(&self, keys: Vec<(String, String)>) -> Vec<MenuItem> {
+        let keys = Rc::new(keys);
+        let scope = (self.current_schema_id(), self.selected_lib());
         self.move_targets()
             .into_iter()
             .map(|(label, to)| {
-                let (m, rows, l) = (self.clone(), rows.clone(), label.clone());
-                MenuItem::run(label, move |_| m.move_rows(rows.clone(), &to, &l), false)
+                let (mgr, keys, name, origin) =
+                    (self.clone(), keys.clone(), label.clone(), scope.clone());
+                MenuItem::run(
+                    label,
+                    move |_| {
+                        if origin != (mgr.current_schema_id(), mgr.selected_lib()) {
+                            mgr.notify_err("来源词库已变化，请重新选择。");
+                            return;
+                        }
+                        mgr.move_keys(&keys, &to, &name);
+                    },
+                    false,
+                )
             })
             .collect()
     }
 
-    /// 勾选的那些词条的「移动到…」菜单。
+    pub fn move_menu_items(&self, rows: Vec<super::spec::WordRow>) -> Vec<MenuItem> {
+        self.move_menu_for_keys(rows.into_iter().map(|r| (r.code, r.text)).collect())
+    }
+
     pub fn move_selected_menu_items(&self) -> Vec<MenuItem> {
-        self.move_menu_items(self.selected_rows())
+        self.move_menu_for_keys(self.selected_word_keys())
     }
 
     // ── 分库操作 ───────────────────────────────────────────
@@ -1012,6 +1007,9 @@ impl DictManagerState {
         let mut params = json!({ "schemaId": schema, "name": name });
         let mut unencodable = 0;
         let mut skipped_source_lines = 0;
+        // Keep the single staged file alive until the service has verified and
+        // consumed it, even when the request is an append to a named library.
+        let _staged;
         if self.lib_import_is_word_list() {
             let list = super::wordlist::parse_word_list(content);
             skipped_source_lines = list.skipped + list.duplicates;
@@ -1039,9 +1037,26 @@ impl DictManagerState {
                 return false;
             }
             unencodable = n;
-            params["content"] = json!(super::wordlist::to_tsv(&rows, weight));
+            let batches = super::wordlist::import_batches(
+                &rows, weight, super::wordlist::IMPORT_BATCH_BYTES,
+            );
+            if batches.len() > 1 {
+                match Self::staged_word_list(schema, &batches, weight) {
+                    Ok((file, mut staged)) => {
+                        params["path"] = staged["path"].take();
+                        params["sourceSha256"] = staged["sourceSha256"].take();
+                        _staged = file;
+                    }
+                    Err(error) => {
+                        self.notify_err(&error);
+                        return false;
+                    }
+                }
+            } else {
+                params["content"] = json!(super::wordlist::to_tsv(&rows, weight));
+            }
         } else {
-            params["path"] = json!(path);
+            Self::bind_import_path(&mut params, path, content);
         }
         let method = if let Some(revision) = revision {
             params["revision"] = json!(revision);
@@ -1356,59 +1371,45 @@ mod tests {
                 text: "一针见血".into(),
                 ..Default::default()
             };
-            st.move_rows(vec![row], &to, &label);
+            st.move_keys(&[(row.code, row.text)], &to, &label);
             let (_, msg) = st.feedback.get().unwrap();
             assert_eq!(msg, "已移动 1 条到「行业词」（已停用）");
         });
     }
 
-    /// 主词库 → 分库：先加到分库再从主词库删；没写权重的不带权重。
     #[test]
-    fn moving_adds_then_removes() {
+    fn moving_sends_one_request_with_stable_keys_not_old_weights() {
         with_mock(|| {
             let st = state();
-            let rows = vec![
-                super::super::spec::WordRow {
-                    code: "yzwg".into(),
-                    text: "一针见血".into(),
-                    weight: 5,
-                    ..Default::default()
-                },
-                super::super::spec::WordRow {
-                    code: "ggtt".into(),
-                    text: "一五一十".into(),
-                    ..Default::default()
-                },
-            ];
+            let keys = vec![("aa".into(), "甲".into()), ("aa".into(), "乙".into())];
             crate::rpc::take_mock_calls();
-            st.move_rows(rows, &MoveTarget::Lib("成语".into()), "成语");
-            let calls: Vec<(String, Value)> = crate::rpc::take_mock_calls()
+            st.move_keys(&keys, &MoveTarget::Lib("成语".into()), "成语");
+            let calls: Vec<_> = crate::rpc::take_mock_calls()
                 .into_iter()
-                .filter(|(m, _)| m == "userDicts.addEntry" || m == "dict.remove")
+                .filter(|(m, _)| {
+                    matches!(
+                        m.as_str(),
+                        "userDicts.addEntry" | "dict.remove" | "userDicts.moveEntries"
+                    )
+                })
                 .collect();
             assert_eq!(
                 calls,
-                vec![
-                    (
-                        "userDicts.addEntry".into(),
-                        json!({"schemaId": "wb", "name": "成语", "code": "yzwg", "text": "一针见血", "weight": 5})
-                    ),
-                    ("dict.remove".into(), st.delete_call("yzwg", "一针见血").1),
-                    (
-                        "userDicts.addEntry".into(),
-                        json!({"schemaId": "wb", "name": "成语", "code": "ggtt", "text": "一五一十"})
-                    ),
-                    ("dict.remove".into(), st.delete_call("ggtt", "一五一十").1),
-                ]
+                vec![(
+                    "userDicts.moveEntries".into(),
+                    json!({
+                        "schemaId":"wb", "from":null, "to":"成语",
+                        "entries":[{"code":"aa","text":"甲"},{"code":"aa","text":"乙"}]
+                    })
+                )]
             );
             let (_, msg) = st.feedback.get().unwrap();
             assert_eq!(msg, "已移动 2 条到「成语」");
         });
     }
 
-    /// 加到目标失败：原条目不删，报已移几条。
     #[test]
-    fn moving_stops_at_the_first_failure() {
+    fn moving_preserves_selection_on_failure() {
         with_mock(|| {
             let st = state();
             let row = super::super::spec::WordRow {
@@ -1416,18 +1417,23 @@ mod tests {
                 text: "一针见血".into(),
                 ..Default::default()
             };
-            crate::rpc::force_mock_error("userDicts.addEntry", Some("正在外部编辑"));
+            st.toggle_selected(&row);
+            crate::rpc::force_mock_error("userDicts.moveEntries", Some("正在外部编辑"));
             crate::rpc::take_mock_calls();
-            st.move_rows(vec![row], &MoveTarget::Lib("成语".into()), "成语");
-            crate::rpc::force_mock_error("userDicts.addEntry", None);
+            st.move_keys(
+                &st.selected_word_keys(),
+                &MoveTarget::Lib("成语".into()),
+                "成语",
+            );
+            crate::rpc::force_mock_error("userDicts.moveEntries", None);
+            assert!(st.is_selected(&row));
             assert!(
                 !crate::rpc::take_mock_calls()
                     .iter()
-                    .any(|(m, _)| m == "dict.remove"),
-                "没加进去就不删"
+                    .any(|(m, _)| m == "dict.remove")
             );
             let (_, msg) = st.feedback.get().unwrap();
-            assert_eq!(msg, "已移动 0/1 条后失败：正在外部编辑");
+            assert_eq!(msg, "移动失败。正在外部编辑");
         });
     }
 
@@ -1639,6 +1645,9 @@ mod tests {
             let st = state();
             let p = temp_file("path", "---\nname: x\n...\n工\ta\n");
             st.open_lib_import(&p);
+            use sha2::{Digest, Sha256};
+            let original = format!("{:x}", Sha256::digest(std::fs::read(&p).unwrap()));
+            std::fs::write(&p, "b\t其他词\t100\n").unwrap();
             assert_eq!(st.libs.name.get(), "网络词");
             assert!(st.libs.importing.get());
             assert_eq!(st.libs.format_note.get(), "");
@@ -1646,7 +1655,7 @@ mod tests {
             st.submit_lib_prompt();
             assert_eq!(
                 calls_of("userDicts.importAs"),
-                vec![json!({"schemaId": "wb", "name": "网络词", "path": p.to_string_lossy()})]
+                vec![json!({"schemaId": "wb", "name": "网络词", "path": p.to_string_lossy(), "sourceSha256": original})]
             );
             let (_, msg) = st.feedback.get().unwrap();
             assert_eq!(msg, "已导入 2 条到分库「网络词」");

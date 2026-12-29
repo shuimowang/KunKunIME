@@ -132,6 +132,17 @@ pub fn parse_bool(s: &str) -> bool {
     s == "1" || s.eq_ignore_ascii_case("true")
 }
 
+/// 老文件可能省略数值列，空值仍取默认值。显式的坏值不能折成零，
+/// 否则整段损坏时会被预览和替换当作有效数据。
+fn optional_number<T: Default + std::str::FromStr>(s: &str) -> Option<T> {
+    let s = s.trim();
+    if s.is_empty() {
+        Some(T::default())
+    } else {
+        s.parse().ok()
+    }
+}
+
 /// wdict phrases 段的一行（导入导出用；不含 is_system——导出仅用户短语）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhraseIo {
@@ -210,12 +221,31 @@ pub fn parse_phrases_wdict(text: &str) -> Result<(Vec<PhraseIo>, usize), String>
                 .map(|i| fields[i])
                 .unwrap_or("")
         };
+        let (Some(weight), Some(position)) = (
+            optional_number(get("weight")),
+            optional_number(get("position")),
+        ) else {
+            skipped += 1;
+            continue;
+        };
+        let code = unescape_field(get("code"));
+        let text = unescape_text_field(get("text"));
+        let enabled = get("enabled").trim();
+        if code.trim().is_empty()
+            || text.is_empty()
+            || !(matches!(enabled, "" | "0" | "1")
+                || enabled.eq_ignore_ascii_case("false")
+                || enabled.eq_ignore_ascii_case("true"))
+        {
+            skipped += 1;
+            continue;
+        }
         rows.push(PhraseIo {
-            code: unescape_field(get("code")),
-            text: unescape_text_field(get("text")),
-            weight: get("weight").trim().parse().unwrap_or(0),
-            position: get("position").trim().parse().unwrap_or(0),
-            enabled: parse_bool(get("enabled").trim()),
+            code,
+            text,
+            weight,
+            position,
+            enabled: parse_bool(enabled),
         });
     }
     Ok((rows, skipped))
@@ -387,11 +417,24 @@ fn parse_word_rows(text: &str, tag: &str) -> Result<(Vec<WordIo>, usize), String
                 .and_then(|i| fields.get(i).copied())
                 .unwrap_or("")
         };
+        let code = unescape_field(get("code"));
+        let text = unescape_text_field(get("text"));
+        if code.trim().is_empty() || text.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let (Some(weight), Some(count)) = (
+            optional_number(get("weight")),
+            optional_number(get("count")),
+        ) else {
+            skipped += 1;
+            continue;
+        };
         rows.push(WordIo {
-            code: unescape_field(get("code")),
-            text: unescape_text_field(get("text")),
-            weight: get("weight").trim().parse().unwrap_or(0),
-            count: get("count").trim().parse().unwrap_or(0),
+            code,
+            text,
+            weight,
+            count,
             boundary: None,
         });
     }
@@ -438,11 +481,24 @@ pub fn parse_freq_wdict(text: &str) -> Result<(Vec<FreqIo>, usize), String> {
                 .and_then(|i| fields.get(i).copied())
                 .unwrap_or("")
         };
+        let code = unescape_field(get("code"));
+        let text = unescape_text_field(get("text"));
+        if code.trim().is_empty() || text.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let (Some(count), Some(last_used)) = (
+            optional_number(get("count")),
+            optional_number(get("last_used")),
+        ) else {
+            skipped += 1;
+            continue;
+        };
         rows.push(FreqIo {
-            code: unescape_field(get("code")),
-            text: unescape_text_field(get("text")),
-            count: get("count").trim().parse().unwrap_or(0),
-            last_used: get("last_used").trim().parse().unwrap_or(0),
+            code,
+            text,
+            count,
+            last_used,
         });
     }
     Ok((rows, skipped))
@@ -560,10 +616,14 @@ pub fn parse_shadow_wdict(text: &str) -> Result<(Vec<ShadowActionIo>, usize), St
         let action = unescape_field(get("action").trim());
         let word = unescape_text_field(get("word"));
         let code = unescape_field(get("code"));
-        if (action != "pin" && action != "del") || code.is_empty() || word.is_empty() {
+        if (action != "pin" && action != "del") || code.trim().is_empty() || word.is_empty() {
             skipped += 1;
             continue;
         }
+        let Some(position) = optional_number::<i32>(get("position")).filter(|&n| n >= 0) else {
+            skipped += 1;
+            continue;
+        };
         let cand_id = {
             let c = unescape_field(get("cand_id"));
             if c.is_empty() { None } else { Some(c) }
@@ -572,7 +632,7 @@ pub fn parse_shadow_wdict(text: &str) -> Result<(Vec<ShadowActionIo>, usize), St
             action,
             code,
             word,
-            position: get("position").trim().parse().unwrap_or(0),
+            position,
             cand_id,
         });
     }
@@ -861,11 +921,10 @@ mod tests {
     fn parse_tolerates_bad_lines() {
         let s = "wind_dict:\n  version: 1\n  sections:\n    phrases:\n      columns: [code, text, weight, position, enabled]\n\n--- !phrases\nok\t好\t1000\t0\t1\nbadline_no_tabs\nkw\t坏权重\tNaN\t0\t1\n";
         let (rows, skipped) = parse_phrases_wdict(s).unwrap();
-        // 第 2 行列数不足跳过；第 3 行权重非数字 → 回退 0，仍收（不算跳过）
-        assert_eq!(rows.len(), 2);
-        assert_eq!(skipped, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(skipped, 2);
         assert_eq!(rows[0].code, "ok");
-        assert_eq!(rows[1].weight, 0, "非法数字回退 0");
+        assert_eq!(rows[0].weight, 1000);
     }
 
     #[test]
@@ -974,9 +1033,62 @@ mod tests {
     fn words_parse_tolerates_bad_lines() {
         let s = "wind_dict:\n  version: 1\n  sections:\n    words:\n      columns: [code, text, weight, count]\n\n--- !words\nok\t好\t10\t0\nbadline\nkw\t坏权重\tNaN\t0\n";
         let (rows, skipped) = parse_words_wdict(s).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(skipped, 1, "单字段行跳过");
-        assert_eq!(rows[1].weight, 0, "非法数字回退 0");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(skipped, 2, "单字段行和非数字权重行均跳过");
+        assert_eq!(rows[0].weight, 10);
+    }
+
+    #[test]
+    fn numeric_import_omitted_and_explicit_zero_are_distinct_from_invalid() {
+        let data = concat!(
+            "wind_dict:\n  version: 1\n\n--- !freq\n",
+            "a\t甲\t0\t0\n",
+            "b\t乙\t  \t\n",
+            "c\t丙\n",
+            "d\t丁\t坏数据\t123\n",
+            "e\t戊\t-1\t123\n",
+            "f\t己\t4294967296\t123\n",
+            "g\t庚\t7\t9223372036854775808\n",
+            "h\t辛\t4294967295\t123\n",
+        );
+        let (rows, skipped) = parse_freq_wdict(data).unwrap();
+        assert_eq!(skipped, 4);
+        assert_eq!(rows.len(), 4);
+        assert!(rows[..3].iter().all(|r| r.count == 0 && r.last_used == 0));
+        assert_eq!((rows[3].count, rows[3].last_used), (u32::MAX, 123));
+    }
+
+    #[test]
+    fn numeric_import_checks_each_section_before_counting_usable_rows() {
+        let data = concat!(
+            "wind_dict:\n  version: 1\n\n--- !words\n",
+            "a\t甲\t-3\t0\n",
+            "a\t乙\t2147483648\t1\n",
+            "a\t丙\t1\t-1\n",
+            "\n--- !temp_words\n",
+            "b\t丁\t0\t0\n",
+            "b\t戊\t0\tNaN\n",
+            "\n--- !shadow\n",
+            "pin\ta\t甲\t0\n",
+            "del\tb\t乙\t\t\n",
+            "pin\tc\t丙\t-1\n",
+            "pin\td\t丁\tn/a\n",
+            "pin\t \t戊\t1\n",
+            "\n--- !phrases\n",
+            "a\t甲\t0\t\ttrue\n",
+            "b\t乙\t\t0\t0\n",
+            "c\t丙\t0\tbad\t1\n",
+            "d\t丁\t0\t0\tbad\n",
+        );
+        let (words, skipped) = parse_words_wdict(data).unwrap();
+        assert_eq!((words.len(), skipped, words[0].weight), (1, 2, -3));
+        let (temp, skipped) = parse_temp_words_wdict(data).unwrap();
+        assert_eq!((temp.len(), skipped, temp[0].count), (1, 1, 0));
+        let (shadow, skipped) = parse_shadow_wdict(data).unwrap();
+        assert_eq!((shadow.len(), skipped, shadow[0].position), (2, 3, 0));
+        let (phrases, skipped) = parse_phrases_wdict(data).unwrap();
+        assert_eq!((phrases.len(), skipped), (2, 2));
+        assert!(phrases[0].enabled && !phrases[1].enabled);
     }
 
     #[test]

@@ -696,30 +696,13 @@ impl Coordinator {
         let active = self.engine_mgr.active_schema_id();
         // 段的产出方案：overlay 用它自己的（临拼目标 / 快捷输入成员），主路用活跃方案。
         let owner = overlay.unwrap_or(&active);
-        // 归属方案：非混输维持折叠自身/拼音（主路不看段来源，现行为）；
-        // 混输仅当全段同源时用该源归属 id（混源/无法归因跳过，混合码写给谁都无意义）。
-        // overlay 的拼音方案同样要求全段同源（快捷输入可跨成员分步，见本函数文档）。
-        // 注：混源判定使用截后 segs，截掉的段不参与归属判断。
-        let first = segs[0].source; // 上面的 is_empty 守卫已保证非空
-        let mixed_source = segs.iter().any(|seg| seg.source != first);
-        let schema = if self.engine_mgr.schema_engine_type(owner).as_deref() == Some("mixed") {
-            if mixed_source {
-                return None; // 混源：跳过自动造词
-            }
-            // 全段码表：混输超码长回捞的前缀候选现在带 `consumed_length`（见 `mixed/engine.rs`
-            // 的 `convert_overflow`），码表首次进得了分段态——但本路径是**拼音专属**的，码表侧
-            // 造词由 `auto_phrase` 连续单字缓冲负责，在此放行会对同一次输入重复造词。何况这里
-            // 拼出来的码是「前 N 码 + 尾码」的机械拼接（`yijg` + `a`），本就不是一个有意义的词条。
-            if first == CandidateSource::CodeTable {
-                return None;
-            }
-            self.engine_mgr.write_data_schema_id(owner, first)? // None = 无法归因来源
-        } else {
-            if overlay.is_some() && mixed_source {
-                return None; // overlay 混源（拼音段 + 英文 / 码表段）：跳过自动造词
-            }
-            self.engine_mgr.data_schema_id(owner) // 拼音族折叠到 "pinyin"，与 record_freq 写读一致
-        };
+        // Only phonetic dictionary fragments have stable readings. Combining
+        // a word with an expanded clock/clipboard command or a literal English
+        // suffix must not create a permanent suggestion for that one-time value.
+        if segs.iter().any(|seg| seg.source != CandidateSource::Pinyin) {
+            return None;
+        }
+        let schema = self.engine_mgr.write_data_schema_id(owner, CandidateSource::Pinyin)?;
         // 拼音「屏蔽这个词」优先于自动学词（设计 §4a）：分段上屏拼出被屏蔽的词照常上屏、不学，
         // 否则手滑造出的错词下次又原样出现。落 `pinyin` 桶的都管：拼音方案、临拼 / 快捷输入的
         // 拼音段、混输的拼音段（§8 第 12 条，与拼音方案共用屏蔽）。
@@ -844,8 +827,15 @@ impl Coordinator {
                 .map_or(0, |(_, b)| *b)
         };
         let promote_count = if schema == wind_engine::manager::PINYIN_DATA_SCHEMA {
-            self.engine_mgr.auto_learn_settings().promote_count
+            let settings = self.engine_mgr.auto_learn_settings();
+            if !settings.enabled {
+                return;
+            }
+            settings.promote_count
         } else if self.is_english_data_schema(&schema) {
+            if !self.rt().config.schema.english.auto_learn.enabled {
+                return;
+            }
             // 英文临时词（自动造词）的晋升阈值在英文那份配置里；落到下面码表那份就是读错桶。
             self.rt().config.schema.english.auto_learn.promote_count
         } else {
@@ -1887,16 +1877,17 @@ mod tests {
         // 辅助：构造含 2 段的 State 并调用 learn_phrase_on_commit
         let make_state_with_segs = || {
             let mut st = c.state.lock().unwrap();
-            // 码表段：raw_code 与 code 同为击键码（无双拼转换）。
+            // 用真实全拼来源和音节边界，确保测试覆盖可以造词的分段。
             let seg = |code: &str, text: &str| CommittedSeg {
+                pending: None,
                 raw_code: code.to_string(),
                 code: code.to_string(),
                 text: text.to_string(),
-                source: CS::CodeTable,
-                boundary: 0,
+                source: CS::Pinyin,
+                boundary: 1,
                 learn: None,
             };
-            st.committed_segs = vec![seg("aa", "工"), seg("bb", "人")];
+            st.committed_segs = vec![seg("gong", "工"), seg("ren", "人")];
             drop(st);
         };
 
@@ -1909,7 +1900,7 @@ mod tests {
 
         let active = c.engine_mgr.active_schema_id();
         let schema = c.engine_mgr.data_schema_id(&active);
-        let count1 = store.get_temp_word(&schema, "aabb", "工人").unwrap();
+        let count1 = store.get_temp_word(&schema, "gongren", "工人").unwrap();
         assert_eq!(count1, Some(1), "第 1 次造词后临时层 count 应为 1");
 
         // 第 2 次造词 → temp count=2，达阈值 → 自动晋升
@@ -1920,10 +1911,10 @@ mod tests {
         }
 
         // 临时层应已删除
-        let count2 = store.get_temp_word(&schema, "aabb", "工人").unwrap();
+        let count2 = store.get_temp_word(&schema, "gongren", "工人").unwrap();
         assert_eq!(count2, None, "晋升后临时层应删除");
         // 用户词层应含晋升的词
-        let user = store.get_user_words(&schema, "aabb").unwrap();
+        let user = store.get_user_words(&schema, "gongren").unwrap();
         assert!(
             user.iter().any(|r| r.text == "工人"),
             "用户词层应含晋升的词"
@@ -2047,6 +2038,7 @@ mod tests {
     fn trim_segs_keeps_tail_within_max() {
         use wind_candidate::CandidateSource as S;
         let seg = |c: &str, t: &str| CommittedSeg {
+            pending: None,
             raw_code: c.to_string(),
             code: c.to_string(),
             text: t.to_string(),

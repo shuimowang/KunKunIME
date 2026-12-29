@@ -344,6 +344,25 @@ impl Dropdown {
 }
 
 impl Widget for Dropdown {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        // The host owns the menu and handles dismissal after expansion.
+        let mut node = super::accessibility::expandable(accesskit::Role::ComboBox, "", false);
+        let empty = match &self.options {
+            OptionSource::Plain(PlainOptions::Static(items)) => items.is_empty(),
+            OptionSource::Plain(PlainOptions::Bound(items)) => items.with(Vec::is_empty),
+            OptionSource::Rich(items) => items.with(Vec::is_empty),
+        };
+        if empty {
+            node.set_disabled();
+            node.clear_actions();
+        }
+        node.set_has_popup(accesskit::HasPopup::Listbox);
+        node.set_value(self.current());
+        node.set_read_only();
+        Some(node)
+    }
+
     fn frame_corner(&self, _bounds: Rect) -> Option<f32> {
         let th = crate::theme::current();
         Some(th.dropdown.corner(&th.metrics))
@@ -727,6 +746,35 @@ impl CheckMenu {
 }
 
 impl Widget for CheckMenu {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node = super::accessibility::expandable(
+            accesskit::Role::ComboBox,
+            &self.title.resolve(),
+            false,
+        );
+        if self.items.is_empty() {
+            node.set_disabled();
+            node.clear_actions();
+        }
+        node.set_has_popup(accesskit::HasPopup::Menu);
+        let checked = self
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                CheckMenuItem::Check { label, state, .. } if state.get() => Some(label.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        node.set_value(if checked.is_empty() {
+            "未选择".into()
+        } else {
+            checked.join("、")
+        });
+        node.set_read_only();
+        Some(node)
+    }
+
     fn frame_corner(&self, _bounds: Rect) -> Option<f32> {
         let th = crate::theme::current();
         Some(th.dropdown.corner(&th.metrics))

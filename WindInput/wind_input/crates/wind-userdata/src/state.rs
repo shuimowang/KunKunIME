@@ -80,10 +80,14 @@ impl State {
         (s.version == STATE_VERSION).then_some(s)
     }
 
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+    pub(crate) fn encoded(&self) -> anyhow::Result<Vec<u8>> {
         let mut s = self.clone();
         s.version = STATE_VERSION;
-        atomic_write(path, toml::to_string(&s)?.as_bytes())
+        Ok(toml::to_string(&s)?.into_bytes())
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        atomic_write(path, &self.encoded()?)
     }
 }
 

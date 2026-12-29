@@ -2,7 +2,7 @@
 
 困困输入法是一款开源的 **Windows 拼音与英文输入法**，支持全拼、小鹤双拼和英文补全。离线模型根据上下文给整句候选排序。你也可以通过 AI 对话管理个人词库，或用 Quicker 听写，再用自己的词库校对同音人名。
 
-**[下载 Windows x64 正式版](https://github.com/shuimowang/KunKunIME/releases/latest)** · [v0.1.19 更新说明](releases/v0.1.19.md) · [Quicker 动作](quicker/README.md) · [AI 助手接入](docs/MCP.md)
+**[下载 Windows x64 正式版](https://github.com/shuimowang/KunKunIME/releases/latest)** · [v0.1.20 更新说明](releases/v0.1.20.md) · [Quicker 动作](quicker/README.md) · [AI 助手接入](docs/MCP.md)
 
 ## 整词不合适时，接着逐字选
 

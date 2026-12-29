@@ -173,6 +173,7 @@ fn push_single_seg(c: &Coordinator, code: &str, text: &str, boundary: u64) {
     let mut st = c.state.lock().unwrap();
     st.committed_segs.clear();
     st.committed_segs.push(CommittedSeg {
+        pending: None,
         raw_code: code.into(),
         code: code.into(),
         text: text.into(),
@@ -561,6 +562,7 @@ fn mixed_learn_phrase_same_source_only() {
         st.committed_segs.clear();
         // 段各为单音节（段内边界 0b1）→ 自动造词拼出 nihao 时全局边界应为 ni|hao = 0b101。
         st.committed_segs.push(CommittedSeg {
+            pending: None,
             raw_code: "ni".into(),
             code: "ni".into(),
             text: "你".into(),
@@ -569,6 +571,7 @@ fn mixed_learn_phrase_same_source_only() {
             learn: None,
         });
         st.committed_segs.push(CommittedSeg {
+            pending: None,
             raw_code: "hao".into(),
             code: "hao".into(),
             text: "好".into(),
@@ -597,6 +600,7 @@ fn mixed_learn_phrase_same_source_only() {
         st.committed_segs.clear();
         // 码表段无音节概念（boundary=0）→ 整词边界作废（半截边界比没有更糟）。
         st.committed_segs.push(CommittedSeg {
+            pending: None,
             raw_code: "aaaa".into(),
             code: "aaaa".into(),
             text: "工".into(),
@@ -605,6 +609,7 @@ fn mixed_learn_phrase_same_source_only() {
             learn: None,
         });
         st.committed_segs.push(CommittedSeg {
+            pending: None,
             raw_code: "hao".into(),
             code: "hao".into(),
             text: "好".into(),
@@ -636,6 +641,7 @@ fn mixed_learn_phrase_same_source_only() {
         let mut st = c.state.lock().unwrap();
         st.committed_segs.clear();
         st.committed_segs.push(CommittedSeg {
+            pending: None,
             raw_code: "aa".into(),
             code: "aa".into(),
             text: "工".into(),
@@ -644,6 +650,7 @@ fn mixed_learn_phrase_same_source_only() {
             learn: None,
         });
         st.committed_segs.push(CommittedSeg {
+            pending: None,
             raw_code: "bb".into(),
             code: "bb".into(),
             text: "人".into(),
@@ -949,6 +956,7 @@ fn overlay_learn_two_segs(tag: &str, tail_source: CandidateSource) -> bool {
             ("shijie", "世界", tail_source, 0b1001),
         ] {
             st.committed_segs.push(CommittedSeg {
+                pending: None,
                 raw_code: code.into(),
                 code: code.into(),
                 text: text.into(),
@@ -998,6 +1006,8 @@ fn mixed_bump_coord(tag: &str) -> (Arc<Coordinator>, Arc<Store>) {
     let mut cfg = Config::default();
     cfg.schema.active = "mx_test".into();
     cfg.schema.available = vec!["mx_test".into(), "ct_test".into(), "py_test".into()];
+    cfg.schema.pinyin.auto_learn.enabled = true;
+    cfg.schema.codetable.auto_phrase.enabled = true;
     cfg.schema.pinyin.auto_learn.promote_count = BUMP_PY_PROMOTE;
     cfg.schema.codetable.auto_phrase.promote_count = BUMP_CT_PROMOTE;
     let db_path = std::env::temp_dir().join(format!("wind_coord_bump_{tag}.redb"));

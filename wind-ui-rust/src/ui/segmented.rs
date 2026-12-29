@@ -105,6 +105,23 @@ impl SegmentedControl {
 }
 
 impl Widget for SegmentedControl {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let options = self
+            .options
+            .iter()
+            .map(|s| s.resolve().into_owned())
+            .collect();
+        let selected = self.sel();
+        Some(super::accessibility::choices(
+            accesskit::Role::RadioGroup,
+            options,
+            selected,
+            selected > 0,
+            selected + 1 < self.len(),
+        ))
+    }
+
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }

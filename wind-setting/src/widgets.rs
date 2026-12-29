@@ -214,6 +214,7 @@ pub fn setting_row(label: &str, sub: Option<&str>, control: Element) -> Element 
 /// 永远不会触发、也不会有任何报错。带 widget 的叶子默认 `hit_opaque() == true`，
 /// 这一条正是本部件成立的前提（同 `stats::charts` 的两张图）。
 struct SignalTip {
+    label: String,
     tip: Signal<String>,
     /// 点击回调。
     ///
@@ -231,8 +232,9 @@ struct SignalTip {
 }
 
 impl SignalTip {
-    fn new(tip: Signal<String>) -> Self {
+    fn new(label: String, tip: Signal<String>) -> Self {
         Self {
+            label,
             tip,
             on_click: None,
             pressed: false,
@@ -241,13 +243,37 @@ impl SignalTip {
 }
 
 impl Widget for SignalTip {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<windui::accesskit::Node> {
+        use windui::accesskit::{Action, Node, Role};
+        let mut node = Node::new(Role::Button);
+        node.set_label(self.label.clone());
+        if let Some(tip) = self.tooltip() {
+            node.set_description(tip);
+        }
+        if self.on_click.is_some() {
+            node.add_action(Action::Focus);
+            node.add_action(Action::Click);
+        } else {
+            node.set_disabled();
+        }
+        Some(node)
+    }
+
+    fn focusable(&self) -> bool {
+        self.on_click.is_some()
+    }
+
+    fn reset_interaction(&mut self) {
+        self.pressed = false;
+    }
+
     fn tooltip(&self) -> Option<String> {
         let s = self.tip.get();
         (!s.is_empty()).then_some(s)
     }
 
-    /// 手型：这个角标是可以点的（复制清单），而光标是唯一的提示——它没有按钮外观，
-    /// 也没有 hover 底色（那些都得换掉 widget 槽，见 [`Self::on_click`]）。
+    /// 可操作的角标使用手形，Tab 聚焦时由宿主绘制焦点环。
     fn cursor(&self) -> CursorShape {
         CursorShape::Hand
     }
@@ -259,12 +285,28 @@ impl Widget for SignalTip {
     /// 指针按下→抬起且仍在界内才算一次点击，与 `containers::Clickable` 同口径：
     /// 按下后拖出去再松手是「反悔」，不该触发。
     fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
+        if let Event::Key(k) = ev {
+            use windui::event::Key;
+            if k.pressed
+                && !k.ctrl
+                && !k.alt
+                && !k.meta
+                && !k.shift
+                && matches!(k.key, Key::Enter | Key::Space)
+                && let Some(cb) = self.on_click.as_mut()
+            {
+                cb(ctx);
+                return true;
+            }
+            return false;
+        }
         let Event::Pointer(p) = ev else {
             return false;
         };
         match p.kind {
             PointerKind::Down => {
                 self.pressed = true;
+                ctx.request_focus();
                 ctx.capture();
                 true
             }
@@ -287,18 +329,13 @@ pub fn info_hint(tip: impl Into<TextContent>) -> Element {
     crate::icons::tinted_role(crate::icons::INFO_THIN, 14, Role::TextMuted).tooltip(tip)
 }
 
-/// 「未保存项清单」角标：info 图标 + 悬停列出 + 点击复制。
-///
-/// 为什么收进角标而不是铺在对话框正文里：绝大多数用户不关心哪几个键在动，正文里列
-/// 一串 `input.auto_pair.english_pairs` 只会喧宾夺主；可它又恰恰是排查「什么都没动
-/// 就说有未保存」的唯一现场线索，不能不给。收进一个图标，两边都成立。
-///
-/// 悬停看、点击取，这个分工是 tooltip 的形态定的：浮层跟着指针走、不可交互，鼠标
-/// 移不进去，没法在里面选中文字——所以"复制"只能挂在图标的点击上。
-///
-/// `tip` 为空串时图标仍在，只是不弹提示（[`SignalTip::tooltip`] 返回 None）。调用方
-/// 若不想让它出现，用 `visible_when` 收掉整个角标。
-pub fn info_badge(tip: Signal<String>, on_click: impl FnMut(&mut EventCtx) + 'static) -> Element {
+/// 动态说明角标。鼠标悬停可查看当前提示，点击、Enter 和空格都执行同一操作。
+/// `label` 是动作名，提示正文作为辅助说明，避免将整段说明误读为按钮名称。
+pub fn info_badge(
+    label: impl Into<String>,
+    tip: Signal<String>,
+    on_click: impl FnMut(&mut EventCtx) + 'static,
+) -> Element {
     Element::stack()
         .size(14, 14)
         .child(crate::icons::tinted_role(
@@ -311,7 +348,7 @@ pub fn info_badge(tip: Signal<String>, on_click: impl FnMut(&mut EventCtx) + 'st
         // 提示是死代码（`node_tooltip` 只沿**父链**上溯，够不着兄弟节点）。
         .child(
             Element::leaf()
-                .widget(SignalTip::new(tip))
+                .widget(SignalTip::new(label.into(), tip))
                 .size(14, 14)
                 .on_click(on_click),
         )
@@ -346,7 +383,10 @@ pub fn setting_row_schema_hint(
     let badge = Element::stack()
         .size(14, 14)
         .child(info_hint(tip).visible_when(move || target.with(Option::is_none)))
-        .child(info_badge(tip, on_click).visible_when(move || target.with(Option::is_some)));
+        .child(
+            info_badge(format!("查看「{label}」的方案覆盖"), tip, on_click)
+                .visible_when(move || target.with(Option::is_some)),
+        );
     setting_row_badged(label, sub, badge, control)
 }
 
@@ -1683,6 +1723,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accessibility_info_badge_has_a_name_and_uses_plain_enter_and_space() {
+        use windui::core::Tree;
+        use windui::event::{Key, KeyEvent};
+        use windui::geometry::Size;
+
+        let calls = signal(0);
+        let tip = signal("点击可重新读取".to_string());
+        let mut tree = Tree::new();
+        let root = Element::row()
+            .child(info_hint(tip))
+            .child(info_badge("刷新", tip, move |_| {
+                calls.update(|n| *n += 1)
+            }))
+            .build(&mut tree);
+        tree.root = Some(root);
+        tree.layout_root(Size::new(80, 24), &mut windui::text::NullTextEngine);
+        let order = tree.focusable_order();
+        assert_eq!(order.len(), 1, "普通提示不占 Tab 焦点");
+        let badge = order[0];
+        #[cfg(target_os = "windows")]
+        {
+            let node = tree
+                .get(badge)
+                .unwrap()
+                .widget
+                .accessibility_node()
+                .unwrap();
+            assert_eq!(node.label(), Some("刷新"));
+            assert_eq!(node.description(), Some("点击可重新读取"));
+            assert!(node.supports_action(windui::accesskit::Action::Click));
+        }
+        for key in [Key::Enter, Key::Space] {
+            let mut event = KeyEvent::pressed(key);
+            event.ctrl = true;
+            tree.dispatch_key(event, Some(badge));
+            tree.dispatch_key(KeyEvent::pressed(key), Some(badge));
+        }
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
     fn info_badges_only_show_a_hand_when_they_have_an_action() {
         use windui::core::Tree;
         use windui::geometry::{Point, Size};
@@ -1691,7 +1772,7 @@ mod tests {
         let mut tree = Tree::new();
         let root = Element::row()
             .child(info_hint(tip))
-            .child(info_badge(tip, |_| {}))
+            .child(info_badge("查看说明", tip, |_| {}))
             .build(&mut tree);
         tree.root = Some(root);
         tree.layout_root(Size::new(80, 24), &mut windui::text::NullTextEngine);

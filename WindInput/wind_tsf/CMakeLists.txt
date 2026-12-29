@@ -136,6 +136,13 @@ target_sources(${TSF_TARGET_NAME} PRIVATE ${CMAKE_BINARY_DIR}/${TSF_TARGET_NAME}
 option(WIND_TSF_TESTS "Build wind_tsf unit tests" OFF)
 if(WIND_TSF_TESTS)
     enable_testing()
+    add_executable(input_safety_test tests/input_safety_test.cpp)
+    target_include_directories(input_safety_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    if(MSVC)
+        target_compile_options(input_safety_test PRIVATE /utf-8 /W4)
+    endif()
+    add_test(NAME input_safety COMMAND input_safety_test)
+
     add_executable(skip_key_table_test tests/skip_key_table_test.cpp)
     target_include_directories(skip_key_table_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
     if(MSVC)

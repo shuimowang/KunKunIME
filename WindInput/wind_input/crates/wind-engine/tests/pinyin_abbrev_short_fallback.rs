@@ -186,7 +186,8 @@ fn separator_input_maps_fallback_consumed_length_to_raw() {
         .iter()
         .find(|c| c.text == "帮助")
         .unwrap_or_else(|| panic!("缺少回退词组「帮助」: {:?}", r.candidates));
-    assert_eq!(c.consumed_length, 3, "b'z 共 3 字节，剩 `'d`/`d` 续打");
+    assert_eq!(c.consumed_length, 4, "b'z 后的分隔符也属于已选段");
+    assert_eq!(&"b'z'd"[c.consumed_length..], "d");
 }
 
 /// 两字母就是声母（`sh`）时首字母 `s` 不是用户的意图，不补 s 开头的单字。

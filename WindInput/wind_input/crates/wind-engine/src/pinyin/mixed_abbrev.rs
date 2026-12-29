@@ -403,11 +403,18 @@ fn render_pass(raw: &str, syllables: &[&str], allow_two: bool) -> Option<(String
     let mut out = String::with_capacity(raw.len() + syllables.len());
     let mut pos = 0usize;
     for (i, syl) in syllables.iter().enumerate() {
-        if pos >= raw.len() {
-            return None; // 音节比击键还多
-        }
         if i > 0 {
-            out.push('\'');
+            if raw[pos..].starts_with('\'') {
+                while raw.as_bytes().get(pos) == Some(&b'\'') {
+                    pos += 1;
+                    out.push('\'');
+                }
+            } else {
+                out.push('\'');
+            }
+        }
+        if pos >= raw.len() {
+            return None;
         }
         // 贪心：整段音节 > 双字母声母 > 单字母声母。顺序与 `edges` 一致（更具体的先试）。
         //
@@ -456,6 +463,18 @@ mod tests {
 
     /// 声母在前：`nhao` 的主解释是 [n][hao]，投影键退化为纯简拼 `nh`。
     /// **`nh` 正是 AbbrevSection 里已有的键**——整个方案成立与否就在这一行。
+    #[test]
+    fn preedit_keeps_each_explicit_boundary_once() {
+        assert_eq!(
+            render_keystroke_preedit("b'z'd", &["biao", "zhun", "de"]),
+            Some(("b'z'd".to_owned(), 5))
+        );
+        assert_eq!(
+            render_keystroke_preedit("n'h'x", &["nv", "hai"]),
+            Some(("n'h".to_owned(), 3))
+        );
+    }
+
     #[test]
     fn initial_first_projects_to_plain_abbrev_key() {
         let pats = mixed_patterns("nhao", &trie());

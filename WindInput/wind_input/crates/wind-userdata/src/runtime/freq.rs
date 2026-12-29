@@ -47,34 +47,40 @@ impl Runtime {
         schema: &str,
         rows: &[(String, String, FreqRec)],
     ) -> anyhow::Result<usize> {
-        self.ud.fold_with(target, schema, &mut |v| {
-            let mut map: std::collections::BTreeMap<(String, String), SnapshotEntry> = v
-                .into_iter()
-                .map(|e| ((e.code.clone(), e.text.clone()), e))
-                .collect();
-            for (code, text, r) in rows {
-                if code.is_empty() || text.is_empty() {
-                    continue;
-                }
-                let e = map
-                    .entry((code.clone(), text.clone()))
-                    .or_insert_with(|| SnapshotEntry {
-                        code: code.clone(),
-                        text: text.clone(),
-                        weight: 0,
-                        boundary: 0,
-                        count: 0,
-                        created_at: r.last_used,
-                        last_used: 0,
-                        flags: 0,
-                        order: 0,
-                    });
-                e.count = e.count.max(r.count);
-                e.last_used = e.last_used.max(r.last_used);
-            }
-            map.into_values().collect()
-        })?;
+        self.ud
+            .fold_with(target, schema, &mut |v| Self::merged_freq_rows(v, rows))?;
         Ok(rows.len())
+    }
+
+    pub(super) fn merged_freq_rows(
+        v: Vec<SnapshotEntry>,
+        rows: &[(String, String, FreqRec)],
+    ) -> Vec<SnapshotEntry> {
+        let mut map: std::collections::BTreeMap<(String, String), SnapshotEntry> = v
+            .into_iter()
+            .map(|e| ((e.code.clone(), e.text.clone()), e))
+            .collect();
+        for (code, text, r) in rows {
+            if code.is_empty() || text.is_empty() {
+                continue;
+            }
+            let e = map
+                .entry((code.clone(), text.clone()))
+                .or_insert_with(|| SnapshotEntry {
+                    code: code.clone(),
+                    text: text.clone(),
+                    weight: 0,
+                    boundary: 0,
+                    count: 0,
+                    created_at: r.last_used,
+                    last_used: 0,
+                    flags: 0,
+                    order: 0,
+                });
+            e.count = e.count.max(r.count);
+            e.last_used = e.last_used.max(r.last_used);
+        }
+        map.into_values().collect()
     }
 
     pub fn record_freq(&self, schema: &str, code: &str, text: &str) -> anyhow::Result<()> {

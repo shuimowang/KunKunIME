@@ -3,6 +3,8 @@
 //! 容器（`col`/`row`/`stack`）与叶子（`leaf`、Phase 2 起的 `label` 等）都返回
 //! `Element`，`.child(...)` 接受任意 `Element`，构建时递归插入 arena。
 
+#[cfg(target_os = "windows")]
+mod accessibility;
 pub mod caret;
 pub mod color_picker;
 pub mod combo;
@@ -173,6 +175,13 @@ impl Label {
 }
 
 impl Widget for Label {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node = accesskit::Node::new(accesskit::Role::Label);
+        node.set_value(self.text.resolve().into_owned());
+        Some(node)
+    }
+
     fn measure(&self, avail: Size, style: &Style, text: &mut dyn TextEngine) -> Size {
         // 绑了信号时这里现取当前值——文案变化因此**自然改变测量宽度**，无需控件自己
         // 比对版本号：写信号已经把本帧顶成整窗帧（见 `Signal` 的失效通道），而整窗帧
@@ -417,6 +426,14 @@ impl Button {
 }
 
 impl Widget for Button {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        Some(accessibility::clickable(
+            accesskit::Role::Button,
+            &self.label.resolve(),
+        ))
+    }
+
     fn frame_corner(&self, _bounds: Rect) -> Option<f32> {
         let th = crate::theme::current();
         Some(th.button.corner(&th.metrics))
@@ -756,6 +773,8 @@ pub struct Element {
     enabled: Option<Signal<bool>>,
     en_cond: Option<Box<dyn Fn() -> bool>>,
     tooltip: Option<TextContent>,
+    #[cfg(target_os = "windows")]
+    accessibility_label: Option<TextContent>,
     cursor: Option<crate::event::CursorShape>,
     /// 注册为响应式节点：build 后自动调用 `Tree::register_reactive`，
     /// 框架在每次 layout 前向其 widget 调用 `on_update`。
@@ -814,6 +833,8 @@ impl Element {
             enabled: None,
             en_cond: None,
             tooltip: None,
+            #[cfg(target_os = "windows")]
+            accessibility_label: None,
             cursor: None,
             reactive: false,
             overlay: None,
@@ -1594,6 +1615,19 @@ impl Element {
     /// 换语言即跟随；`String`/`&str` 照旧是定格文本。
     pub fn tooltip(mut self, text: impl Into<TextContent>) -> Self {
         self.tooltip = Some(text.into());
+        self
+    }
+
+    /// Name an icon, repeated row action or other control independently of
+    /// its on-screen caption. Dynamic names follow the same signal as labels.
+    #[allow(unused_mut)]
+    pub fn accessibility_label(mut self, label: impl Into<TextContent>) -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            self.accessibility_label = Some(label.into());
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = label;
         self
     }
 
@@ -5406,6 +5440,8 @@ impl Element {
             autofocus_done: false,
             focusable: self.focusable,
             tooltip: self.tooltip,
+            #[cfg(target_os = "windows")]
+            accessibility_label: self.accessibility_label,
             cursor: self.cursor,
             focused: false,
             clip_children: self.clip_children,

@@ -12,6 +12,7 @@ pub struct FrameParams<'a> {
     pub bgra: &'a [u8],
     pub rects: &'a [HostRenderHitRect],
     pub rendered_hover_index: i32,
+    pub click_revision: u32,
     pub target_instance_id: u32,
     pub software_shadow: bool,
     /// 穿透装饰层（与 `bgra` 同尺寸）+ 是否排在主层下面。追加在矩形表之后（设计 §17.8）。
@@ -44,6 +45,7 @@ pub fn encode_frame_into(dst: &mut [u8], p: &FrameParams) -> Result<(), FrameToo
         (SharedRenderHeader::SIZE + data_size) as u32
     };
     hdr.rendered_hover_index = p.rendered_hover_index;
+    hdr.reserved = p.click_revision;
     hdr.target_instance_id = p.target_instance_id;
     // 矩形每条 20 字节、像素 4 字节对齐，穿透层起点天然 4 字节对齐。
     let pass_off = SharedRenderHeader::SIZE + data_size + rects_bytes;
@@ -108,6 +110,7 @@ mod tests {
                 bgra: &bgra,
                 rects: &rects,
                 rendered_hover_index: -1,
+                click_revision: 0,
                 target_instance_id: 7,
                 software_shadow: false,
                 pass: None,
@@ -149,6 +152,7 @@ mod tests {
             bgra: Box::leak(bgra.clone().into_boxed_slice()),
             rects: Box::leak(Box::new(rects)),
             rendered_hover_index: -1,
+            click_revision: 0,
             target_instance_id: 1,
             software_shadow: false,
             pass,
@@ -216,6 +220,7 @@ mod tests {
                     bgra: &bgra,
                     rects: &[],
                     rendered_hover_index: -1,
+                    click_revision: 0,
                     target_instance_id: 1,
                     software_shadow: false,
                     pass: None,

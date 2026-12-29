@@ -91,6 +91,7 @@ impl PosixSharedMemory {
                 bgra,
                 rects: &[],
                 rendered_hover_index: -1,
+                click_revision: 0,
                 target_instance_id: 0,
                 software_shadow: false,
                 pass: None,

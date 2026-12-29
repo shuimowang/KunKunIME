@@ -2928,6 +2928,7 @@ fn build_hotkey(state: &AppState, key: &str, item: &MItem, cfg: &Config) -> Elem
     // 禁用时绑定文本与设置按钮一并置灰（enabled_when），写回 "none"。
     let kv = key_vals;
     let open = Element::button("设置")
+        .accessibility_label(format!("设置「{}」快捷键", item.label))
         .small()
         .outline_soft()
         .enabled_signal(enabled_sig)
@@ -2944,6 +2945,7 @@ fn build_hotkey(state: &AppState, key: &str, item: &MItem, cfg: &Config) -> Elem
         .spacing(10)
         .child(
             Element::checkbox("启用", enabled_sig)
+                .accessibility_label(format!("启用「{}」快捷键", item.label))
                 .small()
                 .fg_role(Role::Text),
         )
@@ -3192,7 +3194,14 @@ fn build_checkbox_group(state: &AppState, key: &str, item: &MItem, cfg: &Config)
     let cells: Vec<Element> = sigs
         .iter()
         .zip(opts.iter())
-        .map(|((_, s), o)| Element::checkbox(&o.label, *s).small().fg_role(Role::Text))
+        .map(|((_, s), o)| {
+            let checkbox = Element::checkbox(&o.label, *s).small().fg_role(Role::Text);
+            if item.group == "keys" && !item.label.is_empty() {
+                checkbox.accessibility_label(format!("{}，{}", item.label, o.label))
+            } else {
+                checkbox
+            }
+        })
         .collect();
     Element::grid(2, 10, cells)
 }
@@ -3928,7 +3937,8 @@ fn build_dialog_button(state: &AppState, key: &str, item: &MItem, cfg: &Config) 
                 [first, ..] => format!("{first} 等 {} 个", labels.len()),
             }
         };
-        let summary = signal(text());
+        let summary = state.dict_mgr.quick_trigger_label;
+        summary.set(text());
         let source = state.schema_mgr.clone();
         let watch = crate::pages::dict::reactive::reactive_effect(
             move || {

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-type Hook = Box<dyn Fn() + Send + Sync>;
+type Hook = Box<dyn Fn(&Path) + Send + Sync>;
 
 static BEFORE_RECHECK: Mutex<Vec<(u64, std::sync::Arc<Hook>)>> = Mutex::new(Vec::new());
 static NEXT_HOOK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -12,7 +12,13 @@ static NEXT_HOOK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// 测试钩子：提交时「tmp 已写好、复核原文件指纹之前」调用——借此模拟编辑器恰在折回期间保存。
 /// 进程级、可并存（并发的测试各装各的，钩子里自己按线程过滤）；守卫 drop 时只卸下这一个。
 #[doc(hidden)]
-pub fn add_before_rename_hook(h: Hook) -> HookGuard {
+pub fn add_before_rename_hook(h: Box<dyn Fn() + Send + Sync>) -> HookGuard {
+    add_before_rename_path_hook(Box::new(move |_| h()))
+}
+
+/// 测试时按目标路径记录每次提交，并可只在指定文件的复核点模拟外部编辑。
+#[doc(hidden)]
+pub fn add_before_rename_path_hook(h: Hook) -> HookGuard {
     let id = NEXT_HOOK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     BEFORE_RECHECK
         .lock()
@@ -366,6 +372,185 @@ pub fn preserve_corrupt(path: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(Some(dest))
 }
 
+/// 替换导入的内存写集。旧字节用于失败回滚，不生成额外的用户备份。
+pub(crate) struct Replacement {
+    pub path: PathBuf,
+    pub original: Option<Vec<u8>>,
+    pub content: String,
+}
+
+/// 导入期间暂存的新版本。文本、sidecar 和折回水位共用同一条回滚路径。
+/// 只在内存中保留旧字节。所有临时文件和目标位于同一目录，所以提交时无需再复制。
+pub(crate) struct StagedWrite {
+    path: PathBuf,
+    tmp: Option<PathBuf>,
+    original: Option<Vec<u8>>,
+    content: Vec<u8>,
+}
+
+impl StagedWrite {
+    pub(crate) fn metadata(path: PathBuf, content: Vec<u8>) -> anyhow::Result<Self> {
+        let original = read_text(&path)?.map(|(bytes, _)| bytes);
+        Self::stage(path, original, content)
+    }
+
+    fn stage(path: PathBuf, original: Option<Vec<u8>>, content: Vec<u8>) -> anyhow::Result<Self> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("无父目录: {}", path.display()))?;
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!(".kunkun-import-{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = std::fs::File::create_new(&tmp)?;
+        let staged = Self {
+            path,
+            tmp: Some(tmp),
+            original,
+            content,
+        };
+        let write =
+            std::io::Write::write_all(&mut file, &staged.content).and_then(|_| file.sync_all());
+        drop(file);
+        write?;
+        Ok(staged)
+    }
+
+    pub(crate) fn staged_path(&self) -> &Path {
+        self.tmp.as_deref().expect("尚未提交的文件")
+    }
+
+    fn matches(&self, expected: Option<&[u8]>) -> anyhow::Result<bool> {
+        let current = read_text(&self.path)?;
+        Ok(current.as_ref().map(|(bytes, _)| bytes.as_slice()) == expected)
+    }
+
+    fn check_original(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.matches(self.original.as_deref())?,
+            "{} 刚刚在外部修改，已取消导入",
+            self.path.display()
+        );
+        Ok(())
+    }
+
+    fn install(&mut self, is_text: bool) -> anyhow::Result<()> {
+        if is_text {
+            before_recheck(&self.path);
+        }
+        self.check_original()?;
+        if is_text {
+            keep_previous_text(&self.path);
+            // 复制原文时外部编辑器也可能保存，尽量将复核靠近原子替换。
+            self.check_original()?;
+        }
+        std::fs::rename(self.staged_path(), &self.path)?;
+        self.tmp = None;
+        sync_renamed(&self.path)
+    }
+
+    fn revert(&self) -> anyhow::Result<()> {
+        // 若导入成功后又有外部改动，已有文件的内容优先，不能拿旧值再覆盖它。
+        anyhow::ensure!(
+            self.matches(Some(&self.content))?,
+            "{} 已在外部修改，保留现状",
+            self.path.display()
+        );
+        match &self.original {
+            Some(bytes) => crate::state::atomic_write(&self.path, bytes)?,
+            None => std::fs::remove_file(&self.path)?,
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.tmp.take() {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
+/// 调用方已持有目标的折回锁 / 小表锁。先写完所有临时文件，最后才替换真源。
+/// 快照指针及水位也包含在写集中，失败时一同撤回。任何读取旧段的视图都仍然有效。
+pub(crate) fn commit_replacements(
+    writes: Vec<Replacement>,
+    metadata: Vec<StagedWrite>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!writes.is_empty(), "没有可导入的内容，已取消替换");
+    let n_text = writes.len();
+    let mut staged = Vec::with_capacity(n_text + metadata.len());
+    for w in writes {
+        staged.push(StagedWrite::stage(
+            w.path,
+            w.original,
+            w.content.into_bytes(),
+        )?);
+    }
+    staged.extend(metadata);
+    for file in &staged {
+        file.check_original()?;
+    }
+    for i in 0..staged.len() {
+        if let Err(error) = staged[i].install(i < n_text) {
+            // 若 rename 后的目录同步失败，当次写入也需要回滚。
+            staged.truncate(i + usize::from(staged[i].tmp.is_none()));
+            let mut failed = Vec::new();
+            for prior in staged.iter().rev() {
+                if let Err(e) = prior.revert() {
+                    failed.push(format!("{}（{e}）", prior.path.display()));
+                }
+            }
+            if !failed.is_empty() {
+                anyhow::bail!(
+                    "词库导入失败：{error}。未能回滚 {}，请核对词库",
+                    failed.join("、")
+                );
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn before_recheck(path: &Path) {
+    // 拷出来再调：钩子可能阻塞（模拟慢 fsync），别让它占着锁卡住别的测试的提交
+    let hooks: Vec<_> = BEFORE_RECHECK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, h)| h.clone())
+        .collect();
+    for h in hooks {
+        h(path);
+    }
+}
+
+fn keep_previous_text(path: &Path) {
+    if path.is_file() {
+        // 上一版只是保险：写不出来（`.backup/` 被占、磁盘权限）不拦数据文件本身的提交
+        let bak = backup_path(path);
+        if let Err(e) = bak
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::copy(path, &bak).map(|_| ()))
+        {
+            tracing::warn!("{} 的上一版没能留存：{e}", path.display());
+        }
+    }
+}
+
+fn sync_renamed(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path.parent().expect("已校验父目录"))?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = crate::state::fsync_file(path);
+    }
+    Ok(())
+}
+
 /// §3.5 第 1 步的写回：tmp → fsync → （`expect_fp` 给出时）复核原文件指纹未变 → 原文件存在则留
 /// 上一版（[`backup_path`]）→ rename → fsync 目录（Windows 对目标再 `sync_all`）。复核不过 ⇒ 删 tmp、`Err`。
 pub fn commit_text(path: &Path, bytes: &[u8], expect_fp: Option<&str>) -> anyhow::Result<()> {
@@ -379,16 +564,7 @@ pub fn commit_text(path: &Path, bytes: &[u8], expect_fp: Option<&str>) -> anyhow
         std::io::Write::write_all(&mut f, bytes)?;
         f.sync_all()?;
     }
-    // 拷出来再调：钩子可能阻塞（模拟慢 fsync），别让它占着锁卡住别的测试的提交
-    let hooks: Vec<_> = BEFORE_RECHECK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|(_, h)| h.clone())
-        .collect();
-    for h in hooks {
-        h();
-    }
+    before_recheck(path);
     if let Some(fp) = expect_fp {
         let now = read_text(path)?;
         if fingerprint(now.as_ref().map(|(b, _)| b.as_slice())) != fp {
@@ -396,30 +572,12 @@ pub fn commit_text(path: &Path, bytes: &[u8], expect_fp: Option<&str>) -> anyhow
             anyhow::bail!("{} 在折回期间被修改，本轮放弃", path.display());
         }
     }
-    if path.is_file() {
-        // 上一版只是保险：写不出来（`.backup/` 被占、磁盘权限）不拦数据文件本身的提交
-        let bak = backup_path(path);
-        if let Err(e) = bak
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::copy(path, &bak).map(|_| ()))
-        {
-            tracing::warn!("{} 的上一版没能留存：{e}", path.display());
-        }
-    }
+    keep_previous_text(path);
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    #[cfg(unix)]
-    {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = crate::state::fsync_file(path);
-    }
-    Ok(())
+    sync_renamed(path)
 }
 
 #[cfg(test)]

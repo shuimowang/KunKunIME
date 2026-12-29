@@ -478,10 +478,19 @@ impl Store {
         self.ensure_writable()?;
         let _guard = self.lock_user_dict_writes();
         let p = self.new_lib(ds, name)?;
-        // The user may have removed the previous file outside the manager.
-        // Drop any exclusion belonging to the removed file of the same name.
+        // 同名旧分库可能已从资源管理器移除。先准备清理旧的语音排除项，
+        // 但在新分库真正写入前不改任何设置。文件写入期间的外部编辑也必须保留。
+        let mut voice_reset = None;
         if ds == PINYIN_DS {
-            self.modify_meta(ds, |m| m.voice.disabled_libraries.remove(name))?;
+            let path = meta_path(self.user_text_dir(), ds);
+            self.check_not_editing(&path)?;
+            let (meta, fp) = load_meta(&path)?;
+            if let Some(mut meta) = meta
+                && meta.voice.disabled_libraries.remove(name)
+            {
+                let content = format!("{}\n{}", banner::USER_DICTS_META, toml::to_string(&meta)?);
+                voice_reset = Some((path, fp, content));
+            }
         }
         let text = wind_userdata::text::render_with(
             banner::USER_DICT_LIB,
@@ -491,6 +500,26 @@ impl Store {
         );
         // 期望指纹 absent：落盘前有人抢先放了同名文件就放弃，不覆盖
         fold::commit_text(&p, text.as_bytes(), Some(&fold::fingerprint(None)))?;
+        if let Some((path, fp, content)) = voice_reset
+            && let Err(error) = self
+                .check_not_editing(&path)
+                .and_then(|()| fold::commit_text(&path, content.as_bytes(), Some(&fp)))
+        {
+            // 只撤回本次创建且仍与写入内容一致的文件。
+            let rollback = fold::read_text(&p).and_then(|current| {
+                if let Some((bytes, _)) = current {
+                    anyhow::ensure!(bytes == text.as_bytes(), "分库已被其他程序修改");
+                    std::fs::remove_file(&p)?;
+                }
+                Ok(())
+            });
+            if let Err(reason) = rollback {
+                anyhow::bail!(
+                    "语音设置更新失败（{error}），未能撤回分库「{name}」（{reason}），请核对文件。"
+                );
+            }
+            return Err(error);
+        }
         Ok(p)
     }
 
@@ -502,6 +531,7 @@ impl Store {
         rows: &[crate::wdict::WordIo],
     ) -> anyhow::Result<usize> {
         let out = normalized_import_rows(rows);
+        anyhow::ensure!(!out.is_empty(), "文件没有可导入的有效词条，未创建分库。");
         self.write_new_lib(ds, name, &out)?;
         Ok(out.len())
     }
@@ -541,7 +571,9 @@ impl Store {
             .iter()
             .map(|e| (e.code.as_str(), e.text.as_str()))
             .collect();
-        let ops: Vec<_> = normalized_import_rows(rows)
+        let accepted = normalized_import_rows(rows);
+        anyhow::ensure!(!accepted.is_empty(), "文件没有可导入的有效词条，分库未更改。");
+        let ops: Vec<_> = accepted
             .into_iter()
             .filter(|(code, text, _, _)| !existing.contains(&(code.as_str(), text.as_str())))
             .map(|(code, text, boundary, weight)| PatchOp::Upsert {
@@ -626,6 +658,56 @@ impl Store {
             }
             changed
         })
+    }
+
+    /// One selection, keyed by (code, text), across the main dictionary and/or libraries.
+    /// Never trust a weight sent by the table, which may be several edits out of date.
+    pub fn move_user_dict_entries(
+        &self,
+        ds: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        keys: &[(&str, &str)],
+    ) -> anyhow::Result<usize> {
+        self.ensure_writable()?;
+        wind_userdata::engine::check_schema_id(ds)?;
+        anyhow::ensure!(
+            from != to && !keys.is_empty(),
+            "请选择词条和不同的目标词库。"
+        );
+        let mut selected = BTreeSet::new();
+        for &(code, text) in keys {
+            validate_entry(code, text)?;
+            let (code, _, text) = wind_userdata::text::normalize_key(code, text, false);
+            anyhow::ensure!(
+                selected.insert((code, text)),
+                "选中的词条重复，请刷新后重试。"
+            );
+        }
+        let _guard = self.lock_user_dict_writes();
+        let lib = |name: &str| -> anyhow::Result<PathBuf> {
+            let path = self.existing_lib(ds, name)?;
+            self.check_not_editing(&path)?;
+            Ok(path)
+        };
+        let source = from.map(lib).transpose()?;
+        let dest = to.map(lib).transpose()?;
+        let pinyin = ds == PINYIN_DS;
+        if let (Some(src), Some(dst)) = (&source, &dest) {
+            return move_files(src, dst, false, pinyin, &selected);
+        }
+        self.ensure_user_text(ds);
+        let result = self.runtime().data().with_user_word_move(ds, |main| {
+            move_files(
+                source.as_deref().unwrap_or(&main.path),
+                dest.as_deref().unwrap_or(&main.path),
+                dest.is_none(),
+                pinyin,
+                &selected,
+            )
+        });
+        self.bump_words_gen(ds);
+        result
     }
 
     /// 按行补丁删一条（指纹复核 + 原子替换）。没有这一条 ⇒ `Ok(false)`。
@@ -850,6 +932,121 @@ fn normalized_import_rows(rows: &[crate::wdict::WordIo]) -> Vec<(String, String,
     out
 }
 
+/// Prepare and validate both patches before touching either file. Write the destination first:
+/// even if another program saves the source in the meantime, the original rows cannot be lost.
+/// Only roll the destination back while it still contains exactly our write.
+fn move_files(
+    src: &Path,
+    dst: &Path,
+    new_main_allowed: bool,
+    pinyin: bool,
+    selected: &BTreeSet<(String, String)>,
+) -> anyhow::Result<usize> {
+    use wind_userdata::runtime::{USER_CODE_MAX_CHARS, USER_TEXT_MAX_CHARS};
+    use wind_userdata::text::{PatchOp, parse, patch};
+
+    let (src_bytes, src_time) =
+        fold::read_text(src)?.ok_or_else(|| anyhow::anyhow!("来源词库已变化，请刷新后重试。"))?;
+    let target = fold::read_text(dst)?;
+    anyhow::ensure!(target.is_some() || new_main_allowed, "目标词库已被移除。");
+    let dst_fp = fold::fingerprint(target.as_ref().map(|(v, _)| v.as_slice()));
+    let (dst_bytes, dst_time) = target.unwrap_or_default();
+    let read = |bytes: &[u8], path: &Path| {
+        parse(bytes, path, false).map_err(|e| anyhow::anyhow!("词库无法解析：{e:?}"))
+    };
+    let entries = read(&src_bytes, src)?.entries;
+    let mut wanted = BTreeMap::new();
+    for entry in entries {
+        let key = (entry.code, entry.text);
+        if selected.contains(&key) {
+            anyhow::ensure!(
+                key.0.chars().count() <= USER_CODE_MAX_CHARS
+                    && key.1.chars().count() <= USER_TEXT_MAX_CHARS,
+                "所选词条超过字数限制，未移动。"
+            );
+            anyhow::ensure!(
+                wanted.insert(key, (entry.weight, entry.boundary)).is_none(),
+                "来源词库存在重复词条，请先整理。"
+            );
+        }
+    }
+    anyhow::ensure!(
+        wanted.len() == selected.len(),
+        "所选词条已变化，请刷新后重新选择。"
+    );
+    if !dst_bytes.is_empty() {
+        let existing = read(&dst_bytes, dst)?;
+        anyhow::ensure!(
+            !existing
+                .entries
+                .into_iter()
+                .any(|e| selected.contains(&(e.code, e.text))),
+            "目标词库已有同编码、同内容的词条，未移动。"
+        );
+    }
+
+    let mut adds = Vec::with_capacity(selected.len());
+    let mut deletes = Vec::with_capacity(selected.len());
+    for ((code, text), &(weight, boundary)) in &wanted {
+        adds.push(PatchOp::Upsert {
+            code: code.clone(),
+            text: text.clone(),
+            boundary,
+            weight,
+        });
+        deletes.push(PatchOp::Delete {
+            code: code.clone(),
+            text: text.clone(),
+        });
+    }
+    let target_name = if pinyin { "pinyin.user" } else { "user" };
+    let new_dst = patch(&dst_bytes, dst, false, &adds, dst_time, target_name, pinyin)
+        .map_err(|e| anyhow::anyhow!("目标词库无法写入：{e:?}"))?;
+    let new_src = patch(&src_bytes, src, false, &deletes, src_time, "", pinyin)
+        .map_err(|e| anyhow::anyhow!("来源词库无法写入：{e:?}"))?;
+    // Custom files may not have a weight column, or may not support syllable boundaries.
+    for e in read(&new_dst, dst)?.entries {
+        if let Some((weight, boundary)) = wanted.remove(&(e.code, e.text)) {
+            anyhow::ensure!(
+                e.weight == weight && (boundary == 0 || e.boundary == boundary),
+                "目标词库无法保留权重或音节，请先检查文件格式。"
+            );
+        }
+    }
+    anyhow::ensure!(wanted.is_empty(), "目标词库未能完整接收所选词条。");
+    anyhow::ensure!(
+        !read(&new_src, src)?
+            .entries
+            .into_iter()
+            .any(|e| selected.contains(&(e.code, e.text))),
+        "来源词库无法完整移除所选词条。"
+    );
+
+    fold::commit_text(dst, &new_dst, Some(&dst_fp))?;
+    if let Err(error) = fold::commit_text(src, &new_src, Some(&fold::fingerprint(Some(&src_bytes))))
+    {
+        // On Unix a directory sync may fail after the replacement. On Windows a
+        // sharing violation may prevent even a re-read: do not skip the rollback.
+        #[cfg(unix)]
+        if fold::read_text(src)?.is_some_and(|(s, _)| s == new_src) {
+            return Ok(selected.len());
+        }
+        let expected = fold::fingerprint(Some(&new_dst));
+        let previous = if dst_fp == fold::fingerprint(None) {
+            wind_userdata::text::render(target_name, pinyin, &[]).into_bytes()
+        } else {
+            dst_bytes
+        };
+        if let Err(rollback) = fold::commit_text(dst, &previous, Some(&expected)) {
+            anyhow::bail!(
+                "来源词库提交失败，目标词库未能回退，请核对两个词库。{error:#} / {rollback:#}"
+            );
+        }
+        anyhow::bail!("未移动词条，目标词库已回退。{error:#}");
+    }
+    Ok(selected.len())
+}
+
 /// 界面加词的码 / 词：非空、不含 tab 与换行（一行一条、tab 分列）。
 fn validate_entry(code: &str, text: &str) -> anyhow::Result<()> {
     let bad = |s: &str| s.contains(['\t', '\n', '\r']);
@@ -964,6 +1161,96 @@ mod tests {
             weight,
             count: 0,
             boundary: None,
+        }
+    }
+
+    #[test]
+    fn import_rejects_empty_rows_but_explicit_create_and_duplicate_append_still_work() {
+        let s = store("empty_lib_import");
+        let path = lib_path(s.user_text_dir(), PINYIN_DS, "人物");
+        let blank = [row(" ", "甲", 1), row("yi", "", 2)];
+        for rows in [&[][..], &blank[..]] {
+            assert!(s.import_user_dict(PINYIN_DS, "人物", rows).is_err());
+            assert!(!path.exists());
+        }
+        s.create_user_dict(PINYIN_DS, "人物").unwrap();
+        assert!(s.user_dict_entries(PINYIN_DS, "人物").unwrap().is_empty());
+        let revision = s.user_dict_revision(PINYIN_DS, "人物").unwrap();
+        assert!(
+            s.append_user_dict(PINYIN_DS, "人物", &revision, &blank)
+                .is_err()
+        );
+        assert_eq!(s.user_dict_revision(PINYIN_DS, "人物").unwrap(), revision);
+        let rows = [row("jia", "甲", 5)];
+        assert_eq!(
+            s.append_user_dict(PINYIN_DS, "人物", &revision, &rows)
+                .unwrap(),
+            1
+        );
+        let revision = s.user_dict_revision(PINYIN_DS, "人物").unwrap();
+        assert_eq!(
+            s.append_user_dict(PINYIN_DS, "人物", &revision, &rows)
+                .unwrap(),
+            0
+        );
+        assert_eq!(s.user_dict_revision(PINYIN_DS, "人物").unwrap(), revision);
+    }
+
+    #[test]
+    fn failed_library_commit_does_not_reset_a_voice_exclusion() {
+        let s = store("lib_source_race");
+        let path = s.create_user_dict(PINYIN_DS, "人物").unwrap();
+        s.set_voice_dictionary_enabled(Some("人物"), false).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let meta = meta_path(s.user_text_dir(), PINYIN_DS);
+        let original = std::fs::read(&meta).unwrap();
+        let target = path.clone();
+        let _hook = fold::add_before_rename_path_hook(Box::new(move |p| {
+            if p == target {
+                std::fs::write(p, "external").unwrap();
+            }
+        }));
+        assert!(
+            s.import_user_dict(PINYIN_DS, "人物", &[row("jia", "甲", 5)])
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "external");
+        assert_eq!(std::fs::read(meta).unwrap(), original);
+    }
+
+    #[test]
+    fn conflicting_voice_reset_only_removes_our_unchanged_new_library() {
+        for edited in [false, true] {
+            let s = store(if edited {
+                "lib_voice_keep"
+            } else {
+                "lib_voice_undo"
+            });
+            let path = s.create_user_dict(PINYIN_DS, "人物").unwrap();
+            s.set_voice_dictionary_enabled(Some("人物"), false).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let meta = meta_path(s.user_text_dir(), PINYIN_DS);
+            let target = meta.clone();
+            let lib = path.clone();
+            let _hook = fold::add_before_rename_path_hook(Box::new(move |p| {
+                if p == target {
+                    assert!(lib.exists(), "voice settings must be updated last");
+                    if edited {
+                        std::fs::write(&lib, "external").unwrap();
+                    }
+                    std::fs::write(p, "# updated externally").unwrap();
+                }
+            }));
+            assert!(s.create_user_dict(PINYIN_DS, "人物").is_err());
+            assert_eq!(
+                std::fs::read_to_string(meta).unwrap(),
+                "# updated externally"
+            );
+            if edited {
+                assert_eq!(std::fs::read_to_string(path).unwrap(), "external");
+            } else {
+                assert!(!path.exists());
+            }
         }
     }
 
@@ -1406,6 +1693,47 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&p).unwrap(),
             "---\nname: 我的\n...\n式\taa\t2\n"
+        );
+    }
+
+    #[test]
+    fn move_entries_compensates_for_source_conflicts_and_preserves_existing_rows() {
+        let s = store("move_conflict");
+        let source = s.create_user_dict("wb", "源").unwrap();
+        let target = s.create_user_dict("wb", "目标").unwrap();
+        s.add_user_dict_entry("wb", "源", "aa", "甲", 0, Some(77))
+            .unwrap();
+        s.add_user_dict_entry("wb", "目标", "aa", "乙", 0, Some(88))
+            .unwrap();
+        let original = std::fs::read(&target).unwrap();
+        let thread = std::thread::current().id();
+        let other_edit = source.clone();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let hook = fold::add_before_rename_hook(Box::new(move || {
+            if std::thread::current().id() == thread
+                && count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1
+            {
+                let mut source = std::fs::read(&other_edit).unwrap();
+                source.extend_from_slice(b"\n");
+                std::fs::write(&other_edit, source).unwrap();
+            }
+        }));
+        let move_one = || s.move_user_dict_entries("wb", Some("源"), Some("目标"), &[("aa", "甲")]);
+        let error = move_one().unwrap_err();
+        drop(hook);
+        assert!(error.to_string().contains("已回退"), "{error:#}");
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+        assert_eq!(s.user_dict_entries("wb", "源").unwrap()[0].weight, 77);
+
+        s.add_user_dict_entry("wb", "目标", "aa", "甲", 0, Some(12))
+            .unwrap();
+        assert!(move_one().is_err(), "同键不能覆盖目标或删除来源");
+        assert_eq!(s.user_dict_entries("wb", "源").unwrap()[0].weight, 77);
+        assert!(
+            s.user_dict_entries("wb", "目标")
+                .unwrap()
+                .iter()
+                .any(|e| e.text == "甲" && e.weight == 12)
         );
     }
 

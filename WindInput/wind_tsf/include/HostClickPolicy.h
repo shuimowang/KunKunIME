@@ -9,6 +9,7 @@
 // 一致——按下就选的话，上屏、收起候选窗在松开前就做完了，松开落到候选窗后面的宿主上。
 
 #include <climits>
+#include <cstdint>
 
 namespace wind::hostclick
 {
@@ -17,9 +18,10 @@ namespace wind::hostclick
 constexpr int kNone = INT_MIN;
 
 // pressed：按下时的命中（kNone = 这次松开之前没有在可点项上按下）；hit：松开处的命中。
-inline bool SelectsOnRelease(int pressed, int hit)
+inline bool SelectsOnRelease(int pressed, int hit, std::uint32_t pressedRevision = 0,
+                             std::uint32_t currentRevision = 0)
 {
-    return pressed != kNone && pressed == hit;
+    return pressed != kNone && pressed == hit && pressedRevision == currentRevision;
 }
 
 } // namespace wind::hostclick

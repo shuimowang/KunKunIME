@@ -9,8 +9,8 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct UninstallStatus {
-    machine_needed: bool,
-    foreign_registration: bool,
+    pub(super) machine_needed: bool,
+    pub(super) foreign_registration: bool,
 }
 
 pub(crate) fn ensure_uninstall_entry() -> Result<()> {
@@ -87,6 +87,22 @@ impl Deployment {
         );
         let owns_system_files = self.install_dir()?.is_some();
         let (clsid, _) = tsf_profile_name::registration_guids();
+        // Check both architectures before unregistering either. Opening for
+        // write does not truncate or modify a DLL, but catches a mapped image
+        // or a missing permission early enough to leave registration intact.
+        if owns_system_files {
+            for dll in &self.dlls {
+                if system_copy_present(dll)? {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&dll.installed)
+                        .with_context(|| format!(
+                            "{}组件正在使用或无法写入，尚未注销。请关闭相关应用后重试。",
+                            dll.label
+                        ))?;
+                }
+            }
+        }
         for dll in &self.dlls {
             // Only the fixed system copy is ever executed elevated. Legacy direct registrations
             // and missing files are cleaned by their exact, ownership-checked registry identity.

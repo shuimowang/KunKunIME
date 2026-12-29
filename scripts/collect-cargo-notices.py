@@ -14,6 +14,11 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "WindInput/wind_input/Cargo.toml"
 TARGET = "x86_64-pc-windows-msvc"
+ACCESSKIT_COMMITS = {
+    ("accesskit", "0.25.2"): "f3026222559c7f5f46d8f25cb7404de68eb149f0",
+    ("accesskit_consumer", "0.39.3"): "6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8",
+    ("accesskit_windows", "0.35.3"): "6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8",
+}
 ZUNE_COMMITS = {
     ("zune-core", "0.4.12"): "f8fbb123d5ed04441e8324a555bfcda0cb1bd28f",
     ("zune-jpeg", "0.4.21"): "fa2c767a01d7d9373911d0bf63e0588553d67e0e",
@@ -127,6 +132,15 @@ def collect(output, archive_path, offline, manifest=MANIFEST, targets=(TARGET,),
             else:
                 raise RuntimeError(f"Review local license for {row['source']}")
         override = None
+        if not files and key in ACCESSKIT_COMMITS:
+            # These crates reference the upstream workspace licence from src/lib.rs.
+            commit = ACCESSKIT_COMMITS[key]
+            vcs = json.loads((folder / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
+            if vcs["git"]["sha1"] != commit or p["license"] != "MIT OR Apache-2.0":
+                raise RuntimeError(f"Upstream license pin changed for {versioned}")
+            override = Path(__file__).parent.resolve() / "license-overrides/accesskit"
+            files = [override / "LICENSE-MIT"]
+            row["notice_source"] = f"https://github.com/AccessKit/accesskit/blob/{commit}/LICENSE-MIT"
         if not files and key in ZUNE_COMMITS:
             commit = ZUNE_COMMITS[key]
             vcs = json.loads((folder / ".cargo_vcs_info.json").read_text(encoding="utf-8"))

@@ -2243,6 +2243,7 @@ impl Coordinator {
         pos: i32,
     ) -> KeyAction {
         self.learn_quick_history(state, text);
+        self.finish_segments(state, true);
         self.record_commit(text, 0, pos, wind_store::stats::CommitSource::Mix);
         self.push_commit_history(text);
         let out = self.maybe_convert(state, &format!("{}{}", state.committed_text, text));
@@ -2324,18 +2325,14 @@ impl Coordinator {
             // 走 `_cand_in`：mix 列表里现在有 emoji 候选，那道 `is_emoji_suggestion`
             // 守卫必须一起带上（见 `record_selection_cand_in`）。
             let mix_member_owner = self.mix_candidate_owner(state, &cand);
-            self.record_selection_cand_in(
-                mix_member_owner.as_deref(),
-                &self.freq_code(&state.mix_buffer, &cand),
-                &cand,
-            );
-            self.record_commit(
-                &cand.text,
-                code.len() as u32,
-                pos,
-                wind_store::stats::CommitSource::Mix,
-            );
             state.committed_segs.push(CommittedSeg {
+                pending: self.pending_selection(
+                    mix_member_owner,
+                    self.freq_code(&state.mix_buffer, &cand),
+                    &cand,
+                    pos,
+                    wind_store::stats::CommitSource::Mix,
+                ),
                 raw_code: Self::raw_consumed_code(&state.mix_buffer, consumed, true),
                 code,
                 text: cand.text.clone(),
@@ -2357,6 +2354,7 @@ impl Coordinator {
         } else {
             // 英文候选对齐临英（A2-3b）：全角态转全角、按临英开关补空格。判据须在
             // `exit_mix_mode` 清缓冲之前取。
+            self.finish_segments(state, true);
             let english = self.mix_candidate_is_english(state, &cand);
             let cand_text = if english {
                 Self::mix_english_width(state, &cand.text)
@@ -2396,6 +2394,7 @@ impl Coordinator {
                 // mix 这一支是**无条件** push 的，故须显式排除。
                 if !cand.is_emoji_suggestion {
                     state.committed_segs.push(CommittedSeg {
+                        pending: None,
                         // 消费整串：回退码即整个缓冲
                         raw_code: state.mix_buffer.clone(),
                         // 造词码取候选码（全拼语义），与主路 / 临拼整体上屏同口径；
@@ -3225,7 +3224,7 @@ impl Coordinator {
                     return commit_text(self, state, String::new());
                 }
                 let guide = Self::guide_to_return(&state.mix_prefix, &state.committed_text);
-                // committed 段已在各次选词记过，此处只记本次实际上屏的原码避免重复。
+                self.finish_segments(state, false);
                 let raw = format!("{}{}", guide, state.mix_buffer);
                 self.record_commit(
                     &raw,
@@ -3273,6 +3272,7 @@ impl Coordinator {
                 // （;nihao → nihao）；字母引导键（z_key_action = "mix:<id>"）归还那个字母，
                 // 判据与临拼回车、切中英文共用，见 `guide_to_return`。
                 let guide = Self::guide_to_return(&state.mix_prefix, &state.committed_text);
+                self.finish_segments(state, false);
                 let raw = format!("{}{}", guide, state.mix_buffer);
                 self.record_commit(
                     &raw,
@@ -3563,6 +3563,7 @@ impl Coordinator {
                         // 整体上屏那支同口径（归属按成员方案、带 emoji 守卫）；对照临英 ⑥ 与
                         // 主输入路 `commit_highlight_then_char`。必须在 `exit_mix_mode` 清缓冲前。
                         // 重复上屏候选已由 `has_head` 排除；数字透镜无编码可记，只记历史。
+                        self.finish_segments(state, true);
                         let cand = state.candidates[idx].clone();
                         let lens = self.mix_lens(state);
                         let is_history = cand.id == crate::quick_history::QUICK_HISTORY_ID;
@@ -3641,7 +3642,7 @@ impl Coordinator {
                             }
                             PunctEmptyCodePolicy::Clear => String::new(),
                             PunctEmptyCodePolicy::Commit => {
-                                // committed 段已在各次选词记过，此处只记本次实际上屏的原码。
+                                self.finish_segments(state, false);
                                 let raw = format!("{}{}", guide, state.mix_buffer);
                                 let raw_text = format!(
                                     "{}{}{}",
@@ -3668,14 +3669,15 @@ impl Coordinator {
                             }
                         }
                     } else {
-                        // 小键盘（direct）无高亮候选：维持既有口径（同主路 `commit_highlight_then_char`）。
-                        self.maybe_convert(state, &state.committed_text.clone())
+                        // 小键盘 direct 无高亮候选，仍会上屏已选前缀。
+                        self.finish_segments(state, true);
+                        self.maybe_convert(state, &state.committed_text)
                     };
                     // 标点紧跟在被顶出的那段后面：「英文后」看它（快捷输入里的英文词）。
                     let punct = self.convert_punct_after(state, ch, 0, &head);
                     // 标点恒在此按 `Punctuation` 单独记（同临英 ⑥）。有高亮候选时上方已记候选段、
                     // 顶层兜底随之跳过，不记就漏；无候选时（只剩已转换前缀 / 空缓冲）也显式记——
-                    // 前缀在分步选中时已记过，交给兜底会把「前缀+标点」整串再按「候选」记一遍。
+                    // 前缀在提交时结算，交给兜底会漏记标点或把「前缀+标点」整串记成候选。
                     self.record_commit(&punct, 0, -1, wind_store::stats::CommitSource::Punctuation);
                     self.exit_mix_mode(state);
                     self.notify_ui_hide();

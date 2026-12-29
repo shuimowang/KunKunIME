@@ -369,6 +369,18 @@ impl StepperButton {
 }
 
 impl Widget for StepperButton {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node = accesskit::Node::new(accesskit::Role::Button);
+        node.set_label(if self.dir < 0 { "减少" } else { "增加" });
+        if self.at_limit() {
+            node.set_disabled();
+        } else {
+            node.add_action(accesskit::Action::Click);
+        }
+        Some(node)
+    }
+
     fn measure(&self, _avail: Size, style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(
             BTN_W,
@@ -438,6 +450,15 @@ impl Widget for StepperButton {
     }
 
     fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
+        #[cfg(target_os = "windows")]
+        if matches!(ev, Event::Key(k) if k.pressed && !k.ctrl && matches!(k.key, Key::Enter | Key::Space))
+        {
+            if !self.at_limit() {
+                self.step();
+                ctx.mark_dirty();
+            }
+            return true;
+        }
         let Event::Pointer(p) = ev else {
             return false;
         };
@@ -631,6 +652,20 @@ impl NumberField {
 }
 
 impl Widget for NumberField {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node = super::accessibility::control(accesskit::Role::SpinButton, "");
+        node.set_value(self.text.get());
+        super::accessibility::range(
+            &mut node,
+            self.spec.clamp(self.value.get()),
+            self.spec.min,
+            self.spec.max,
+            self.spec.step,
+        );
+        Some(node)
+    }
+
     fn measure(&self, avail: Size, style: &Style, text: &mut dyn TextEngine) -> Size {
         self.inner.measure(avail, style, text)
     }
@@ -838,6 +873,36 @@ pub(crate) fn build(value: Signal<f64>, min: f64, max: f64, step: f64) -> Elemen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn accessibility_stepper_exposes_range_and_disables_limit_buttons() {
+        use crate::signal::signal;
+        use accesskit::{Action, Role};
+        let state = Rc::new(Shared::default());
+        let value = signal(1.0);
+        let text = signal("1".to_string());
+        let spec = NumSpec::new(1.0, 9.0, 1.0);
+        let field = NumberField::new(value, text, spec, state.clone());
+        let decrease = StepperButton::new(-1, value, text, spec, state.clone());
+        let increase = StepperButton::new(1, value, text, spec, state);
+        let node = field.accessibility_node().unwrap();
+        assert_eq!(node.role(), Role::SpinButton);
+        assert_eq!(node.numeric_value(), Some(1.0));
+        assert_eq!(node.max_numeric_value(), Some(9.0));
+        assert!(!node.supports_action(Action::SetValue));
+        assert!(node.supports_action(Action::Increment));
+        assert!(!node.supports_action(Action::Decrement));
+        let low = decrease.accessibility_node().unwrap();
+        assert!(low.is_disabled());
+        assert!(!low.supports_action(Action::Click));
+        assert!(increase
+            .accessibility_node()
+            .unwrap()
+            .supports_action(Action::Click));
+        value.set(9.0);
+        assert!(increase.accessibility_node().unwrap().is_disabled());
+    }
 
     /// 模拟按下：起点置哨兵，交给首帧锚定。
     fn press() -> (Cell<u64>, Cell<u64>) {

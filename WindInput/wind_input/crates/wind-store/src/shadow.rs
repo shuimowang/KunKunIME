@@ -734,6 +734,45 @@ impl Store {
         self.replay_shadow(schema, &acts)
     }
 
+    /// 在当前文件内重放本次涉及的编码。其它编码交给小表补丁原样保留。
+    pub(crate) fn shadow_import(
+        actions: Vec<crate::wdict::ShadowActionIo>,
+        replace: bool,
+    ) -> anyhow::Result<wind_userdata::text::table::TableImport> {
+        use wind_userdata::text::table::TableImport;
+        let replay = move |existing: Vec<(String, ShadowRecord)>| {
+            let mut existing: HashMap<_, _> = existing.into_iter().collect();
+            let mut groups = std::collections::BTreeMap::<&str, ShadowRecord>::new();
+            for a in &actions {
+                let rec = groups
+                    .entry(&a.code)
+                    .or_insert_with(|| existing.remove(&a.code).unwrap_or_default());
+                match a.action.as_str() {
+                    "pin" => rec.apply_pin(&a.word, a.cand_id.clone(), a.position.max(0) as usize),
+                    "del" => rec.apply_delete(&a.word),
+                    _ => anyhow::bail!("候选调整操作无效，已取消导入"),
+                }
+            }
+            let changes: Vec<_> = groups
+                .into_iter()
+                .map(|(code, rec)| (vec![code.to_owned()], rows_of(code, &rec)))
+                .collect();
+            anyhow::ensure!(!changes.is_empty(), "没有有效的候选调整，已取消导入");
+            Ok(changes)
+        };
+        if replace {
+            let rows = replay(Vec::new())?
+                .into_iter()
+                .flat_map(|(_, rows)| rows)
+                .collect();
+            Ok(TableImport::Replace(rows))
+        } else {
+            Ok(TableImport::Merge(Box::new(move |doc| {
+                replay(records_of(doc))
+            })))
+        }
+    }
+
     /// 清空某方案全部 shadow 规则（整文件替换），返回清掉的编码组数。
     pub fn clear_shadow(&self, schema: &str) -> anyhow::Result<usize> {
         let t = self.shadow_table(schema)?;

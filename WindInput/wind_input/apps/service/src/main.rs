@@ -78,10 +78,11 @@ fn print_root_usage() {
 #[cfg(windows)]
 fn attach_parent_console() {
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING,
     };
     use windows::Win32::System::Console::{
-        ATTACH_PARENT_PROCESS, AttachConsole, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
         STD_OUTPUT_HANDLE, SetStdHandle,
     };
     use windows::core::w;
@@ -90,6 +91,16 @@ fn attach_parent_console() {
     const GENERIC_RW: u32 = 0xC000_0000;
 
     unsafe {
+        // A CLI child can inherit redirected output even when its parent also
+        // has a console. Attaching would replace the caller's pipes, losing e.g.
+        // an installation mismatch or the result of a component-status check.
+        if [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].iter().any(|&stream| {
+            GetStdHandle(stream).is_ok_and(|handle| {
+                matches!(GetFileType(handle), FILE_TYPE_DISK | FILE_TYPE_PIPE)
+            })
+        }) {
+            return;
+        }
         if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
             return; // 没有父控制台
         }
@@ -140,9 +151,14 @@ fn main() {
                 ensure_input_service()?;
                 ready = true;
             }
+            // "ready" only skips spawning the service. The RPC client verifies
+            // ownership of every new connection, including mid-session reconnects.
             match cli_util::rpc(method, params) {
                 Ok(value) => Ok(value),
-                Err(cli_util::RpcFailure::Remote(error)) => Err(error),
+                Err(cli_util::RpcFailure::Remote(error)) => {
+                    ready = false;
+                    Err(error)
+                }
                 Err(cli_util::RpcFailure::Offline) => {
                     ready = false;
                     anyhow::bail!("输入服务连接中断。若刚才是写入操作，请先查询结果再决定是否重试。")
@@ -251,6 +267,25 @@ fn main() {
         if !cli_args.iter().any(|arg| arg == "--screenshot") {
             if let Err(error) = ensure_input_service() {
                 eprintln!("困困输入法后台启动失败：{error}");
+                #[cfg(windows)]
+                if error.is::<wind_rpc::client::OtherInstallation>() {
+                    // Do not hand this copy's deep links to another installation's
+                    // existing settings window. Never show a modal from stdio MCP.
+                    if std::env::var_os(wind_coordinator::handle_cmdbar::WIND_CLI_PIPED_ENV).is_none() {
+                        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING};
+                        use windows::core::{PCWSTR, w};
+                        let message: Vec<u16> = error.to_string().encode_utf16().chain([0]).collect();
+                        unsafe {
+                            let _ = MessageBoxW(
+                                None,
+                                PCWSTR(message.as_ptr()),
+                                w!("困困输入法"),
+                                MB_ICONWARNING,
+                            );
+                        }
+                    }
+                    std::process::exit(1);
+                }
             }
         }
         kunkun_settings::run();
@@ -778,20 +813,24 @@ fn spawn_detached_self(restarted: bool) -> std::io::Result<()> {
 
 /// 管理界面与 MCP 都通过已运行的输入服务读写用户数据。
 /// 同时打开的两个窗口可同时发起启动；服务单例负责最终裁决。
-fn ensure_input_service() -> std::io::Result<()> {
-    let online = || wind_rpc::client::call("", "system.info", serde_json::json!({})).is_ok();
-    if online() {
+fn ensure_input_service() -> anyhow::Result<()> {
+    let online = || match cli_util::rpc("system.info", serde_json::json!({})) {
+        Ok(_) => Ok(true),
+        Err(cli_util::RpcFailure::Offline) => Ok(false),
+        Err(cli_util::RpcFailure::Remote(error)) => Err(error),
+    };
+    if online()? {
         return Ok(());
     }
     spawn_detached_self(false)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
-        if online() {
+        if online()? {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(80));
     }
-    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "后台未在 15 秒内建立控制连接"))
+    anyhow::bail!("后台未在 15 秒内建立控制连接")
 }
 
 fn init_logger(cfg_debug: wind_config::config::DebugConfig) {

@@ -32,6 +32,23 @@ impl ProgressBar {
 }
 
 impl Widget for ProgressBar {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let mut node = accesskit::Node::new(accesskit::Role::ProgressIndicator);
+        node.set_read_only();
+        if let Some(value) = &self.value {
+            let value = value.get().clamp(0.0, 1.0);
+            node.set_value(format!("{:.0}%", value * 100.0));
+            node.set_min_numeric_value(0.0);
+            node.set_max_numeric_value(1.0);
+            node.set_numeric_value(f64::from(value));
+        } else {
+            node.set_busy();
+            node.set_description("处理中");
+        }
+        Some(node)
+    }
+
     fn measure(&self, _avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(160, BAR_H + 4)
     }

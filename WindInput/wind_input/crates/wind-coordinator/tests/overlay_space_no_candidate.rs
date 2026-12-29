@@ -129,10 +129,13 @@ fn temp_pinyin_space_commits_selected_segments_and_raw_tail() {
         Some("你vvvvvvvv"),
         "应上屏已选段 + 剩余原码"
     );
-    // 已选段在选词时已记过，此处只记剩余原码（与快捷输入同一口径）。
+    // 上屏时先结算已选段，再记剩余原码。
     assert_eq!(
         coord.debug_take_stat_events(),
-        vec![(CommitSource::TempPinyin, "vvvvvvvv".to_string())],
+        vec![
+            (CommitSource::TempPinyin, "你".to_string()),
+            (CommitSource::TempPinyin, "vvvvvvvv".to_string()),
+        ],
         "剩余原码应按临拼来源记一笔统计"
     );
     assert!(!coord.debug_in_temp_pinyin(), "上屏后应退出临拼");

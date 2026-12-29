@@ -35,7 +35,7 @@ pub trait WebDataHost {
     fn voice_suggestions(
         &self,
         text: &str,
-    ) -> anyhow::Result<Vec<crate::voice_dictionary::VoiceCorrection>>;
+    ) -> anyhow::Result<crate::voice_dictionary::VoiceSuggestions>;
     // 曾有 `themes_dir() -> Option<&Path>`（安装目录的 themes 根），已删：它只有一个
     // 用途——让 wind-webdata 自己拼一份「用户目录 + 安装目录」的搜索链，而那正是
     // `theme_search_dirs()` 的第二份实现。加 data_custom 层时两份各改各的就会分叉。
@@ -287,7 +287,7 @@ impl WebDataHost for Coordinator {
     fn voice_suggestions(
         &self,
         text: &str,
-    ) -> anyhow::Result<Vec<crate::voice_dictionary::VoiceCorrection>> {
+    ) -> anyhow::Result<crate::voice_dictionary::VoiceSuggestions> {
         Coordinator::voice_suggestions(self, text)
     }
     fn user_store(&self) -> Option<&Arc<Store>> {

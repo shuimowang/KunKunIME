@@ -281,7 +281,7 @@ pub struct DictImportOutcome {
 /// 导入。WindDict 多段：`sections` 选要应用的类型（缺省 = 文件所含全部段，给了则取与文件
 /// 所含段的交集），文件头 `engine_type` 与目标方案不一致即拒绝；Rime/TSV：仅用户词库。
 ///
-/// `replace` = 先清空对应段再导入（否则合并）；`fill_boundary` 见
+/// `replace` = 用验证后的数据整体替换对应段（否则合并）；`fill_boundary` 见
 /// [`apply_pinyin_entry_contract`] 的 `fill`。
 pub fn import<H: WebDataHost + ?Sized>(
     h: &H,
@@ -364,15 +364,20 @@ pub fn import<H: WebDataHost + ?Sized>(
             sections,
         })
     } else {
-        // Rime/TSV：仅用户词库。
+        // Rime/TSV：仅用户词库。显式只选其他段时不能意外替换主词库。
+        anyhow::ensure!(
+            sections.is_none_or(|s| s.contains(&DictSection::UserWords)),
+            "所选数据类型不包含用户词库，已取消导入"
+        );
         let (fmt, rows, skipped) =
             wind_store::import_formats::parse_words_auto(content, code_policy_for(h, schema_id))
                 .map_err(|e| anyhow::anyhow!(e))?;
         let (rows, contract) = apply_pinyin_entry_contract(h, schema_id, rows, fill_boundary);
-        if replace {
-            store.clear_user_words(&data_schema)?;
-        }
-        let c = store.import_user_words(&data_schema, &rows)?;
+        let c = if replace {
+            store.replace_user_words(&data_schema, &rows)?
+        } else {
+            store.import_user_words(&data_schema, &rows)?
+        };
         let added: Vec<(String, String)> = rows.iter().map(stored_key).collect();
         let hidden = hidden_among_imported(h, &data_schema, &added);
         Ok(DictImportOutcome {

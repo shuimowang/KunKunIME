@@ -1,6 +1,6 @@
 [package]
 name = "wind_setting"
-version = "0.1.19"
+version = "0.1.20"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -11,6 +11,8 @@ path = "src/lib.rs"
 [dependencies]
 windui = { path = "../wind-ui-rust" }
 wind-ipc = { path = "../WindInput/wind_input/crates/wind-ipc" }
+# 设置与 MCP 对每个请求使用相同的本机服务归属检查。
+wind-rpc = { path = "../WindInput/wind_input/crates/wind-rpc" }
 # 定制版清单（`data_custom/custom.toml`）与 `[settings] hide` 选择器：与 core 同一份解析，
 # 页面树建成之前就要知道哪些设置项不建（见 `custom_hide.rs`），等不到 `system.info`。
 wind-config = { path = "../WindInput/wind_input/crates/wind-config" }
@@ -39,14 +41,11 @@ tiny_http = "0.12"
 semver = "1"
 # 升级包完整性校验
 sha2 = "0.10"
+tempfile = "3"
 # 日志打包（设置 › 高级 › 日志）。与 core 的 wind-transfer 同一大版本，只开 deflate。
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-# 仅测试用：core 的 capability 生成器与配置真相源，供守护 capabilities.snapshot.json
-# 与 mockdata/config.json 不与 core 漂移。
-# core 仓已因 wind-ipc 成为硬依赖，此处不引入新的路径前提。
-wind-rpc = { path = "../WindInput/wind_input/crates/wind-rpc" }
 # 标点转换真相源：守护 PUNCT_DEFAULTS（设置页那份四列默认表）不与 core 的转换
 # 流水线漂移。漂移的表现是「不动也判脏」，没有堆栈、只能靠这条测试看见。
 wind-punct = { path = "../WindInput/wind_input/crates/wind-punct" }

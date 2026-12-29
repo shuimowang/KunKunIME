@@ -9,6 +9,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
+name = "accesskit"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e883d1d28c5fd5568c79ed2d2bd48d9f2fd3945c8974ed0f53690ceddb051be"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
+name = "accesskit_consumer"
+version = "0.39.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3c24cf7f7bebc256ccf27aa3a1e41a3bac8c3ceb8f6a6a61ec987f9f0fca43d"
+dependencies = [
+ "accesskit",
+ "hashbrown 0.17.1",
+]
+
+[[package]]
+name = "accesskit_windows"
+version = "0.35.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cf48dbd04039df6029473f97881c7302010896ff48fa1d967422f312f44a12c"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "hashbrown 0.17.1",
+ "static_assertions",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4547,6 +4580,7 @@ dependencies = [
  "chrono",
  "fontdb",
  "serde_json",
+ "sha2",
  "siphasher",
  "toml 0.8.23",
  "tracing",
@@ -4632,7 +4666,7 @@ dependencies = [
 
 [[package]]
 name = "wind_setting"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "base64",
  "chrono",
@@ -4643,6 +4677,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tiny_http",
  "toml 0.8.23",
  "tracing",
@@ -4654,6 +4689,7 @@ dependencies = [
  "wind-config",
  "wind-hook",
  "wind-ipc",
+ "wind-rpc",
  "windows 0.62.2",
  "windui",
  "winreg 0.52.0",
@@ -4996,6 +5032,8 @@ name = "windui"
 version = "0.33.0"
 dependencies = [
  "ab_glyph_rasterizer",
+ "accesskit",
+ "accesskit_windows",
  "bytemuck",
  "embed-resource",
  "log",

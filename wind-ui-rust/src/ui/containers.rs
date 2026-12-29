@@ -522,6 +522,13 @@ impl Clickable {
 }
 
 impl Widget for Clickable {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        self.on_click
+            .as_ref()
+            .map(|_| super::accessibility::clickable(accesskit::Role::Button, ""))
+    }
+
     fn paint(
         &self,
         bounds: Rect,
@@ -687,6 +694,12 @@ impl IconButton {
 }
 
 impl Widget for IconButton {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        // Prefer the host tooltip to a decorative glyph such as “×” or “ⓘ”.
+        Some(super::accessibility::clickable(accesskit::Role::Button, ""))
+    }
+
     fn frame_corner(&self, _bounds: Rect) -> Option<f32> {
         let th = crate::theme::current();
         Some(th.button.corner(&th.metrics))
@@ -1126,6 +1139,35 @@ impl TabBar {
 }
 
 impl Widget for TabBar {
+    #[cfg(target_os = "windows")]
+    fn accessibility_node(&self) -> Option<accesskit::Node> {
+        let n = self.items.len();
+        let selected = self.selected();
+        let labels = self
+            .items
+            .iter()
+            .map(|item| {
+                let s = item.label.resolve();
+                if item.is_enabled() {
+                    s.into_owned()
+                } else {
+                    format!("{s}（不可用）")
+                }
+            })
+            .collect();
+        let can_step = |key| {
+            self.key_target(key, selected, n)
+                .is_some_and(|i| i != selected)
+        };
+        Some(super::accessibility::choices(
+            accesskit::Role::TabList,
+            labels,
+            selected,
+            can_step(Key::Left),
+            can_step(Key::Right),
+        ))
+    }
+
     fn measure(&self, _avail: Size, style: &Style, text: &mut dyn TextEngine) -> Size {
         let m = self.metrics(style, |s, ts| text.measure(s, ts, None));
         // 顺手按自然内边距写一份布局缓存，使首次 paint 之前到达的指针事件也能命中

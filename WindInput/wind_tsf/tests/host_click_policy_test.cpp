@@ -51,6 +51,9 @@ void TestNoPressNoSelect()
 int main()
 {
     TestSameItemSelects();
+    Expect(SelectsOnRelease(0, 0, 17, 17), "hover-only repaint preserves click");
+    Expect(!SelectsOnRelease(0, 0, 17, 18), "replacement in the same slot cancels click");
+    Expect(!SelectsOnRelease(-1, -1, 17, 18), "page changed during press");
     TestReleasedElsewhereAbandons();
     TestNoPressNoSelect();
     if (g_failures == 0)

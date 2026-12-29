@@ -693,6 +693,11 @@ impl Coordinator {
         let Some(store) = &self.store else {
             return false;
         };
+        // 仅记录次数时，连“选过英文免让位”也不能使用历史调整当前候选。
+        let active = self.engine_mgr.active_schema_id();
+        if !self.engine_mgr.freq_settings_for(&active).enabled {
+            return false;
+        }
         let lower = code.to_lowercase();
         let mut english = english
             .iter()
@@ -705,11 +710,12 @@ impl Coordinator {
         if english.peek().is_none() {
             return false;
         }
-        let active = self.engine_mgr.active_schema_id();
         let buckets = [
             self.engine_mgr
                 .write_data_schema_id(&active, CandidateSource::English),
-            Some(self.engine_mgr.data_schema_id(ENGLISH_SCHEMA)),
+            self.engine_mgr
+                .freq_settings_for(ENGLISH_SCHEMA).enabled
+                .then(|| self.engine_mgr.data_schema_id(ENGLISH_SCHEMA)),
         ];
         english.any(|c| {
             buckets
@@ -4400,6 +4406,45 @@ impl Coordinator {
         Some(KeyAction::UpdateComposition { caret_pos, text })
     }
 
+    /// Only store what is needed for bookkeeping. The renderer can replace the
+    /// candidates at any time and a Backspace can pop the entire segment.
+    pub(crate) fn pending_selection(
+        &self,
+        owner: Option<String>,
+        freq_code: String,
+        cand: &Candidate,
+        position: i32,
+        origin: wind_store::stats::CommitSource,
+    ) -> Option<crate::coordinator::PendingSelection> {
+        if self.learning_suspended() {
+            return None;
+        }
+        Some(crate::coordinator::PendingSelection {
+            owner,
+            freq_code,
+            freq_text: (!cand.is_emoji_suggestion).then(|| cand.freq_text().to_owned()),
+            position,
+            origin,
+        })
+    }
+
+    pub(crate) fn finish_segments(&self, state: &mut State, record_history: bool) {
+        for seg in &mut state.committed_segs {
+            let Some(pending) = seg.pending.take() else { continue };
+            if record_history {
+                self.push_commit_history(&seg.text);
+            }
+            if let Some(text) = &pending.freq_text {
+                self.record_freq_only(
+                    pending.owner.as_deref(), &pending.freq_code, text, seg.source,
+                );
+            }
+            self.record_commit(
+                &seg.text, seg.code.len() as u32, pending.position, pending.origin,
+            );
+        }
+    }
+
     pub(crate) fn commit_selected(
         &self,
         state: &mut State,
@@ -4448,27 +4493,17 @@ impl Coordinator {
         let code = Self::cand_code(&state.input_buffer, cand);
         let partial =
             consumed > 0 && consumed < total && state.input_buffer.is_char_boundary(consumed);
-        // 词频记账走 `freq_code` 而非上面的 `code`：码表按**输入码**（码位独立），
-        // 拼音/英文按候选码（分段时为前缀码，如「ni」而非整串「nihao」）。
-        // 上面的 `code` 仍供 `record_commit` 统计码长使用，那是另一套语义。
-        if !from_assoc {
-            self.record_selection_cand(&self.main_freq_code(&state.input_buffer, cand), cand);
-        }
-        // 下一词学习的上文：`record_commit` 一律清上文（默认断开），选词是唯一接得上的
-        // 出口，故先取出来——分步选的前段放回去，整体上屏交给 `learn_next_word`。
-        let next_word_prev = self.take_next_word_prev();
-        // 输入统计：每次选词记一段（分段逐字选各段各记一次，不重复整串）；
-        // 在 partial 分支之前，两分支都经此处一次。
-        self.record_commit(
-            &cand.text,
-            code.len() as u32,
-            candidate_pos,
-            wind_store::stats::CommitSource::Candidate,
-        );
         let raw_code = Self::raw_consumed_code(&state.input_buffer, consumed, partial);
         if partial {
-            self.restore_next_word_prev(next_word_prev);
+            let pending = self.pending_selection(
+                None,
+                self.main_freq_code(&state.input_buffer, cand),
+                cand,
+                candidate_pos,
+                wind_store::stats::CommitSource::Candidate,
+            );
             state.committed_segs.push(CommittedSeg {
+                pending,
                 raw_code,
                 code,
                 text: cand.text.clone(),
@@ -4493,10 +4528,28 @@ impl Coordinator {
                 text: display,
             }
         } else {
+            // Save the context before recording the committed pieces. A canceled
+            // composition never reaches this point.
+            let next_word_prev = self.take_next_word_prev();
+            self.finish_segments(state, true);
+            let committed = cand.commit_override.as_deref().unwrap_or(&cand.text);
+            if from_assoc {
+                // A completion may display the full word but insert only its suffix.
+                self.push_commit_history(committed);
+            } else {
+                self.record_selection_cand(&self.main_freq_code(&state.input_buffer, cand), cand);
+            }
+            self.record_commit(
+                committed,
+                if from_assoc { 0 } else { code.len() as u32 },
+                candidate_pos,
+                wind_store::stats::CommitSource::Candidate,
+            );
             // 联想候选不进已转换段、不喂造词：那两者都以「这一段是用什么码打出来的」为
             // 前提，而联想没有码。
             if !from_assoc {
                 state.committed_segs.push(CommittedSeg {
+                    pending: None,
                     raw_code,
                     code: code.clone(),
                     text: cand.text.clone(),
@@ -4507,11 +4560,7 @@ impl Coordinator {
             }
             // 上屏文本：联想的**显示文本是整词**（「中国」），而屏幕上已经有「中」了，
             // 真正要补出去的只有 `commit_override` 里那半截。见 `Candidate::commit_override`。
-            let final_simplified = format!(
-                "{}{}",
-                state.committed_text,
-                cand.commit_override.as_deref().unwrap_or(&cand.text)
-            );
+            let final_simplified = format!("{}{}", state.committed_text, committed);
             let learned_code = if learn && !from_assoc {
                 // 自动造词：多段组成的词，或一次选中的整句解（后者只有一段，
                 // 靠 `is_sentence` 放行——见 `learn_phrase_on_commit` 的「为什么单段整句要单独放行」）。
@@ -4788,6 +4837,7 @@ impl Coordinator {
         // 拿整词码记单字（`nihao` + 「好」）是读端永远查不中的孤儿行。取不到可靠编码时
         // 只记上屏历史（见 `select_char_freq_code`）。仅普通候选（无副作用命令 Action）
         // 才学（对齐 Go len(cand.Actions)==0）。
+        self.finish_segments(state, true);
         if cand.actions.is_empty() {
             let ch = runes[char_index].to_string();
             match Self::select_char_freq_code(&cand, runes.len(), char_index) {
@@ -4798,10 +4848,14 @@ impl Coordinator {
             }
         }
         // 拼接已确认段前缀 + 选中单字，整体按简繁模式转换（与 commit_selected 一致）。
-        let combined = format!(
-            "{}{}{}",
-            state.committed_text, split_front, runes[char_index]
+        let selected = format!("{split_front}{}", runes[char_index]);
+        self.record_commit(
+            &selected,
+            state.input_buffer.len() as u32,
+            state.selected_index as i32,
+            wind_store::stats::CommitSource::Candidate,
         );
+        let combined = format!("{}{}", state.committed_text, selected);
         let out = self.maybe_convert(state, &combined);
         let chinese = state.chinese_mode;
         self.reset_pinyin_composition(state);
@@ -5194,7 +5248,7 @@ impl Coordinator {
         // 见 `main_freq_code`。
         let freq_code = self.main_freq_code(&state.input_buffer, &cand);
         self.record_selection_cand(&freq_code, &cand);
-        // 顶屏上屏的是一条来源候选（prefix 段已在选词时记过）。
+        // 顶屏上屏的是一条来源候选（take_committed 已结算前缀）。
         // `saturating_sub`：`page_range` 保证 start < len，钳制后 idx < start 不可达，
         // 但页内位置这种纯展示用的量不值得为它留一个下溢 panic。
         self.record_commit(
@@ -5259,6 +5313,7 @@ impl Coordinator {
             None
         } else {
             state.committed_segs.push(CommittedSeg {
+                pending: None,
                 raw_code: buf.to_string(),
                 code: code.clone(),
                 text: cand.text.clone(),
@@ -6098,6 +6153,8 @@ impl Coordinator {
     /// 两个调用方：上屏注释 / 拼音（Alt+数字）、悬停提示右键「上屏」。
     pub(crate) fn commit_text_ending_session(&self, state: &mut State, text: &str) -> KeyAction {
         let prefix = self.take_committed(state);
+        // 注释、拼音或提示文本单独计数，不把已结算的前缀重算一遍。
+        self.record_commit(text, 0, -1, wind_store::stats::CommitSource::Candidate);
         let mut out = self.maybe_convert(state, &prefix);
         out.push_str(text);
         let _ = self.cancel_session(state);
@@ -6185,6 +6242,8 @@ impl Coordinator {
         origin: crate::session_exit::ActionOrigin,
     ) -> Option<KeyAction> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Snapshot the recipient before finish_session_action releases state.
+        let recipient = state.commit_document;
         #[cfg(windows)]
         if state.voice_review.is_some() {
             self.voice_pick(&mut state, idx);
@@ -6292,7 +6351,7 @@ impl Coordinator {
             // 点选不经按键出口，收尾（补空格等）在推送之前做，见 `crate::session_exit`。
             let act = self.finish_session_action(state, origin, act);
             // commit_selected 已按分支自行 notify_ui_update / notify_ui_hide，此处不再重复。
-            self.push_no_key_ctx_action(&act, chinese_mode, true);
+            self.push_editor_action(&act, chinese_mode, true, recipient);
             return Some(act);
         }
         // ── 以下为 overlay 模式（active != None）路径 ──
@@ -6355,7 +6414,7 @@ impl Coordinator {
                 self.push_server
                     .push_commit_to_active(&wind_ipc::codec::encode_clear_composition());
             }
-            _ => self.push_no_key_ctx_action(&act, chinese_mode, false),
+            _ => self.push_editor_action(&act, chinese_mode, false, recipient),
         }
         Some(act)
     }
@@ -6398,6 +6457,24 @@ impl Coordinator {
         chinese_mode: bool,
         main_path: bool,
     ) {
+        let recipient = self.state.lock().unwrap_or_else(|e| e.into_inner()).commit_document;
+        self.push_editor_action(act, chinese_mode, main_path, recipient);
+    }
+
+    fn push_editor_action(
+        &self,
+        act: &KeyAction,
+        chinese_mode: bool,
+        main_path: bool,
+        recipient: Option<(u64, u32)>,
+    ) {
+        let send = |packet: &[u8]| match recipient {
+            Some((token, epoch)) => {
+                let bound = wind_ipc::codec::encode_editor_action(epoch, packet);
+                self.push_server.push_commit_to_token(token, &bound)
+            }
+            None => self.push_server.push_commit_to_active(packet),
+        };
         let act = match self.syllable_separator_for(main_path) {
             Some(sep) => act.clone().with_syllable_separator(&sep),
             None => act.clone(),
@@ -6405,7 +6482,9 @@ impl Coordinator {
         match &act {
             KeyAction::UpdateComposition { text, caret_pos } => {
                 let encoded = wind_ipc::codec::encode_update_composition(text, *caret_pos);
-                self.push_server.push_commit_to_active(&encoded);
+                if !send(&encoded) {
+                    return;
+                }
                 debug!("push_no_key_ctx: 分步提交，组合区留活 preedit='{}'", text);
             }
             KeyAction::InsertText { text, .. } => {
@@ -6414,7 +6493,9 @@ impl Coordinator {
                 let text = self.convert_commit_newline(text.clone());
                 let encoded =
                     wind_ipc::codec::encode_commit_text(&text, None, false, chinese_mode, false);
-                self.push_server.push_commit_to_active(&encoded);
+                if !send(&encoded) {
+                    return;
+                }
                 self.hook_commit(&text, "candidate");
                 debug!("push_no_key_ctx: committed '{}'", text);
             }
@@ -6917,6 +6998,7 @@ mod finalize_candidates_tests {
             let calls = [
                 ".record_selection(",
                 ".record_selection_cand(",
+                ".pending_selection(",
                 ".record_selection_in(",
                 ".record_selection_cand_in(",
                 // 词频文本与历史文本分开给的完整版（英文大小写投影用）。名字不登记进来
@@ -6931,7 +7013,8 @@ mod finalize_candidates_tests {
                 let args = &prod[off + pat.len()..];
                 // 带 `_in` 的两个多一个前置 schema 实参，记账码在第 2 位。
                 let code_pos = usize::from(
-                    pat == ".record_selection_in("
+                    pat == ".pending_selection("
+                        || pat == ".record_selection_in("
                         || pat == ".record_selection_cand_in("
                         || pat == ".record_selection_cased_in(",
                 );
